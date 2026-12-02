@@ -1,0 +1,27 @@
+[package]
+name = "roc-axum-host"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "host"
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow = "1"
+arrow-array = "54"
+arrow-flight = "54"
+arrow-ipc = "54"
+arrow-schema = "54"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+datastar = { version = "0.4.2", features = ["axum"] }
+futures-util = "0.3"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tonic = "0.12"
+tower-http = { version = "0.6", features = ["fs"] }

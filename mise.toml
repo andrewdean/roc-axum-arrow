@@ -1,0 +1,59 @@
+[tools]
+"github:roc-lang/roc" = "0.1.0"
+rust = "stable"
+
+[env]
+EQUITY_CSV_PATH = "{{config_root}}/equity-000.csv"
+TICKET_SECRET = "dev-only-secret"
+
+[tasks.host-check]
+description = "Type-check the Rust Axum host crate"
+run = "cargo check --manifest-path host/Cargo.toml"
+
+[tasks.host-build]
+description = "Build the Rust Axum host staticlib and install it into platform/targets/<target>/"
+run = """
+set -euo pipefail
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "${OS}-${ARCH}" in
+  Darwin-arm64)  ROC_TARGET="arm64mac" ;;
+  Darwin-x86_64) ROC_TARGET="x64mac" ;;
+  Linux-x86_64)  ROC_TARGET="x64glibc" ;;
+  Linux-aarch64) ROC_TARGET="arm64glibc" ;;
+  *) echo "Unsupported host target: ${OS}-${ARCH}" >&2; exit 1 ;;
+esac
+cargo build --release --manifest-path host/Cargo.toml
+mkdir -p "platform/targets/${ROC_TARGET}"
+cp host/target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+"""
+
+[tasks.host-test]
+description = "Run Rust host unit tests"
+run = "cargo test --manifest-path host/Cargo.toml"
+
+[tasks.roc-check]
+description = "Type-check the Roc application and platform"
+run = "roc check platform/main.roc && roc check app/main.roc"
+
+[tasks.roc-test]
+description = "Run Roc unit tests"
+run = "roc test app/main.roc"
+
+[tasks.check]
+description = "Run Rust and Roc type checks"
+depends = ["host-check", "roc-check"]
+
+[tasks.test]
+description = "Run Rust host tests and Roc unit tests"
+depends = ["host-test", "roc-test"]
+
+[tasks.build]
+description = "Build the host staticlib and compile the Roc executable"
+depends = ["host-build"]
+run = "roc build app/main.roc --output=equity-explorer"
+
+[tasks.run]
+description = "Build the host staticlib and start the Roc + Axum server"
+depends = ["host-build"]
+run = "roc run app/main.roc"

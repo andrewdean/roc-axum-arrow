@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equity Explorer — Roc + Axum + Datastar + Arrow IPC</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community@33/styles/ag-grid.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community@33/styles/ag-theme-quartz.css" />
+  <script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.4/bundles/datastar.js"></script>
+  <script type="module" src="/arrow-grid.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-soft: #ddf4ff;
+      --danger: #cf222e;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 1.5rem;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .page-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    .page-header h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }
+
+    .subtitle {
+      margin: 0.2rem 0 0;
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+
+    .stream-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.7rem;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stream-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #1a7f37;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.25rem;
+      align-items: center;
+      padding: 0.75rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .filter-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-right: 0.25rem;
+    }
+
+    .filter-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0.38rem 0.75rem;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .filter-btn:hover {
+      background: #f3f4f6;
+    }
+
+    .filter-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .filter-btn.secondary.active {
+      background: #1f2328;
+      border-color: #1f2328;
+      color: #ffffff;
+    }
+
+    arrow-grid {
+      display: block;
+    }
+
+    arrow-grid:not(:defined) {
+      visibility: hidden;
+      opacity: 0;
+      animation: defined-fallback 0.2s 2s forwards;
+    }
+
+    @keyframes defined-fallback {
+      to { visibility: visible; opacity: 1; }
+    }
+
+    .grid-mount {
+      height: 540px;
+      width: 100%;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .mono-cell {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .inspector-panel {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
+
+    .inspector-left {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+    }
+
+    .inspector-pill {
+      background: var(--accent-soft);
+      color: #0550ae;
+      padding: 0.25rem 0.6rem;
+      border-radius: 6px;
+    }
+
+    .inspector-muted {
+      color: var(--muted);
+    }
+
+    .inspector-meta {
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
+    .inspector-error {
+      color: var(--danger);
+      font-weight: 500;
+    }
+
+    .clear-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0.22rem 0.6rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+
+    .clear-btn:hover {
+      background: #f3f4f6;
+    }
+  </style>
+</head>
+<body data-signals="{dataset: 'all', voting: 'all', selectedRow: '', gridQuery: {}}" data-init="@get('/session/default/stream')">
+  <main class="shell">
+    <header class="page-header">
+      <div>
+        <h1>Equity Explorer</h1>
+        <p class="subtitle">Roc 0.1.0 TEA control plane · Rust/Axum Arrow IPC data plane · Light-DOM AG Grid island (<code>equity-000.csv</code>)</p>
+      </div>
+      <div class="stream-badge" aria-live="polite">
+        <span class="stream-dot" aria-hidden="true"></span>
+        <span id="stream-status">Connecting…</span>
+      </div>
+    </header>
+
+    <div id="app-root" style="display: flex; flex-direction: column; gap: 0.85rem;">
+      <div id="toolbar" class="toolbar">
+        <div class="filter-group" role="group" aria-label="Share class filter">
+          <span class="filter-label">Share Class</span>
+          <button type="button" class="filter-btn active" aria-pressed="true" data-on:click="$dataset = 'all'; @post('/session/default/action/select-dataset')">All Equities</button>
+          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'common'; @post('/session/default/action/select-dataset')">Common</button>
+          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'preferred'; @post('/session/default/action/select-dataset')">Preferred</button>
+          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'class_a'; @post('/session/default/action/select-dataset')">Class A</button>
+          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'class_b'; @post('/session/default/action/select-dataset')">Class B</button>
+        </div>
+        <div class="filter-group" role="group" aria-label="Voting rights filter">
+          <span class="filter-label">Voting</span>
+          <button type="button" class="filter-btn secondary active" aria-pressed="true" data-on:click="$voting = 'all'; @post('/session/default/action/select-voting')">All Voting</button>
+          <button type="button" class="filter-btn secondary" aria-pressed="false" data-on:click="$voting = 'voting'; @post('/session/default/action/select-voting')">Voting Only</button>
+          <button type="button" class="filter-btn secondary" aria-pressed="false" data-on:click="$voting = 'non_voting'; @post('/session/default/action/select-voting')">Non-Voting</button>
+        </div>
+      </div>
+
+      <arrow-grid
+        id="live-grid"
+        ws-url="/ws/flight"
+        row-id="instrument_id"
+        data-on:grid-row-selected="$selectedRow = evt.detail.rowId; @post('/session/default/action/select-row')"
+        data-on:grid-query-changed="$gridQuery = evt.detail; @post('/session/default/action/query-changed')">
+        <div class="ag-theme-quartz grid-mount" data-ignore-morph></div>
+      </arrow-grid>
+
+      <section id="inspector-panel" class="inspector-panel" aria-live="polite">
+        <div class="inspector-left">
+          <span class="inspector-muted">Click any equity row to inspect its instrument ID.</span>
+        </div>
+        <span class="inspector-meta">Slice: All Equities · All Voting</span>
+      </section>
+    </div>
+  </main>
+
+  <script type="module">
+    const statusEl = document.getElementById('stream-status');
+    document.addEventListener('grid-stats', (e) => {
+      const { rowCount, status } = e.detail;
+      if (status === 'error') {
+        statusEl.textContent = 'WebSocket error';
+      } else if (status === 'streaming') {
+        statusEl.textContent = 'Streaming Arrow IPC…';
+      } else {
+        statusEl.textContent = `${rowCount.toLocaleString()} rows · Arrow IPC`;
+      }
+    });
+  </script>
+</body>
+</html>

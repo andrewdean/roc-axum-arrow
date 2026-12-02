@@ -1,0 +1,10 @@
+# Build artifacts
+/host/target/
+/platform/targets/*/*.a
+/platform/targets/*.a
+/equity-explorer
+/app/main
+
+# OS / Editor
+.DS_Store
+*.swp

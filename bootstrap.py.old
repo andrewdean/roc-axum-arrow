@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import stat
+
+ROOT = Path("roc-axum-arrow")
+
+FILES = {
+    "README.md": r'''# roc-axum-arrow
+
+Prototype workspace combining:
+
+- **Roc 0.1.0** — Pure TEA (Model-View-Update) + Domain-Driven Design (opaque types, sum/product ADTs, *parse don't validate*, *making illegal states unrepresentable*).
+- **Rust / Axum 0.8 + Datastar 1.0.4 (`datastar` 0.4.2)** — Control-plane HTTP/SSE host with HMAC-signed Arrow Flight tickets.
+- **Arrow Flight -> Binary WebSocket Bridge** — Schema-once streaming Arrow IPC (`arrow-ipc` + `arrow-flight`) with a 1-byte transaction opcode (`0x00` Schema, `0x01` Add, `0x02` Upsert, `0x03` Remove).
+- **Light-DOM `<arrow-grid>` Web Component** — Minimal JS (~100 lines, zero bundler) decoding Arrow IPC into AG Grid via `applyTransactionAsync` and bubbling selection/query events back to Datastar -> Roc.
+
+## Quick Start
+
+1. **Prerequisites:**
+   - Rust toolchain (MSRV 1.89+ for `datastar` 0.4.2)
+   - Roc `0.1.0` (`roc` on `PATH`)
+2. **Sync Roc ABI glue (first time):**
+   Verify `host/src/ffi.rs`'s `RocOps` layout against your installed Roc `0.1.0` (`lukewilliamboswell/roc-platform-template-rust` / `roc glue`).
+3. **Build & Run:**
+   ```bash
+   ./scripts/build.sh
