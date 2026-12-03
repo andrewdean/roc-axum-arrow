@@ -2,6 +2,12 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.6.0] — Full Prometheus RED + WebSocket Saturation Telemetry, `POST /api/query?explain=true` & Enhanced `/docs`
+- **Complete Prometheus RED & Saturation Metrics (`host/src/security.rs`, `host/src/flight_ws.rs`, `host/src/lib.rs`)**: Added lock-free `roc_arrow_http_requests_total{status_class="2xx|3xx|4xx|5xx"}` counters and an RAII-tracked `roc_arrow_active_ws_connections` gauge (plus `http_metrics` JSON snapshot on `/metrics`).
+- **REST SQL Explain Mode (`POST /api/query?explain=true`)**: Allows REST clients and CI pipelines to inspect Cedar-scoped DataFusion logical & physical query plans directly via `?explain=true`.
+- **Enhanced `/docs` & Pure-Roc `API & Ops` Popover**: Added `Explain SQL` and `Simulate Cedar` buttons in `static/docs.html` and added `Version` + `Datasets API` links in `app/main.roc`'s pure-Roc popover.
+- Bumped OpenAPI (`ETag: "openapi-2.6.0"`), `/api/version`, and Kubernetes tags to **`2.6.0`**.
+
 ## [v2.5.0] — HTTP `Accept` Content Negotiation, SIEM JSONL Audit Export, SQL History Clear & Refreshed `AGENTS.md`
 - **HTTP `Accept` Content Negotiation on `POST /api/query`**: When `?format=` is omitted, `POST /api/query` negotiates `application/vnd.apache.arrow.stream`, `application/vnd.apache.parquet`, `text/csv`, `application/x-ndjson`, or `application/json` directly from the HTTP `Accept` header (with explicit `?format=` still taking precedence).
 - **SIEM JSONL Audit Stream (`GET /audit/recent?format=jsonl`)**: Added newline-delimited JSON (`application/x-ndjson`) output on Admin-only `/audit/recent` for direct SIEM/compliance ingestion.

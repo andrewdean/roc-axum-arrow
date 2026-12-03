@@ -686,7 +686,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.5.0",
+            "version": "2.6.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -698,7 +698,7 @@ fn build_openapi_spec() -> serde_json::Value {
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/datasets": { "get": { "summary": "Cedar-authorized dynamic DATA_DIR dataset catalog discovery (Parquet/CSV format, byte size, SQL alias, RLS/CLS metadata)", "responses": { "200": { "description": "Authorized dataset list" }, "401": { "description": "Unauthenticated" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
-            "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }, { "name": "explain", "in": "query", "schema": { "type": "boolean", "default": false } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/validate": { "post": { "summary": "Admin-only AWS Cedar policy syntax validator & role permissions preview matrix (Action::ViewAudit)", "responses": { "200": { "description": "Candidate policy valid + preview matrix" }, "400": { "description": "Syntax error in candidate Cedar policy" }, "403": { "description": "Denied by Cedar" } } } },
@@ -715,7 +715,7 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-const OPENAPI_ETAG: &str = "\"openapi-2.5.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.6.0\"";
 
 async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
     if headers
@@ -747,7 +747,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -818,6 +818,7 @@ async fn render_prometheus_text(app: &AppState) -> String {
     let audit = app.authz.audit_stats();
     let flight_enabled = usize::from(app.flight_channel.is_some());
     let lat = app.security.query_latency.snapshot();
+    let http_m = app.security.http_metrics.snapshot();
 
     let mut out = format!(
         concat!(
@@ -856,6 +857,15 @@ async fn render_prometheus_text(app: &AppState) -> String {
             "# HELP roc_arrow_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests.\n",
             "# TYPE roc_arrow_rate_limited_total counter\n",
             "roc_arrow_rate_limited_total {rate_limited}\n",
+            "# HELP roc_arrow_active_ws_connections Active authenticated /ws/flight WebSocket connections.\n",
+            "# TYPE roc_arrow_active_ws_connections gauge\n",
+            "roc_arrow_active_ws_connections {active_ws}\n",
+            "# HELP roc_arrow_http_requests_total Total HTTP responses by status class.\n",
+            "# TYPE roc_arrow_http_requests_total counter\n",
+            "roc_arrow_http_requests_total{{status_class=\"2xx\"}} {http_2xx}\n",
+            "roc_arrow_http_requests_total{{status_class=\"3xx\"}} {http_3xx}\n",
+            "roc_arrow_http_requests_total{{status_class=\"4xx\"}} {http_4xx}\n",
+            "roc_arrow_http_requests_total{{status_class=\"5xx\"}} {http_5xx}\n",
             "# HELP roc_arrow_query_duration_ms End-to-end REST SQL and export execution latency in milliseconds.\n",
             "# TYPE roc_arrow_query_duration_ms histogram\n",
         ),
@@ -872,6 +882,11 @@ async fn render_prometheus_text(app: &AppState) -> String {
         deny = audit.deny_total,
         flight_enabled = flight_enabled,
         rate_limited = app.security.total_rate_limited(),
+        active_ws = http_m.active_ws,
+        http_2xx = http_m.status_2xx,
+        http_3xx = http_m.status_3xx,
+        http_4xx = http_m.status_4xx,
+        http_5xx = http_m.status_5xx,
     );
     use std::fmt::Write as _;
     for (bound, c) in lat.bounds_ms.iter().zip(lat.cumulative_counts.iter()) {
@@ -947,6 +962,7 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
         "rate_limited_total": app.security.total_rate_limited(),
         "query_timeout_secs": app.query_timeout.as_secs(),
         "query_latency_ms": app.security.query_latency.snapshot(),
+        "http_metrics": app.security.http_metrics.snapshot(),
     }))
     .into_response()
 }
@@ -1109,6 +1125,8 @@ struct ApiQueryParams {
     format: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    explain: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1197,7 +1215,18 @@ async fn api_query(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let cleaned_sql = match datafusion_engine::validate_readonly_sql(&body.sql) {
+    let raw_sql = if q.explain.unwrap_or(false) {
+        let trimmed = body.sql.trim();
+        if trimmed.to_ascii_lowercase().starts_with("explain ") {
+            trimmed.to_owned()
+        } else {
+            format!("EXPLAIN {trimmed}")
+        }
+    } else {
+        body.sql.clone()
+    };
+
+    let cleaned_sql = match datafusion_engine::validate_readonly_sql(&raw_sql) {
         Ok(s) => s,
         Err(err) => {
             return Ok((
@@ -2461,12 +2490,14 @@ mod tests {
         assert!(text.contains("roc_arrow_audit_decisions_total{decision=\"deny\"}"));
         assert!(text.contains("roc_arrow_flight_enabled 0"));
         assert!(text.contains("roc_arrow_rate_limited_total 0"));
+        assert!(text.contains("roc_arrow_active_ws_connections 0"));
+        assert!(text.contains("roc_arrow_http_requests_total{status_class=\"2xx\"} 0"));
         assert!(text.contains("# TYPE roc_arrow_query_duration_ms histogram"));
         assert!(text.contains("roc_arrow_query_duration_ms_bucket{le=\"+Inf\"} 0"));
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.5.0");
+        assert_eq!(spec["info"]["version"], "2.6.0");
         assert!(spec["paths"]["/docs"].is_object());
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());

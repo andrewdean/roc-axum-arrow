@@ -1128,6 +1128,8 @@ view_header_node = |model| {
                     Html.a([Html.href("/openapi.json"), Html.attr("target", "_blank")], [Html.text("OpenAPI 3.1")]),
                     Html.a([Html.href("/metrics/prometheus"), Html.attr("target", "_blank")], [Html.text("Prometheus")]),
                     Html.a([Html.href("/readyz"), Html.attr("target", "_blank")], [Html.text("Readiness")]),
+                    Html.a([Html.href("/api/version"), Html.attr("target", "_blank")], [Html.text("Version")]),
+                    Html.a([Html.href("/api/datasets?role=${Auth.role_to_str(model.role)}"), Html.attr("target", "_blank")], [Html.text("Datasets API")]),
                     Html.a([Html.href("/api/schema?role=${Auth.role_to_str(model.role)}"), Html.attr("target", "_blank")], [Html.text("Schema API")]),
                 ]),
             ]),

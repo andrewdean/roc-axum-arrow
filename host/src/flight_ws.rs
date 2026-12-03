@@ -138,8 +138,10 @@ pub async fn ws_flight_handler(
     let group_by = q.group_by;
     let value_col = q.value_col;
     let price_col = q.price_col;
+    let http_metrics = app.security.http_metrics.clone();
 
     Ok(ws.on_upgrade(move |socket| async move {
+        let _ws_guard = http_metrics.track_ws();
         let res = match flight_channel {
             Some(ch) => {
                 bridge_flight_to_ws(

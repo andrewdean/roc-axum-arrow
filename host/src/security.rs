@@ -174,6 +174,88 @@ impl LatencyHistogram {
     }
 }
 
+/// Lock-free RED (Rate/Errors) HTTP status counters + active WebSocket connection gauge.
+#[derive(Clone)]
+pub struct HttpMetrics {
+    status_2xx: Arc<AtomicU64>,
+    status_3xx: Arc<AtomicU64>,
+    status_4xx: Arc<AtomicU64>,
+    status_5xx: Arc<AtomicU64>,
+    active_ws: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HttpMetricsSnapshot {
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub active_ws: u64,
+}
+
+pub struct WsConnGuard {
+    active_ws: Arc<AtomicU64>,
+}
+
+impl Drop for WsConnGuard {
+    fn drop(&mut self) {
+        self.active_ws.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Default for HttpMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpMetrics {
+    pub fn new() -> Self {
+        Self {
+            status_2xx: Arc::new(AtomicU64::new(0)),
+            status_3xx: Arc::new(AtomicU64::new(0)),
+            status_4xx: Arc::new(AtomicU64::new(0)),
+            status_5xx: Arc::new(AtomicU64::new(0)),
+            active_ws: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn record_status(&self, status: StatusCode) {
+        match status.as_u16() {
+            200..=299 => {
+                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn track_ws(&self) -> WsConnGuard {
+        self.active_ws.fetch_add(1, Ordering::Relaxed);
+        WsConnGuard {
+            active_ws: self.active_ws.clone(),
+        }
+    }
+
+    pub fn snapshot(&self) -> HttpMetricsSnapshot {
+        HttpMetricsSnapshot {
+            status_2xx: self.status_2xx.load(Ordering::Relaxed),
+            status_3xx: self.status_3xx.load(Ordering::Relaxed),
+            status_4xx: self.status_4xx.load(Ordering::Relaxed),
+            status_5xx: self.status_5xx.load(Ordering::Relaxed),
+            active_ws: self.active_ws.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SecurityConfig {
     pub is_prod: bool,
@@ -181,6 +263,7 @@ pub struct SecurityConfig {
     pub global_limiter: TokenBucketLimiter,
     pub export_limiter: TokenBucketLimiter,
     pub query_latency: LatencyHistogram,
+    pub http_metrics: HttpMetrics,
 }
 
 impl SecurityConfig {
@@ -215,6 +298,7 @@ impl SecurityConfig {
             global_limiter,
             export_limiter,
             query_latency: LatencyHistogram::new(),
+            http_metrics: HttpMetrics::new(),
         }
     }
 
@@ -226,6 +310,7 @@ impl SecurityConfig {
             global_limiter: TokenBucketLimiter::disabled(),
             export_limiter: TokenBucketLimiter::new(1.0, 20.0),
             query_latency: LatencyHistogram::new(),
+            http_metrics: HttpMetrics::new(),
         }
     }
 
@@ -357,6 +442,7 @@ pub async fn security_headers_middleware(
     {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
+    sec.http_metrics.record_status(resp.status());
     if sec.access_log_json {
         let ts_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -436,5 +522,25 @@ mod tests {
         assert_eq!(cache_control_for_path("/export"), Some("no-store"));
         assert_eq!(cache_control_for_path("/session/s_1/stream"), Some("no-store"));
         assert_eq!(cache_control_for_path("/healthz"), None);
+    }
+
+    #[test]
+    fn http_metrics_tracks_status_classes_and_ws_raii_guard() {
+        let m = HttpMetrics::new();
+        m.record_status(StatusCode::OK);
+        m.record_status(StatusCode::NOT_MODIFIED);
+        m.record_status(StatusCode::FORBIDDEN);
+        m.record_status(StatusCode::INTERNAL_SERVER_ERROR);
+        {
+            let _g1 = m.track_ws();
+            let _g2 = m.track_ws();
+            assert_eq!(m.snapshot().active_ws, 2);
+        }
+        let snap = m.snapshot();
+        assert_eq!(snap.status_2xx, 1);
+        assert_eq!(snap.status_3xx, 1);
+        assert_eq!(snap.status_4xx, 1);
+        assert_eq!(snap.status_5xx, 1);
+        assert_eq!(snap.active_ws, 0);
     }
 }

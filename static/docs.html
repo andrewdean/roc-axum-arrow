@@ -136,7 +136,9 @@
           <option value="iex_trader">iex_trader</option>
         </select>
         <button type="button" id="btn-run-sql" class="primary">Run POST /api/query</button>
+        <button type="button" id="btn-explain-sql">Explain SQL</button>
         <button type="button" id="btn-datasets">GET /api/datasets</button>
+        <button type="button" id="btn-cedar-check">Simulate Cedar</button>
         <button type="button" id="btn-version">GET /api/version</button>
       </div>
       <textarea id="try-sql" aria-label="Read-only SQL query">SELECT venue, venue_name, region FROM venues ORDER BY venue</textarea>
@@ -230,8 +232,23 @@
         body: JSON.stringify({ sql: sqlEl.value }),
       });
     });
+    document.getElementById('btn-explain-sql').addEventListener('click', () => {
+      const role = encodeURIComponent(roleEl.value);
+      runRequest(`/api/query?format=json&explain=true&role=${role}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: sqlEl.value }),
+      });
+    });
     document.getElementById('btn-datasets').addEventListener('click', () => {
       runRequest(`/api/datasets?role=${encodeURIComponent(roleEl.value)}`);
+    });
+    document.getElementById('btn-cedar-check').addEventListener('click', () => {
+      runRequest('/api/cedar/check?role=admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: roleEl.value, action: 'Query', dataset: 'account-000.csv' }),
+      });
     });
     document.getElementById('btn-version').addEventListener('click', () => {
       runRequest('/api/version');

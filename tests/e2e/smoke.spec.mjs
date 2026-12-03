@@ -232,6 +232,17 @@ async function run() {
   assert.ok(qEmeaJson.row_count > 0 && qEmeaJson.rows.every((r) => r.currency_code === 'EUR' || r.currency_code === 'GBP'), 'EMEA /api/query must enforce Cedar RLS');
   assert.ok(qEmeaJson.columns.every((c) => c.name !== 'external_account_number'), 'EMEA /api/query must enforce Cedar CLS');
 
+  // Dry-run DataFusion EXPLAIN via `?explain=true` proving Cedar RLS predicate pushdown
+  const qExplain = await page.request.post(`${BASE_URL}/api/query?role=emea_desk&explain=true`, {
+    data: { sql: 'SELECT currency_code FROM accounts' },
+  });
+  assert.equal(qExplain.status(), 200);
+  const qExplainJson = await qExplain.json();
+  assert.ok(
+    qExplainJson.rows.some((r) => String(r.plan_type) === 'logical_plan' && String(r.plan).toLowerCase().includes('eur')),
+    'EXPLAIN via POST /api/query?explain=true must show Cedar RLS pushdown',
+  );
+
   const qNdjson = await page.request.post(`${BASE_URL}/api/query?role=admin&format=ndjson`, {
     data: { sql: 'SELECT venue, venue_name FROM venues ORDER BY venue' },
   });
@@ -392,7 +403,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.5.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.6.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -421,7 +432,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.5.0');
+  assert.equal(verJson.version, '2.6.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();
@@ -440,6 +451,8 @@ async function run() {
   assert.ok(promText.includes('roc_arrow_rate_limited_total'), 'expected Prometheus rate-limit counter');
   assert.ok(promText.includes('# TYPE roc_arrow_query_duration_ms histogram'), 'expected Prometheus query latency histogram');
   assert.ok(/roc_arrow_query_duration_ms_count [1-9]/.test(promText), 'expected recorded query latency histogram samples');
+  assert.ok(promText.includes('# TYPE roc_arrow_active_ws_connections gauge'), 'expected active WS gauge');
+  assert.ok(/roc_arrow_http_requests_total\{status_class="2xx"\} [1-9]/.test(promText), 'expected HTTP 2xx RED counter');
 
   // 8c. Air-gapped interactive OpenAPI 3.1 explorer (`GET /docs`)
   await page.goto(`${BASE_URL}/docs`, { waitUntil: 'domcontentloaded' });
