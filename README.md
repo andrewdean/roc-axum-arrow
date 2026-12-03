@@ -1,8 +1,8 @@
-# roc-axum-arrow (`v2.4.0`)
+# roc-axum-arrow (`v2.5.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
-See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.4.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.5.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
 
 ---
 
@@ -89,7 +89,7 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 127 unit & integration tests (85 Roc + 41 Rust host + 1 Arrow Flight gRPC)
+# Run all 128 unit & integration tests (85 Roc + 42 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -136,7 +136,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
 | `mise run lint` | Run CI-parity `roc check` + `cargo clippy -- -D warnings` (`host/` + `flight-server/`) |
-| `mise run test` | Run all 127 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 128 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run build-all` | Build both `./data-explorer` and `./flight-server/target/release/flight-server` |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |

@@ -254,6 +254,24 @@ async function run() {
   const arrowBuf = await qArrow.body();
   assert.ok(arrowBuf.length > 32 && arrowBuf[0] === 0xff && arrowBuf[1] === 0xff && arrowBuf[2] === 0xff && arrowBuf[3] === 0xff, 'expected Arrow IPC continuation marker');
 
+  // Content negotiation via Accept header (no ?format= param)
+  const qAcceptArrow = await page.request.post(`${BASE_URL}/api/query?role=admin`, {
+    headers: { Accept: 'application/vnd.apache.arrow.stream' },
+    data: { sql: 'SELECT venue FROM venues ORDER BY venue' },
+  });
+  assert.equal(qAcceptArrow.status(), 200);
+  assert.ok(
+    (qAcceptArrow.headers()['content-type'] || '').includes('application/vnd.apache.arrow.stream'),
+    'expected Accept-negotiated Arrow IPC stream',
+  );
+
+  // SIEM JSONL streaming format on GET /audit/recent?format=jsonl
+  const auditJsonl = await page.request.get(`${BASE_URL}/audit/recent?role=admin&limit=10&format=jsonl`);
+  assert.equal(auditJsonl.status(), 200);
+  assert.ok((auditJsonl.headers()['content-type'] || '').includes('application/x-ndjson'));
+  const auditLines = (await auditJsonl.text()).trim().split('\n').filter(Boolean);
+  assert.ok(auditLines.length >= 1 && JSON.parse(auditLines[0]).decision, 'expected valid JSONL audit records');
+
   const qDrop = await page.request.post(`${BASE_URL}/api/query?role=admin`, {
     data: { sql: 'DROP TABLE equities' },
   });
@@ -374,7 +392,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.4.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.5.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -403,7 +421,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.4.0');
+  assert.equal(verJson.version, '2.5.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

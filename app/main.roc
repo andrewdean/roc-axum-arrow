@@ -1055,6 +1055,7 @@ apply_filter = |active_view, key, val| match active_view {
                     Err(_) => Err(UnknownFilter(val))
                 }
             }
+            "sql_history_clear" => Ok(SqlWorkbenchView({ ..sw, history: [] }))
             other => Err(UnknownFilter(other))
         }
 }
@@ -1432,7 +1433,7 @@ view_toolbar_node = |model| {
                     if sw.history.is_empty() {
                         []
                     } else {
-                        var $chips = [Html.span([Html.class("filter-label")], [Html.text("Recent")])]
+                        var $chips = [Html.span([Html.class("filter-label")], [Html.text("Recent (${sw.history.len().to_str()})")])]
                         var $idx = 0.U64
                         for h_sql in sw.history {
                             $chips = $chips.append(
@@ -1447,6 +1448,9 @@ view_toolbar_node = |model| {
                             )
                             $idx = $idx + 1
                         }
+                        $chips = $chips.append(
+                            filter_btn(sid, "sql_history_clear", "1", "Clear", "clear-all", False),
+                        )
                         [Html.div([Html.class("filter-group"), Html.role("group"), Html.aria_label("Recent SQL queries")], $chips)]
                     }
                 explain_cls = if sw.explain { "sql-explain-btn active" } else { "sql-explain-btn" }
@@ -2053,7 +2057,8 @@ expect {
     (m1, _) = update(m0, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT COUNT(*) AS n FROM equities\",\"explainMode\":\"false\"}" }))
     (m1e, _) = update(m1, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT * FROM accounts\",\"explainMode\":\"true\"}" }))
     (m1h, _) = update(m1e, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"sql_history\",\"filterVal\":\"1\"}" }))
-    (m2, _) = update(m1h, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
+    (m1c, _) = update(m1h, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"sql_history_clear\",\"filterVal\":\"1\"}" }))
+    (m2, _) = update(m1c, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
     exp_spec = grid_query_spec(m1e.role, m1e.active_view, m1e.grid_query_raw)
     hist_spec = grid_query_spec(m1h.role, m1h.active_view, m1h.grid_query_raw)
     subscriptions(m1).len() == 3
@@ -2062,7 +2067,8 @@ expect {
         and view_toolbar(m1).contains("Run SQL")
         and view_toolbar(m1).contains("Explain Plan")
         and view_toolbar(m1).contains("Copy cURL")
-        and view_toolbar(m1).contains("Recent")
+        and view_toolbar(m1e).contains("Recent (2)")
+        and !view_toolbar(m1c).contains("Recent (")
         and exp_spec.filter.contains("EXPLAIN SELECT * FROM accounts")
         and hist_spec.filter.contains("SELECT COUNT(*) AS n FROM equities")
         and view_toolbar(m2).contains("SQL Workbench Denied by AWS Cedar")

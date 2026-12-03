@@ -8,8 +8,15 @@ Read `DESIGN.md` before making structural changes.
 3. Always verify HMAC tickets in `host/src/flight_ws.rs` *before* calling `ws.on_upgrade(...)`.
 4. When updating `host/src/ffi.rs`, verify `RocOps` field order against the locally installed `roc` 0.1.0 compiler (`roc glue` / `roc-platform-template-rust`).
 
-## Immediate Next Tasks
-- [ ] Run `cargo check --manifest-path host/Cargo.toml` and resolve any crate/MSRV adjustments.
-- [ ] Sync `platform/main.roc` `step_for_host` JSON serialization helpers with `host/src/ffi.rs`.
-- [ ] Add `roc test` unit tests for `app/Domain/Grid.roc` and `app/main.roc` (`update` transitions).
-- [ ] Point `FLIGHT_ADDR` to your real Arrow Flight server and verify end-to-end streaming.
+## Completed Foundations (`v0.1.0` → `v2.5.0`)
+- [x] `host/` Axum 0.8 + Arrow 54 + DataFusion 46 + Parquet 54 + AWS Cedar 4.15 + Tonic `rustls` mTLS builds cleanly with `cargo clippy -- -D warnings`.
+- [x] `platform/main.roc` binary `Wire` FFI synced with `host/src/{ffi,wire}.rs` (`OwnedRocModel` + `roc_drop_model`, verified `0` leaked bytes under macOS `leaks`).
+- [x] Full unit & integration test suite (`mise run test`: 85 Roc + 42 Rust host + 1 Arrow Flight gRPC).
+- [x] Standalone `flight-server/` verified end-to-end across all 4 pushdown modes, live CDC, mTLS, dynamic `DATA_DIR` SQL discovery, and standard `ListFlights`/`GetSchema`/`GetFlightInfo`.
+
+## Standard Verification Workflow
+- `mise run lint` — `roc check` + `cargo clippy -- -D warnings` (`host/` + `flight-server/`).
+- `mise run test` — Run all Roc, Rust host, and Arrow Flight tests.
+- `mise run build-all` — Build `./data-explorer` and `./flight-server/target/release/flight-server`.
+- `mise run bench` — Run repeatable 10M-row benchmark suite (`scripts/bench.mjs`).
+- `BASE_URL=http://127.0.0.1:<port> CEDAR_POLICY_FILE=<tmp.cedar> node tests/e2e/smoke.spec.mjs` — Run full Playwright E2E suite (Embedded & Arrow Flight modes).

@@ -686,7 +686,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.4.0",
+            "version": "2.5.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -715,7 +715,7 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-const OPENAPI_ETAG: &str = "\"openapi-2.4.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.5.0\"";
 
 async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
     if headers
@@ -747,7 +747,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -955,15 +955,17 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
 struct AuditRecentQuery {
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
-/// Cedar-authorized (`Action::"ViewAudit"`) recent audit log JSON endpoint (`GET /audit/recent?limit=100`).
+/// Cedar-authorized (`Action::"ViewAudit"`) recent audit log endpoint (`GET /audit/recent?limit=100&format=json|jsonl`).
 async fn audit_recent(
     State(app): State<AppState>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
     Query(q): Query<AuditRecentQuery>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let query_str = raw_query.unwrap_or_default();
     let principal = app.authn.authenticate(&headers, &query_str).await?;
     let decision = app.authz.authorize_principal(
@@ -977,10 +979,30 @@ async fn audit_recent(
         return Err(StatusCode::FORBIDDEN);
     }
     let limit = q.limit.unwrap_or(100);
+    let events = app.authz.recent_audit_events(limit);
+    let wants_jsonl = q
+        .format
+        .as_deref()
+        .is_some_and(|f| matches!(f.to_ascii_lowercase().as_str(), "jsonl" | "ndjson"));
+    if wants_jsonl {
+        let mut out = String::new();
+        for ev in events {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        return Ok((
+            [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+            out,
+        )
+            .into_response());
+    }
     Ok(Json(serde_json::json!({
         "stats": app.authz.audit_stats(),
-        "events": app.authz.recent_audit_events(limit),
-    })))
+        "events": events,
+    }))
+    .into_response())
 }
 
 /// Cedar-authorized dynamic dataset catalog discovery (`GET /api/datasets`).
@@ -1092,6 +1114,34 @@ struct ApiQueryParams {
 #[derive(serde::Deserialize)]
 struct ApiQueryBody {
     sql: String,
+}
+
+fn resolve_query_format(param: Option<&str>, headers: &HeaderMap) -> &'static str {
+    if let Some(raw) = param.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "csv" => "csv",
+            "parquet" => "parquet",
+            "arrow" | "ipc" => "arrow",
+            "ndjson" | "jsonl" => "ndjson",
+            _ => "json",
+        };
+    }
+    if let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        let a = accept.to_ascii_lowercase();
+        if a.contains("application/vnd.apache.arrow.stream") {
+            return "arrow";
+        }
+        if a.contains("application/vnd.apache.parquet") {
+            return "parquet";
+        }
+        if a.contains("text/csv") {
+            return "csv";
+        }
+        if a.contains("application/x-ndjson") || a.contains("application/jsonl") {
+            return "ndjson";
+        }
+    }
+    "json"
 }
 
 fn attach_query_meta_headers(
@@ -1246,13 +1296,9 @@ async fn api_query(
     app.security.query_latency.observe(elapsed);
     let elapsed_ms = (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let total_batch_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    let format = q
-        .format
-        .as_deref()
-        .unwrap_or("json")
-        .to_ascii_lowercase();
+    let format = resolve_query_format(q.format.as_deref(), &headers);
 
-    let (mut resp, reported_rows) = match format.as_str() {
+    let (mut resp, reported_rows) = match format {
         "csv" => {
             let data = DataCatalog::export_batches_to_csv(&batches)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -2420,7 +2466,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.4.0");
+        assert_eq!(spec["info"]["version"], "2.5.0");
         assert!(spec["paths"]["/docs"].is_object());
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());
@@ -2432,5 +2478,23 @@ mod tests {
         assert!(spec["paths"]["/api/cedar/reload"].is_object());
         assert!(spec["paths"]["/audit/recent"].is_object());
         assert!(spec["paths"]["/ws/flight"].is_object());
+    }
+
+    #[test]
+    fn query_format_negotiates_param_and_accept_header() {
+        let mut h = HeaderMap::new();
+        assert_eq!(resolve_query_format(None, &h), "json");
+        assert_eq!(resolve_query_format(Some("parquet"), &h), "parquet");
+
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/vnd.apache.arrow.stream"),
+        );
+        assert_eq!(resolve_query_format(None, &h), "arrow");
+        // Explicit query param takes precedence over Accept header.
+        assert_eq!(resolve_query_format(Some("csv"), &h), "csv");
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/x-ndjson"));
+        assert_eq!(resolve_query_format(None, &h), "ndjson");
     }
 }
