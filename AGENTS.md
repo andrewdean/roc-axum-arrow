@@ -12,12 +12,12 @@ Read `DESIGN.md` before making structural changes.
 - [x] `host/` Axum 0.8 + Arrow 54 + DataFusion 46 + Parquet 54 + AWS Cedar 4.15 + Tonic `rustls` mTLS builds cleanly with `cargo clippy -- -D warnings`.
 - [x] `platform/main.roc` binary `Wire` FFI synced with `host/src/{ffi,wire}.rs` (`OwnedRocModel` + `roc_drop_model`, verified `0` leaked bytes under macOS `leaks`).
 - [x] Four air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>`, `<arrow-kpi>`, `<arrow-sql-editor>` CodeMirror 6 SQL + Cedar CLS Schema Explorer + DataFusion `EXPLAIN` viewer).
-- [x] Full unit & integration test suite (`mise run test`: 85 Roc + 43 Rust host + 1 Arrow Flight gRPC).
+- [x] Full unit & integration test suite (`mise run test`: 85 Roc + 9 `query-core` + 44 Rust host + 1 Arrow Flight gRPC = 139 tests).
 - [x] Standalone `flight-server/` verified end-to-end across all 4 pushdown modes, live CDC, mTLS, dynamic `DATA_DIR` SQL discovery, native `--health-check`, and standard `ListFlights`/`GetSchema`/`GetFlightInfo`.
 
 ## Standard Verification Workflow
-- `mise run lint` — `roc check` + `cargo clippy -- -D warnings` (`host/` + `flight-server/`).
-- `mise run test` — Run all Roc, Rust host, and Arrow Flight tests.
-- `mise run build-all` — Build `./data-explorer` and `./flight-server/target/release/flight-server`.
+- `mise run lint` — `roc check` + `cargo clippy -- -D warnings` (workspace: `crates/query-core`, `host/`, `flight-server/`).
+- `mise run test` — Run all Roc, `query-core`, Rust host, and Arrow Flight tests.
+- `mise run build-all` — Build `./data-explorer` and `./target/release/flight-server`.
 - `mise run bench` — Run repeatable 10M-row benchmark suite (`scripts/bench.mjs`).
 - `BASE_URL=http://127.0.0.1:<port> CEDAR_POLICY_FILE=<tmp.cedar> node tests/e2e/smoke.spec.mjs` — Run full Playwright E2E suite (Embedded & Arrow Flight modes).
