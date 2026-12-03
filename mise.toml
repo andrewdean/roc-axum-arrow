@@ -101,3 +101,7 @@ run = "roc run app/main.roc"
 [tasks.bench]
 description = "Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench, RSS)"
 run = "node scripts/bench.mjs"
+
+[tasks.load-bench]
+description = "Run DESIGN.md Section 8 concurrent load & data-plane benchmark suite (cross-arch)"
+run = "node scripts/load-bench.mjs"

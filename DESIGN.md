@@ -199,7 +199,7 @@ sequenceDiagram
 
 Roc's platform linker drives final binary linking:
 
-1. Cargo compiles `host/` as `crate-type = ["staticlib"]` (`host/Cargo.toml`) → `host/target/release/libhost.a`.
+1. Cargo compiles `host/` as `crate-type = ["staticlib"]` (`host/Cargo.toml`, workspace root `Cargo.toml` sharing `crates/query-core`) → `target/release/libhost.a`.
 2. `mise run host-build` installs `libhost.a` into `platform/targets/<roc-target>/libhost.a` (`arm64mac`, `x64mac`, `x64glibc`, `arm64glibc`) and writes a cache stamp (`platform/targets/.host-built`).
 3. `platform/main.roc` provides three native C-ABI entrypoints (single-underscore names, since `roc__` is reserved in Roc 0.1.0):
    * `"roc_init": List(U8) -> (Box(Model), List(U8))`
@@ -283,7 +283,7 @@ When `FLIGHT_ADDR` is unset, `DataCatalog` + `DataFusionEngine` + `LiveFeed` exe
 * **Apache DataFusion 46 Engine (`host/src/datafusion_engine.rs`):** Registers out-of-core Parquet tables via `register_parquet` (predicate pushdown, row-group pruning, column projection) or zero-copy cached `MemTable`s. Compiles Roc `Query` IR (`Eq`, `Contains`, `InList`), `JoinSpec` multi-table joins (`trades-10m ⋈ venues-000`), and compound AG Grid `AND`/`OR`/`inRange` filters into type-safe DataFusion `Expr` trees (zero SQL string interpolation). Powers `mode=summary` (`<arrow-kpi>`: `row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), joined queries (`paged`/`aggregate`/`summary`/`/export`), full `QUERY_ENGINE=datafusion` paging, and `FLIGHT_ADDR` parity.
 * **Schema-agnostic `LiveFeed` CDC (`host/src/live_feed.rs`):** Samples 512 evenly strided rows across any dataset's full range and broadcasts realistic `[0x02 Upsert]` and `[0x03 Remove]` Arrow `RecordBatch` deltas (~400 ms) **only while at least one subscriber is connected** (`0` background tasks when idle). Every tick is filtered through the exact verified ticket predicates (including RLS!) before reaching `<arrow-grid>` or `<arrow-chart>`.
 * **Ticket-authenticated CSV & Zstd Parquet export (`GET /export?ticket=...&format=csv|parquet`):** Streams the exact authorized filtered/joined/RLS-enforced slice (up to 500,000 rows) as CSV or Zstd-compressed Apache Parquet—working identically against embedded DataCatalog, DataFusion joins, and `FLIGHT_ADDR`.
-* **Pre-sorted `O(1)` sorts, parallel Top-K & parallel group-by:** Retains `detect_sorted_asc_columns` (`<0.1 ms`), parallel `std::thread::scope` key-packed Top-K (`select_nth_unstable`), low-cardinality `Utf8` bucket counting sort (`13–29 ms`), and parallel group-by aggregation (`11 ms` across 10M rows).
+* **Pre-sorted `O(1)` sorts, Rayon parallel Top-K & parallel group-by:** Retains `detect_sorted_asc_columns` (`<0.1 ms`), per-batch `BoundPredicate<'a>` hoisting, Rayon work-stealing parallel scans/Top-K (`select_nth_unstable`), low-cardinality `Utf8` bucket counting sort (`20–25 ms`), and parallel group-by aggregation (`8.4 ms` across 10M rows), scaling cleanly across Linux x86_64 (AMD/Intel), Linux ARM64, and macOS.
 
 ### 5.4 Standalone Apache Arrow Flight gRPC Server (`flight-server/`) & Full Mode Parity (`FLIGHT_ADDR`)
 

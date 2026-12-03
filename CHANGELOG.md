@@ -2,6 +2,19 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.9.0] — Functional Rust Workspace Refactor (`crates/query-core`), Compile-Time Security Typestates & Rayon Data Plane
+- **Shared Cargo Workspace Crate (`crates/query-core`)**: Extracted unified domain newtypes (`DatasetSource`, `RowLimit`, `BatchSize`, `PageRange`), `QuerySpec`, tagged `FlightRpc`, AST-parsed `ReadOnlySql` (`sqlparser`), `ScopedSession → VerifiedPlan`, `DataFrameStage<Filtered → ClsApplied>`, and `QueryError` (`thiserror`) shared between `host/` and `flight-server/`.
+- **Compile-Time Security & Protocol Typestates**:
+  - `SignedTicket → VerifiedTicket → AuthorizedTicket`, `HmacSecret`, `SessionId`, and sealed `AuthorizedFilter` in `host/src/{tickets,authz}.rs`.
+  - `FlightUpgrade<RawUpgrade → OriginChecked → TicketChecked → AuthorizedUpgrade>` and `ArrowWsSession<AwaitingSchema → SchemaSent>` in `host/src/flight_ws.rs`.
+  - Composable Axum extractors (`SameOrigin`, `Path<SessionId>`, `AuthenticatedUser`, `AuthorizedAdmin`), `ApiError`, startup-parsed `AllowedOrigins`, `SessionIdentity`, `TeaLifecycle`, `MetricsSnapshot`, and zero-allocation disabled variants (`TokenBucketLimiter`, `FileSink::Disabled`, `FlightTransport::Embedded`).
+- **Functional Data Plane & Hot-Path Optimizations**:
+  - Extracted deterministic `SyntheticFeed` + generic `sample_primitive<T>` in `host/src/live_feed.rs`.
+  - Added private RAII `OwnedRocList` drop guard in `host/src/ffi.rs`, slice-splitting `WireReader` in `host/src/wire.rs`, and `VecDeque` + zero-alloc `LogEntryRef` in `host/src/replay.rs`.
+  - Migrated `host/src/catalog.rs` to `RowLoc`/`OrderKey` newtypes, per-batch `BoundPredicate<'a>` hoisting, lazy `filtered_row_indices`, and architecture-agnostic Rayon work-stealing pipelines (removing the 16-worker ceiling for 32–128 core Linux x86_64/ARM64 hosts).
+- **Bugs Fixed**: Unified `kpi_summary_schema` (`avg_val`/`min_val`/`max_val`), unified `__auto__` numeric aggregation, accepted both `snake_case`/`camelCase` `PredicateOp` aliases, fixed Flight live-CDC `liveTicks` control field, routed `information_schema` locally in `/export`, enforced fail-closed Cedar CLS on Flight `summary`/`aggregate`, and mapped `QueryError` to proper gRPC `Status` codes.
+- **Repeatable Concurrent Load Harness (`scripts/load-bench.mjs`, `mise run load-bench`)**: Added cross-arch DESIGN.md Section 8 concurrent load benchmark; post-FP Arrow Flight Host RSS dropped **24.9%** (`43.0 MB` → `32.3 MB`) and Flight queries improved **-7.7% to -15.5%**.
+
 ## [v2.8.0] — 4th Light-DOM Island `<arrow-sql-editor>` (CodeMirror 6 SQL Editor, Cedar CLS Schema Explorer & DataFusion `EXPLAIN` Viewer)
 - **4th Air-Gapped Light-DOM Island (`static/arrow-sql-editor.js`, `static/vendor/codemirror-sql.mjs`, `app/main.roc`)**: Replaced the plain `<textarea>` in SQL Workbench with a dedicated `<arrow-sql-editor>` Custom Element powered by a vendored 129 KB gzipped CodeMirror 6 ESM bundle (zero CDN, zero Web Workers, zero CSP relaxations, zero Rust changes required to add the island).
 - **Live Cedar CLS-Scoped Autocomplete & Schema Explorer Drawer**: Fetches `GET /api/schema?role=<role>` once per role to populate CodeMirror's PostgreSQL/DataFusion SQL autocomplete and an interactive `Schema (N)` drawer where clicking any Cedar-authorized table or column inserts it at the cursor.

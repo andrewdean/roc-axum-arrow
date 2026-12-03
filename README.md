@@ -1,15 +1,16 @@
-# roc-axum-arrow (`v2.8.0`)
+# roc-axum-arrow (`v2.9.0`)
 
-A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
+A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC + Rayon)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
 
-See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.8.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.9.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
 
 ---
 
 ## Architecture at a Glance
 
 - **Pure-Roc Control Plane (`app/`, `platform/`)** — Compiles to native machine code linked statically with `libhost.a`. All domain ADTs (`Auth`, `Equity`, `Account`, `Trade`, `VenueAnalytics`, `SqlWorkbench`), TEA `init`/`update`/`subscriptions`, declarative `Query` IR (`Eq`/`Contains`/`InList`/`JoinSpec`), URL navigation codec, and XSS-safe HTML views live purely in Roc. Zero Arrow bytes ever cross into Roc.
-- **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC session IDs, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, pre-upgrade `Origin` + HMAC-SHA256 ticket verification, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 46 / Parquet 54 / `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)**, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
+- **Shared Query Core Crate (`crates/query-core/`)** — Workspace-shared boundary newtypes (`DatasetSource`, `RowLimit`, `BatchSize`, `PageRange`), `QuerySpec`, `FlightRpc` tagged enum, AST-verified `ReadOnlySql`, `ScopedSession → VerifiedPlan`, `DataFrameStage<Filtered → ClsApplied>` typestate, and unified `QueryError` shared between `host/` and `flight-server/`.
+- **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC `SessionId`, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, compile-time `FlightUpgrade` + `ArrowWsSession` typestates enforcing pre-upgrade `Origin` + HMAC + Cedar checks, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 46 / Parquet 54 / Rayon-parallel `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)**, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
 - **Standalone Arrow Flight gRPC Server (`flight-server/`)** — Out-of-process Apache Arrow Flight + DataFusion 46 + Parquet 54 engine executing `page_meta`, `page`, `aggregate`, `summary`, `live_cdc`, and Cedar-scoped `__sql__` SQL Workbench views remotely over gRPC (~13.9 MB host RSS at 10M-row scale).
 - **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Four synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet/Arrow export, and `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped schema autocomplete + syntax-highlighted DataFusion `EXPLAIN` plan viewer) isolated with `data-ignore` + `data-ignore-morph`.
 
@@ -89,11 +90,14 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 129 unit & integration tests (85 Roc + 43 Rust host + 1 Arrow Flight gRPC)
+# Run all 139 unit & integration tests (85 Roc + 9 query-core + 44 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
 mise run bench
+
+# Run DESIGN.md Section 8 concurrent load & data-plane benchmark suite
+mise run load-bench
 
 # Run full Playwright E2E suite (zero-CDN, 3-island sync, RLS/CLS, SQL Workbench, Cedar hot-reload, Prometheus)
 BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests/e2e/smoke.spec.mjs
@@ -135,10 +139,11 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run lint` | Run CI-parity `roc check` + `cargo clippy -- -D warnings` (`host/` + `flight-server/`) |
-| `mise run test` | Run all 129 tests (`host-test`, `flight-test`, `roc-test`) |
-| `mise run build-all` | Build both `./data-explorer` and `./flight-server/target/release/flight-server` |
+| `mise run lint` | Run CI-parity `roc check` + `cargo clippy --workspace --all-targets -- -D warnings` |
+| `mise run test` | Run all 139 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run build-all` | Build both `./data-explorer` and `./target/release/flight-server` |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
+| `mise run load-bench` | Run DESIGN.md Section 8 concurrent load & data-plane benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |
 | `mise run dev` | Fast Roc-only `roc run app/main.roc` with SSE action replay |
