@@ -38,6 +38,7 @@ class ArrowKpi extends HTMLElement {
     'value-col',
     'value-label',
     'price-label',
+    'can-export',
   ];
 
   #mountEl = null;
@@ -239,7 +240,8 @@ class ArrowKpi extends HTMLElement {
     badge.textContent = timing ? `${this.#engine} · ${timing}` : this.#engine;
     meta.append(badge);
 
-    if (ticket) {
+    const canExport = this.getAttribute('can-export') !== 'false';
+    if (ticket && canExport) {
       const csvA = document.createElement('a');
       csvA.className = 'export-link';
       csvA.href = csvHref;
@@ -253,6 +255,12 @@ class ArrowKpi extends HTMLElement {
       pqA.textContent = 'Export Parquet';
 
       meta.append(csvA, pqA);
+    } else if (ticket && !canExport) {
+      const denied = document.createElement('span');
+      denied.className = 'export-denied-badge';
+      denied.title = 'Denied by AWS Cedar policy (Action::Export)';
+      denied.textContent = 'Export Denied (Cedar)';
+      meta.append(denied);
     }
 
     strip.append(grid, meta);

@@ -23,18 +23,25 @@ jobs:
           mise run build
           cargo build --release --manifest-path flight-server/Cargo.toml
 
-      - name: Verify embedded DataFusion server + Playwright E2E
+      - name: Verify embedded DataFusion server + Playwright E2E (incl. Cedar hot-reload)
         run: |
+          python3 - <<'PY'
+          with open("trades-10m.csv", "w") as f:
+              f.write("trade_id,symbol,side,venue,price,quantity\n")
+              for i, v in enumerate(["NYSE", "NASDAQ", "IEX", "BATS"] * 5, start=1):
+                  f.write(f"{i},AAPL,{'BUY' if i % 2 else 'SELL'},{v},{180.0 + i:.2f},{100 * i}\n")
+          PY
+          cp policies/authz.cedar /tmp/ci-authz.cedar
           npm install --no-save playwright
           npx playwright install --with-deps chromium
-          BIND_ADDR=127.0.0.1:3030 ./data-explorer &
+          BIND_ADDR=127.0.0.1:3030 CEDAR_POLICY_FILE=/tmp/ci-authz.cedar ./data-explorer &
           SERVER_PID=$!
           trap "kill $SERVER_PID 2>/dev/null || true" EXIT
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:3030/healthz && break
             sleep 0.5
           done
-          BASE_URL=http://127.0.0.1:3030 node tests/e2e/smoke.spec.mjs
+          BASE_URL=http://127.0.0.1:3030 CEDAR_POLICY_FILE=/tmp/ci-authz.cedar node tests/e2e/smoke.spec.mjs
 
       - name: Verify External Arrow Flight gRPC mode (FLIGHT_ADDR)
         run: |

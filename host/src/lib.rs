@@ -55,6 +55,8 @@ type HmacSha256 = Hmac<Sha256>;
 const SSE_CHANNEL_CAPACITY: usize = 16;
 const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 300;
 const TICKET_PLACEHOLDER: &str = "__FLIGHT_TICKET__";
+const CAN_EXPORT_PLACEHOLDER: &str = "__CAN_EXPORT__";
+const LIVE_TAPE_DATASET: &str = "trades-10m.csv";
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct ActiveIslandSub {
@@ -307,6 +309,37 @@ async fn serve() -> anyhow::Result<()> {
         }
     });
 
+    // Live Cedar policy hot-reload watcher: checks `.cedar` mtime/length every 500 ms and
+    // pushes updated capabilities + fresh tickets to all open SSE tabs with zero restart.
+    let cedar_watch_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if cedar_watch_state.authz.reload_if_changed() {
+                let active_ids: Vec<String> = cedar_watch_state
+                    .sessions
+                    .read()
+                    .await
+                    .keys()
+                    .cloned()
+                    .collect();
+                for sid in active_ids {
+                    let _ = run_http_action_with_boot(
+                        &cedar_watch_state,
+                        &sid,
+                        "/sync-caps",
+                        "{}",
+                        "",
+                        "",
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
@@ -381,6 +414,7 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
+    let _ = app.authz.reload_if_changed();
     let active_sessions = app.sessions.read().await.len();
     let cached_datasets = app.catalog.cached_dataset_count();
     let (query_cache_entries, query_cache_hits, query_cache_misses) =
@@ -398,6 +432,7 @@ async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
         "authz_engine": "cedar-4.15",
         "cedar_policies": app.authz.policy_count(),
         "cedar_source": app.authz.source_label(),
+        "cedar_reloads": app.authz.reload_count(),
     }))
 }
 
@@ -609,11 +644,24 @@ async fn run_http_action_with_boot(
         tea.role = CedarAuthorizer::normalize_role(r);
     }
 
-    let force_resync = path == "/init" || path == "/refresh-tickets";
+    let force_resync = path == "/init" || path == "/refresh-tickets" || path == "/sync-caps";
+    let can_live_tape = app
+        .authz
+        .capabilities_for(&tea.role, LIVE_TAPE_DATASET)
+        .can_live_tape;
+    let can_live_tape_str = if can_live_tape { "true" } else { "false" };
+
+    // Enrich `/set-role` and `/sync-caps` signals with live Cedar `canLiveTape` capability so
+    // Roc renders disabled Live Tape controls directly from active `.cedar` policies.
+    let effective_signals = if path == "/set-role" || path == "/sync-caps" {
+        inject_json_str_field(signals_json, "canLiveTape", can_live_tape_str)
+    } else {
+        signals_json.to_owned()
+    };
 
     let (cmds, subs) = if let Some(current_model) = tea.model.take() {
         let path_owned = path.to_owned();
-        let signals_owned = signals_json.to_owned();
+        let signals_owned = effective_signals.clone();
         let out = tokio::task::spawn_blocking(move || {
             ffi::update_tea(
                 current_model,
@@ -624,7 +672,9 @@ async fn run_http_action_with_boot(
             )
         })
         .await??;
-        if let Some(replay) = &app.replay {
+        if let Some(replay) = &app.replay
+            && path != "/sync-caps"
+        {
             replay.record_action(session_id, path, signals_json);
         }
         tea.model = Some(out.model);
@@ -640,10 +690,12 @@ async fn run_http_action_with_boot(
         if let Some(rec) = recorded {
             let sid_owned = session_id.to_owned();
             let replay_count = rec.actions.len();
+            let can_live_owned = can_live_tape_str.to_owned();
             let out = tokio::task::spawn_blocking(move || -> anyhow::Result<ffi::TeaStepOutput> {
                 let flags = serde_json::json!({
                     "session_id": sid_owned,
                     "query": rec.boot_query,
+                    "can_live_tape": can_live_owned,
                 })
                 .to_string();
                 let mut step = ffi::init_tea(&flags)?;
@@ -673,6 +725,7 @@ async fn run_http_action_with_boot(
                 "session_id": session_id,
                 "query": boot_query,
                 "role": header_role,
+                "can_live_tape": can_live_tape_str,
             })
             .to_string();
             let init_out =
@@ -686,7 +739,7 @@ async fn run_http_action_with_boot(
                 (init_out.cmds, init_out.subs)
             } else {
                 let path_owned = path.to_owned();
-                let signals_owned = signals_json.to_owned();
+                let signals_owned = effective_signals;
                 let out = tokio::task::spawn_blocking(move || {
                     ffi::update_tea(
                         init_out.model,
@@ -697,7 +750,9 @@ async fn run_http_action_with_boot(
                     )
                 })
                 .await??;
-                if let Some(replay) = &app.replay {
+                if let Some(replay) = &app.replay
+                    && path != "/sync-caps"
+                {
                     replay.record_action(session_id, path, signals_json);
                 }
                 tea.model = Some(out.model);
@@ -752,8 +807,14 @@ fn reconcile_subscriptions(
             continue;
         };
 
+        let caps = app.authz.capabilities_for(&tea.role, &dataset);
+        let can_export_str = if caps.can_export { "true" } else { "false" };
+
         seen_ids.insert(id.clone());
-        let fingerprint = format!("{}\0{dataset}\0{hardened_filter}\0{render_key}", tea.role);
+        let fingerprint = format!(
+            "{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}",
+            tea.role, caps.can_export, caps.can_live_tape
+        );
 
         let unchanged = tea
             .active_subs
@@ -781,7 +842,12 @@ fn reconcile_subscriptions(
             minted
         };
 
-        let html = html_template.replace(TICKET_PLACEHOLDER, &ticket);
+        let mut html = html_template
+            .replace(TICKET_PLACEHOLDER, &ticket)
+            .replace(CAN_EXPORT_PLACEHOLDER, can_export_str);
+        if !caps.can_live_tape {
+            html = html.replace(r#"live="true""#, r#"live="false""#);
+        }
         publish_patch(session, selector, html);
         patched += 1;
 
@@ -847,6 +913,18 @@ async fn execute_cmds(
             }
         }
     }
+}
+
+fn inject_json_str_field(raw_json: &str, key: &str, val: &str) -> String {
+    let mut obj = serde_json::from_str::<serde_json::Value>(raw_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert(
+        key.to_owned(),
+        serde_json::Value::String(val.to_owned()),
+    );
+    serde_json::Value::Object(obj).to_string()
 }
 
 fn resolve_boot_role(header_role: &str, boot_query: &str) -> String {

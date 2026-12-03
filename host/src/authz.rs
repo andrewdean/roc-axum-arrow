@@ -14,8 +14,10 @@ use cedar_policy::{
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, RwLock},
+    time::SystemTime,
 };
 
 const EMBEDDED_POLICIES: &str = include_str!("../../policies/authz.cedar");
@@ -65,47 +67,145 @@ pub enum AuthzDecision {
     Deny,
 }
 
-#[derive(Clone)]
-pub struct CedarAuthorizer {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ActionCapabilities {
+    pub can_query: bool,
+    pub can_export: bool,
+    pub can_live_tape: bool,
+}
+
+struct LoadedPolicies {
     policy_set: Arc<PolicySet>,
     policy_count: usize,
     source_label: String,
+    file_path: Option<PathBuf>,
+    last_stat: Option<(SystemTime, u64)>,
+    last_src: String,
+    reload_count: u64,
+}
+
+fn file_stat_sig(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+#[derive(Clone)]
+pub struct CedarAuthorizer {
+    inner: Arc<RwLock<LoadedPolicies>>,
 }
 
 impl CedarAuthorizer {
     /// Loads Cedar policies from `CEDAR_POLICY_FILE`, or `policies/authz.cedar` if present,
     /// falling back to the embedded `policies/authz.cedar` compiled into the binary.
     pub fn load(override_path: Option<&str>) -> Result<Self> {
-        let (src, label) = if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
-            let text = std::fs::read_to_string(p)
+        let (src, label, file_path) = if let Some(p) = override_path.filter(|s| !s.trim().is_empty())
+        {
+            let pb = PathBuf::from(p);
+            let text = std::fs::read_to_string(&pb)
                 .with_context(|| format!("failed to read CEDAR_POLICY_FILE={p}"))?;
-            (text, p.to_owned())
+            (text, p.to_owned(), Some(pb))
         } else if let Ok(text) = std::fs::read_to_string("policies/authz.cedar") {
-            (text, "policies/authz.cedar".to_owned())
+            (
+                text,
+                "policies/authz.cedar".to_owned(),
+                Some(PathBuf::from("policies/authz.cedar")),
+            )
         } else {
             (
                 EMBEDDED_POLICIES.to_owned(),
                 "embedded:policies/authz.cedar".to_owned(),
+                None,
             )
         };
 
         let policy_set = PolicySet::from_str(&src)
             .with_context(|| format!("failed to parse Cedar policy set ({label})"))?;
         let policy_count = policy_set.policies().count();
+        let last_stat = file_path.as_deref().and_then(file_stat_sig);
 
         Ok(Self {
-            policy_set: Arc::new(policy_set),
-            policy_count,
-            source_label: label,
+            inner: Arc::new(RwLock::new(LoadedPolicies {
+                policy_set: Arc::new(policy_set),
+                policy_count,
+                source_label: label,
+                file_path,
+                last_stat,
+                last_src: src,
+                reload_count: 0,
+            })),
         })
     }
 
     pub fn policy_count(&self) -> usize {
-        self.policy_count
+        self.inner.read().map(|g| g.policy_count).unwrap_or(0)
     }
 
-    pub fn source_label(&self) -> &str {
-        &self.source_label
+    pub fn source_label(&self) -> String {
+        self.inner
+            .read()
+            .map(|g| g.source_label.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn reload_count(&self) -> u64 {
+        self.inner.read().map(|g| g.reload_count).unwrap_or(0)
+    }
+
+    /// Checks whether the backing `.cedar` policy file changed on disk and atomically
+    /// hot-reloads it. On syntax/IO errors, logs a warning and retains the last valid
+    /// policy set so authorization stays fail-safe and uninterrupted.
+    pub fn reload_if_changed(&self) -> bool {
+        let (path, prev_stat) = {
+            let Ok(g) = self.inner.read() else {
+                return false;
+            };
+            let Some(p) = g.file_path.clone() else {
+                return false;
+            };
+            (p, g.last_stat)
+        };
+
+        let Some(curr_stat) = file_stat_sig(&path) else {
+            return false;
+        };
+        if prev_stat == Some(curr_stat) {
+            return false;
+        }
+
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        g.last_stat = Some(curr_stat);
+        if src == g.last_src {
+            return false;
+        }
+
+        match PolicySet::from_str(&src) {
+            Ok(next_set) => {
+                let count = next_set.policies().count();
+                g.policy_set = Arc::new(next_set);
+                g.policy_count = count;
+                g.last_src = src;
+                g.reload_count += 1;
+                println!(
+                    "[cedar] hot-reloaded {count} policies from {} (reload #{})",
+                    g.source_label, g.reload_count
+                );
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "[cedar] hot-reload failed for {} ({err}); keeping previous valid policy set",
+                    g.source_label
+                );
+                false
+            }
+        }
     }
 
     /// Normalizes role aliases (`""`/`"admin"`, `"emea"`/`"emea_desk"`, `"iex"`/`"iex_trader"`).
@@ -128,13 +228,19 @@ impl CedarAuthorizer {
         action: AuthzAction,
         dataset: &str,
     ) -> AuthzDecision {
+        let _ = self.reload_if_changed();
+        let policy_set = match self.inner.read() {
+            Ok(g) => g.policy_set.clone(),
+            Err(_) => return AuthzDecision::Deny,
+        };
+
         let norm_role = Self::normalize_role(role);
         let Ok((request, entities)) = build_partial_request(&norm_role, action, dataset) else {
             return AuthzDecision::Deny;
         };
 
         let authorizer = Authorizer::new();
-        let partial = authorizer.is_authorized_partial(&request, &self.policy_set, &entities);
+        let partial = authorizer.is_authorized_partial(&request, &policy_set, &entities);
 
         match partial.decision() {
             Some(Decision::Allow) => AuthzDecision::AllowUnrestricted,
@@ -164,6 +270,25 @@ impl CedarAuthorizer {
                     AuthzDecision::Deny
                 }
             }
+        }
+    }
+
+    /// Computes live action-level UI capabilities (`Query`, `Export`, `LiveTape`) for
+    /// `(role, dataset)` directly from the active Cedar policy set.
+    pub fn capabilities_for(&self, role: &str, dataset: &str) -> ActionCapabilities {
+        ActionCapabilities {
+            can_query: !matches!(
+                self.authorize_dataset(role, AuthzAction::Query, dataset),
+                AuthzDecision::Deny
+            ),
+            can_export: !matches!(
+                self.authorize_dataset(role, AuthzAction::Export, dataset),
+                AuthzDecision::Deny
+            ),
+            can_live_tape: !matches!(
+                self.authorize_dataset(role, AuthzAction::LiveTape, dataset),
+                AuthzDecision::Deny
+            ),
         }
     }
 
@@ -558,5 +683,47 @@ mod tests {
                 .enforce_filter_json("iex_trader", AuthzAction::Export, "trades-10m.csv", "")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cedar_capabilities_and_hot_reload_work_safely() {
+        let tmp = std::env::temp_dir().join(format!(
+            "roc_cedar_hot_reload_{}.cedar",
+            std::process::id()
+        ));
+        let initial = r#"
+permit(principal in Role::"admin", action in [Action::"Query", Action::"Export", Action::"LiveTape"], resource);
+permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"LiveTape"], resource is Row) when {
+    resource.dataset == "trades-10m.csv" && resource.venue == "IEX"
+};
+"#;
+        std::fs::write(&tmp, initial).unwrap();
+
+        let authz = CedarAuthorizer::load(Some(tmp.to_str().unwrap())).unwrap();
+        assert_eq!(authz.reload_count(), 0);
+        let caps0 = authz.capabilities_for("iex_trader", "trades-10m.csv");
+        assert!(caps0.can_query);
+        assert!(!caps0.can_export);
+        assert!(caps0.can_live_tape);
+
+        // Edit file on disk to grant Export to iex_trader (different byte length guarantees stat change)
+        let updated = r#"
+permit(principal in Role::"admin", action in [Action::"Query", Action::"Export", Action::"LiveTape"], resource);
+permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Export", Action::"LiveTape"], resource is Row) when {
+    resource.dataset == "trades-10m.csv" && resource.venue == "IEX"
+};
+"#;
+        std::fs::write(&tmp, updated).unwrap();
+        let caps1 = authz.capabilities_for("iex_trader", "trades-10m.csv");
+        assert!(caps1.can_export, "expected hot-reloaded Cedar policy to grant Export");
+        assert_eq!(authz.reload_count(), 1);
+
+        // Write invalid Cedar syntax: hot-reload must fail safely and keep the last valid policy set!
+        std::fs::write(&tmp, "permit( BROKEN SYNTAX !!!").unwrap();
+        let caps2 = authz.capabilities_for("iex_trader", "trades-10m.csv");
+        assert!(caps2.can_export, "previous valid policy must stay active on syntax error");
+        assert_eq!(authz.reload_count(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

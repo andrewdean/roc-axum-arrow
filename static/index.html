@@ -527,6 +527,28 @@
       background: #fff8c5;
       border-color: #d4a72c;
     }
+
+    .export-denied-badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: #82071e;
+      background: #ffebe9;
+      border: 1px solid #ff818266;
+      border-radius: 6px;
+      padding: 0.24rem 0.6rem;
+      cursor: not-allowed;
+      user-select: none;
+    }
+
+    .filter-btn.live-denied {
+      color: #82071e;
+      background: #ffebe9;
+      border-color: #ff818266;
+      opacity: 0.85;
+      cursor: not-allowed;
+    }
   </style>
 </head>
 <body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">

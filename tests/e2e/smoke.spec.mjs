@@ -1,9 +1,12 @@
 // Automated Playwright E2E smoke test for roc-axum-arrow.
 // Run with: BASE_URL=http://127.0.0.1:3000 node tests/e2e/smoke.spec.mjs
+// Optional: CEDAR_POLICY_FILE=/tmp/test.cedar to also test live Cedar hot-reload with zero restart.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { chromium } from 'playwright';
 
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:3000';
+const CEDAR_POLICY_FILE = process.env.CEDAR_POLICY_FILE || '';
 
 async function run() {
   const browser = await chromium.launch({ headless: true });
@@ -48,33 +51,99 @@ async function run() {
     return (document.querySelector('#live-chart')?.textContent || '').includes('255 rows');
   }, { timeout: 10000 });
 
-  // 4. RBAC Row-Level Security: EMEA Desk on Accounts restricts to EUR + GBP (7 rows)
-  //    and CANNOT be cleared by Clear Filters!
+  // 4. AWS Cedar RBAC + Row-Level Security: EMEA Desk on Accounts restricts to EUR + GBP (7 rows),
+  //    CANNOT be cleared by Clear Filters, and permits Export CSV (7 EUR/GBP rows).
   await page.getByRole('tab', { name: /Accounts/ }).click();
   await page.waitForFunction(() => (document.querySelector('#live-chart')?.textContent || '').includes('14 rows'), { timeout: 10000 });
   await page.getByRole('button', { name: 'EMEA Desk' }).click();
   await page.waitForFunction(() => {
     const header = document.querySelector('#app-header')?.textContent || '';
     const chart = document.querySelector('#live-chart')?.textContent || '';
-    return header.includes('RLS: currency IN (EUR, GBP)') && chart.includes('7 rows');
+    const kpi = document.querySelector('#live-kpi')?.textContent || '';
+    return header.includes('RLS: currency IN (EUR, GBP)') && chart.includes('7 rows') && kpi.includes('Export CSV');
   }, { timeout: 10000 });
   await page.getByRole('button', { name: 'Clear Filters' }).click();
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(300);
   const chartAfterClear = await page.locator('#live-chart').textContent();
   assert.ok(chartAfterClear?.includes('7 rows'), `RLS must remain enforced after Clear Filters, got: ${chartAfterClear}`);
 
-  // 5. Health & Metrics endpoints
+  const acctExportHref = await page.locator('#live-kpi a.export-link').first().getAttribute('href');
+  assert.ok(acctExportHref, 'expected Export CSV link for EMEA Desk on Accounts');
+  const acctExportRes = await page.request.get(`${BASE_URL}${acctExportHref}`);
+  assert.equal(acctExportRes.status(), 200);
+  const acctCsvLines = (await acctExportRes.text()).trim().split('\n');
+  assert.equal(acctCsvLines.length - 1, 7, 'expected 7 EMEA rows in exported CSV');
+
+  // 5. Cedar Action UI Parity + HTTP 403 Enforcement on Trades & Venue Join:
+  //    - EMEA Desk: Live Tape button is disabled (`Live Tape (Denied · Cedar)`).
+  //    - IEX Trader: Live Tape enabled, Export shows `Export Denied (Cedar)`, direct /export -> HTTP 403!
+  await page.getByRole('tab', { name: /Trades/ }).click();
+  await page.waitForFunction(() => {
+    const tb = document.querySelector('#toolbar')?.textContent || '';
+    return tb.includes('Live Tape (Denied');
+  }, { timeout: 10000 });
+  assert.equal(await page.locator('#toolbar button.live-denied').isDisabled(), true, 'Live Tape button must be disabled for EMEA Desk');
+
+  await page.getByRole('button', { name: 'IEX Trader' }).click();
+  await page.waitForFunction(() => {
+    const header = document.querySelector('#app-header')?.textContent || '';
+    const kpi = document.querySelector('#live-kpi')?.textContent || '';
+    const tb = document.querySelector('#toolbar')?.textContent || '';
+    return header.includes('RLS: venue = IEX') && kpi.includes('Export Denied (Cedar)') && !tb.includes('Live Tape (Denied');
+  }, { timeout: 10000 });
+  assert.equal(await page.locator('#live-kpi a.export-link').count(), 0, 'Export links must not render when Cedar denies Export');
+
+  const iexTicket = await page.locator('#live-grid').getAttribute('ticket');
+  assert.ok(iexTicket, 'expected signed ticket on #live-grid');
+  const deniedExportRes = await page.request.get(`${BASE_URL}/export?ticket=${encodeURIComponent(iexTicket)}&format=csv`);
+  assert.equal(deniedExportRes.status(), 403, 'direct /export by IEX Trader on trades-10m must return HTTP 403 from Cedar');
+
+  // 6. Joined DataFusion View (`trades-10m ⋈ venues-000`) under IEX Trader RLS
+  await page.getByRole('tab', { name: /Venue Analytics/ }).click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    const kpi = document.querySelector('#live-kpi')?.textContent || '';
+    return grid.includes('Investors Exchange') && kpi.includes('Export Denied (Cedar)');
+  }, { timeout: 15000 });
+
+  // 7. Optional live Cedar policy hot-reload check (zero restart, zero page reload)
+  if (CEDAR_POLICY_FILE && fs.existsSync(CEDAR_POLICY_FILE)) {
+    const origCedar = fs.readFileSync(CEDAR_POLICY_FILE, 'utf8');
+    try {
+      const grantedCedar = origCedar.replace(
+        'action in [Action::"Query", Action::"LiveTape"],',
+        'action in [Action::"Query", Action::"Export", Action::"LiveTape"],'
+      );
+      assert.notEqual(grantedCedar, origCedar, 'expected IEX Trader trades policy in CEDAR_POLICY_FILE');
+      fs.writeFileSync(CEDAR_POLICY_FILE, grantedCedar, 'utf8');
+
+      await page.waitForFunction(() => {
+        const kpi = document.querySelector('#live-kpi')?.textContent || '';
+        return kpi.includes('Export CSV') && !kpi.includes('Export Denied');
+      }, { timeout: 5000 });
+
+      const metricsAfterReload = await (await page.request.get(`${BASE_URL}/metrics`)).json();
+      assert.ok(metricsAfterReload.cedar_reloads >= 1, `expected cedar_reloads >= 1, got ${metricsAfterReload.cedar_reloads}`);
+    } finally {
+      fs.writeFileSync(CEDAR_POLICY_FILE, origCedar, 'utf8');
+    }
+  }
+
+  // 8. Health & Metrics endpoints (incl. AWS Cedar 4.15 telemetry)
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
-  const metrics = await page.request.get(`${BASE_URL}/metrics`);
-  assert.equal(metrics.status(), 200);
+  const metricsRes = await page.request.get(`${BASE_URL}/metrics`);
+  assert.equal(metricsRes.status(), 200);
+  const metrics = await metricsRes.json();
+  assert.equal(metrics.authz_engine, 'cedar-4.15');
+  assert.ok(metrics.cedar_policies >= 7);
 
-  // 6. Verify zero console errors & zero external CDN requests
+  // 9. Verify zero console errors & zero external CDN requests
   assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(', ')}`);
   assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
   await browser.close();
-  console.log('Playwright E2E smoke test PASSED (zero console errors, zero CDN requests, RLS verified).');
+  console.log('Playwright E2E smoke test PASSED (zero console errors, zero CDN requests, Cedar RLS + 403 + UI parity verified).');
 }
 
 run().catch((err) => {

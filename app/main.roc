@@ -33,6 +33,7 @@ AppError : [
 Model : {
     session_id : Str,
     role : Auth.Role,
+    can_live_tape : Bool,
     active_view : ActiveView,
     grid_query_raw : Str,
     clear_seq : U64,
@@ -447,6 +448,17 @@ model_to_url = |role, active_view| {
     }
 }
 
+enforce_live_cap : ActiveView, Bool -> ActiveView
+enforce_live_cap = |active_view, can_live_tape|
+    if can_live_tape {
+        active_view
+    } else {
+        match active_view {
+            TradesView(tr) => TradesView({ ..tr, live_tape: False })
+            other => other
+        }
+    }
+
 init : Str -> (Model, List(Cmd))
 init = |flags| {
     session_id = match WireJson.get_str(flags, "session_id") {
@@ -461,10 +473,16 @@ init = |flags| {
         Ok(r) => r
         Err(_) => ""
     }
-    (initial_role, initial_view) = hydrate_from_query(boot_query, header_role)
+    can_live_tape = match WireJson.get_str(flags, "can_live_tape") {
+        Ok("false") => False
+        _ => True
+    }
+    (initial_role, raw_view) = hydrate_from_query(boot_query, header_role)
+    initial_view = enforce_live_cap(raw_view, can_live_tape)
     model = {
         session_id,
         role: initial_role,
+        can_live_tape,
         active_view: initial_view,
         grid_query_raw: "",
         clear_seq: 0,
@@ -482,20 +500,43 @@ update = |model, event| match event {
         patch_chrome(model),
     )
 
+    Event.HttpAction({ path: "/sync-caps", signals_json }) => {
+        next_can_live = match WireJson.get_str(signals_json, "canLiveTape") {
+            Ok("false") => False
+            Ok("true") => True
+            _ => model.can_live_tape
+        }
+        next_view = enforce_live_cap(model.active_view, next_can_live)
+        next = {
+            ..model,
+            can_live_tape: next_can_live,
+            active_view: next_view,
+        }
+        (next, patch_chrome(next))
+    }
+
     Event.HttpAction({ path: "/set-role", signals_json }) => {
         raw_role = match WireJson.get_str(signals_json, "role") {
             Ok(r) => r
             Err(_) => signals_json
         }
+        next_can_live = match WireJson.get_str(signals_json, "canLiveTape") {
+            Ok("false") => False
+            Ok("true") => True
+            _ => model.can_live_tape
+        }
         match Auth.parse_role(raw_role) {
             Ok(next_role) => {
+                next_view = enforce_live_cap(model.active_view, next_can_live)
                 next = {
                     ..model,
                     role: next_role,
+                    can_live_tape: next_can_live,
+                    active_view: next_view,
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next.active_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next_view))))
             }
             Err(err) => {
                 next = { ..model, last_error: Err(err) }
@@ -571,7 +612,8 @@ update = |model, event| match event {
             Err(_) => ""
         }
         match apply_filter(model.active_view, key, val) {
-            Ok(next_view) => {
+            Ok(raw_next_view) => {
+                next_view = enforce_live_cap(raw_next_view, model.can_live_tape)
                 next = {
                     ..model,
                     active_view: next_view,
@@ -967,14 +1009,26 @@ view_toolbar_node = |model| {
                 [Html.class("filter-group"), Html.role("group"), Html.aria_label("Live tape streaming")],
                 [
                     Html.span([Html.class("filter-label")], [Html.text("Tape")]),
-                    filter_btn(
-                        sid,
-                        "live",
-                        if tr.live_tape { "off" } else { "on" },
-                        if tr.live_tape { "● Live Tape" } else { "Live Tape" },
-                        "live-toggle",
-                        tr.live_tape,
-                    ),
+                    if model.can_live_tape {
+                        filter_btn(
+                            sid,
+                            "live",
+                            if tr.live_tape { "off" } else { "on" },
+                            if tr.live_tape { "● Live Tape" } else { "Live Tape" },
+                            "live-toggle",
+                            tr.live_tape,
+                        )
+                    } else {
+                        Html.button(
+                            [
+                                Html.type_button,
+                                Html.class("filter-btn live-denied"),
+                                Html.attr("disabled", "disabled"),
+                                Html.attr("title", "Denied by AWS Cedar policy (Action::LiveTape)"),
+                            ],
+                            [Html.text("Live Tape (Denied · Cedar)")],
+                        )
+                    },
                 ],
             ),
         ]
@@ -1105,6 +1159,7 @@ view_kpi_node_with_ticket = |model, ticket_str| {
             Html.attr("value-col", kpi.value_col),
             Html.attr("value-label", kpi.value_label),
             Html.attr("price-label", kpi.price_label),
+            Html.attr("can-export", Sub.can_export_placeholder),
         ]
         .concat(ticket_attr),
         [
@@ -1419,4 +1474,27 @@ expect {
             Ok(id) => Grid.RowId.to_str(id) == "104"
             Err(_) => False
         }
+}
+
+expect {
+    # Cedar capability sync: when can_live_tape becomes False, live_tape is forced off
+    # and the Trades toolbar renders the disabled Cedar badge instead of a live toggle.
+    (m0, _) = init("{\"session_id\":\"s_cap1\",\"query\":\"view=trades&live=on\",\"can_live_tape\":\"true\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canLiveTape\":\"false\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"live\",\"filterVal\":\"on\"}" }))
+    toolbar_html = view_toolbar(m2)
+    kpi_html = view_kpi_with_ticket(m2, "t1")
+    is_live_view(m0.active_view)
+        and !is_live_view(m1.active_view)
+        and !is_live_view(m2.active_view)
+        and !m2.can_live_tape
+        and toolbar_html.contains("Live Tape (Denied")
+        and kpi_html.contains("can-export=\"__CAN_EXPORT__\"")
+}
+
+expect {
+    # Live Cedar hot-reload via /sync-caps restores Live Tape capability without changing role/view.
+    (m0, _) = init("{\"session_id\":\"s_cap2\",\"query\":\"view=trades\",\"can_live_tape\":\"false\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/sync-caps", signals_json: "{\"canLiveTape\":\"true\"}" }))
+    !m0.can_live_tape and m1.can_live_tape and view_toolbar(m1).contains("Live Tape")
 }
