@@ -32,11 +32,18 @@ AppError : [
     InvalidRowId(Str),
 ]
 
+Theme : [
+    System,
+    Light,
+    Dark,
+]
+
 Model : {
     session_id : Str,
     principal : Str,
     role : Auth.Role,
     role_locked : Bool,
+    theme : Theme,
     can_live_tape : Bool,
     can_sql_query : Bool,
     active_view : ActiveView,
@@ -519,6 +526,43 @@ enforce_live_cap = |active_view, can_live_tape|
         }
     }
 
+parse_theme_from_query : Str -> Theme
+parse_theme_from_query = |raw_query| {
+    pairs = parse_query_pairs(raw_query)
+    var $theme = System
+    for pair in pairs {
+        if pair.key == "theme" {
+            match pair.val.trim() {
+                "dark" => { $theme = Dark }
+                "light" => { $theme = Light }
+                _ => { $theme = System }
+            }
+        }
+    }
+    $theme
+}
+
+theme_to_str : Theme -> Str
+theme_to_str = |t| match t {
+    System => "system"
+    Light => "light"
+    Dark => "dark"
+}
+
+theme_label : Theme -> Str
+theme_label = |t| match t {
+    System => "Theme: Auto"
+    Light => "Theme: Light"
+    Dark => "Theme: Dark"
+}
+
+next_theme : Theme -> Theme
+next_theme = |t| match t {
+    System => Dark
+    Dark => Light
+    Light => System
+}
+
 init : Str -> (Model, List(Cmd))
 init = |flags| {
     session_id = match WireJson.get_str(flags, "session_id") {
@@ -551,11 +595,13 @@ init = |flags| {
     }
     (initial_role, raw_view) = hydrate_from_query(boot_query, header_role)
     initial_view = enforce_live_cap(raw_view, can_live_tape)
+    initial_theme = parse_theme_from_query(boot_query)
     model = {
         session_id,
         principal,
         role: initial_role,
         role_locked,
+        theme: initial_theme,
         can_live_tape,
         can_sql_query,
         active_view: initial_view,
@@ -574,6 +620,14 @@ update = |model, event| match event {
         model,
         patch_chrome(model),
     )
+
+    Event.HttpAction({ path: "/cycle-theme", signals_json: _ }) => {
+        next = { ..model, theme: next_theme(model.theme) }
+        (
+            next,
+            [Cmd.PatchElements({ selector: "#app-header", html: view_header(next) })],
+        )
+    }
 
     Event.HttpAction({ path: "/sync-caps", signals_json }) => {
         next_can_live = match WireJson.get_str(signals_json, "canLiveTape") {
@@ -984,8 +1038,20 @@ view_header_node = |model| {
     rls_cls = if model.role == Admin { "rls-pill" } else { "rls-pill enforced" }
     sid = model.session_id
 
+    theme_post = Html.ds_post_action(sid, "cycle-theme")
+    theme_btn = Html.button(
+        [
+            Html.type_button,
+            Html.id("theme-toggle-btn"),
+            Html.class("role-btn theme-btn"),
+            Html.aria_label("Toggle color scheme"),
+            Html.ds_on("click", theme_post),
+        ],
+        [Html.text(theme_label(model.theme))],
+    )
+
     Html.div(
-        [Html.id("app-header")],
+        [Html.id("app-header"), Html.attr("data-theme", theme_to_str(model.theme))],
         [
             Html.h1([], [Html.text(title)]),
             Html.p([Html.class("subtitle")], [
@@ -994,7 +1060,7 @@ view_header_node = |model| {
             ]),
             Html.div(
                 [Html.class("role-bar"), Html.role("group"), Html.aria_label("RBAC Role and Row-Level Security")],
-                if model.role_locked {
+                (if model.role_locked {
                     principal_label =
                         if model.principal.is_empty() {
                             Auth.role_label(model.role)
@@ -1015,7 +1081,7 @@ view_header_node = |model| {
                         role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
                         Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
                     ]
-                },
+                }).append(theme_btn),
             ),
         ],
     )
@@ -1832,4 +1898,19 @@ expect {
         and exp_spec.filter.contains("EXPLAIN SELECT * FROM accounts")
         and hist_spec.filter.contains("SELECT COUNT(*) AS n FROM equities")
         and view_toolbar(m2).contains("SQL Workbench Denied by AWS Cedar")
+}
+
+expect {
+    # Pure-Roc Theme state: hydrates ?theme=dark and cycles System -> Dark -> Light -> System
+    (m0, _) = init("{\"session_id\":\"s_th1\",\"query\":\"theme=dark\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/cycle-theme", signals_json: "{}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/cycle-theme", signals_json: "{}" }))
+    (m3, _) = update(m2, Event.HttpAction({ path: "/cycle-theme", signals_json: "{}" }))
+    m0.theme == Dark
+        and m1.theme == Light
+        and m2.theme == System
+        and m3.theme == Dark
+        and view_header(m0).contains("data-theme=\"dark\"")
+        and view_header(m1).contains("data-theme=\"light\"")
+        and view_header(m2).contains("data-theme=\"system\"")
 }

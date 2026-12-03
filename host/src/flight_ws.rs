@@ -131,6 +131,7 @@ pub async fn ws_flight_handler(
     let df_engine = app.df_engine.clone();
     let authz = app.authz.clone();
     let use_df_paged = app.use_datafusion_paged;
+    let query_timeout = app.query_timeout;
     let live_feed = app.live_feed.clone();
     let mode = q.mode;
     let group_by = q.group_by;
@@ -164,6 +165,7 @@ pub async fn ws_flight_handler(
                         catalog,
                         df_engine,
                         use_df_paged,
+                        query_timeout,
                         live_feed,
                         live,
                     )
@@ -189,6 +191,7 @@ pub async fn ws_flight_handler(
                         authz,
                         catalog,
                         df_engine,
+                        query_timeout,
                         price_col,
                         value_col,
                     )
@@ -906,12 +909,14 @@ pub async fn bridge_flight_to_ws(
 
 /// Computes KPI / VWAP / Notional summary metrics using Apache DataFusion (`mode=summary`)
 /// and streams the 1-row Arrow IPC `RecordBatch` to `<arrow-kpi>`.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_datafusion_summary(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
     authz: CedarAuthorizer,
     catalog: DataCatalog,
     df_engine: DataFusionEngine,
+    query_timeout: std::time::Duration,
     price_col: Option<String>,
     value_col: Option<String>,
 ) -> anyhow::Result<()> {
@@ -924,15 +929,17 @@ pub async fn serve_datafusion_summary(
         } else {
             None
         };
-        match df_engine
-            .summarize_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
-            .await
+        match tokio::time::timeout(
+            query_timeout,
+            df_engine.summarize_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
+        )
+        .await
         {
-            Ok(kpi_batch) => {
+            Ok(Ok(kpi_batch)) => {
                 let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 return send_summary_batch(&mut ws, &kpi_batch, query_ms, "DataFusion · SQL").await;
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 let ready_json = serde_json::json!({
                     "type": "ready",
                     "queryMs": 0.0,
@@ -1022,6 +1029,7 @@ pub async fn serve_catalog_paged(
     catalog: DataCatalog,
     df_engine: DataFusionEngine,
     use_datafusion_paged: bool,
+    query_timeout: std::time::Duration,
     live_feed: LiveFeed,
     live: bool,
 ) -> anyhow::Result<()> {
@@ -1037,15 +1045,26 @@ pub async fn serve_catalog_paged(
         } else {
             None
         };
-        match df_engine
-            .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
-            .await
+        match tokio::time::timeout(
+            query_timeout,
+            df_engine.execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
+        )
+        .await
         {
-            Ok((schema, batches)) => Arc::new(PagedQuery::from_batches(schema, batches)),
-            Err(err) => {
+            Ok(Ok((schema, batches))) => Arc::new(PagedQuery::from_batches(schema, batches)),
+            Ok(Err(err)) => {
                 let err_json = serde_json::json!({
                     "type": "error",
                     "message": format!("{err:#}"),
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(err_json.into())).await;
+                return Ok(());
+            }
+            Err(_) => {
+                let err_json = serde_json::json!({
+                    "type": "error",
+                    "message": format!("SQL query timed out after {}s", query_timeout.as_secs()),
                 })
                 .to_string();
                 let _ = ws.send(Message::Text(err_json.into())).await;

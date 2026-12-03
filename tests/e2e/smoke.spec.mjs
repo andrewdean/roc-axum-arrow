@@ -207,7 +207,22 @@ async function run() {
   const auditEmea = await page.request.get(`${BASE_URL}/audit/recent?role=emea_desk`);
   assert.equal(auditEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /audit/recent');
 
-  // 8. Health & Metrics endpoints (JSON + Prometheus exposition format)
+  // 8. Pure-Roc Theme toggle (System -> Dark via CSS color-scheme + :has(), zero JS state)
+  await page.locator('#theme-toggle-btn').click();
+  await page.waitForFunction(() => {
+    const hdr = document.querySelector('#app-header');
+    return hdr?.getAttribute('data-theme') === 'dark';
+  }, undefined, { timeout: 5000 });
+
+  // 8b. HTTP Security Headers (strict air-gapped CSP, XFO, XCTO, X-Request-Id) & Health/Metrics
+  const homeRes = await page.request.get(`${BASE_URL}/`);
+  assert.equal(homeRes.status(), 200);
+  const h = homeRes.headers();
+  assert.equal(h['x-content-type-options'], 'nosniff');
+  assert.equal(h['x-frame-options'], 'DENY');
+  assert.ok((h['content-security-policy'] || '').includes("default-src 'self'"), 'expected strict air-gapped CSP');
+  assert.ok((h['x-request-id'] || '').length > 0, 'expected X-Request-Id header');
+
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
   const metricsRes = await page.request.get(`${BASE_URL}/metrics`);
@@ -221,6 +236,7 @@ async function run() {
   const promText = await promRes.text();
   assert.ok(promText.includes('# TYPE roc_arrow_cedar_policies gauge'), 'expected Prometheus gauge header');
   assert.ok(promText.includes('roc_arrow_audit_decisions_total{decision="allow_rls"}'), 'expected Prometheus audit decision counter');
+  assert.ok(promText.includes('roc_arrow_rate_limited_total'), 'expected Prometheus rate-limit counter');
 
   // 9. Verify zero console errors & zero external CDN requests
   assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(', ')}`);

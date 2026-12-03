@@ -9,6 +9,7 @@ mod ffi;
 mod flight_ws;
 mod live_feed;
 mod replay;
+mod security;
 mod tickets;
 mod wire;
 
@@ -21,6 +22,7 @@ use crate::{
     ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
     live_feed::LiveFeed,
     replay::ReplayLog,
+    security::{SecurityConfig, client_key_from_headers, security_headers_middleware, too_many_requests_response},
     tickets::TicketSigner,
 };
 use axum::{
@@ -108,6 +110,8 @@ pub(crate) struct AppState {
     pub(crate) authn: JwtAuthenticator,
     pub(crate) oidc: Option<OidcClient>,
     pub(crate) is_prod: bool,
+    pub(crate) security: SecurityConfig,
+    pub(crate) query_timeout: Duration,
     pub(crate) authz: CedarAuthorizer,
     pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
@@ -311,12 +315,21 @@ async fn serve() -> anyhow::Result<()> {
         oidc.is_some()
     );
 
+    let security = SecurityConfig::from_env(is_prod);
+    let query_timeout_secs: u64 = std::env::var("QUERY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30);
+    let query_timeout = Duration::from_secs(query_timeout_secs.max(1));
+
     let state = AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
         signer: TicketSigner::new(secret),
         authn,
         oidc,
         is_prod,
+        security: security.clone(),
+        query_timeout,
         authz,
         session_secret,
         flight_channel,
@@ -392,6 +405,10 @@ async fn serve() -> anyhow::Result<()> {
         .route("/session/{id}/action/{*path}", any(handle_action))
         .route("/ws/flight", get(flight_ws::ws_flight_handler))
         .fallback_service(ServeDir::new("static"))
+        .layer(axum::middleware::from_fn_with_state(
+            security,
+            security_headers_middleware,
+        ))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
@@ -683,6 +700,9 @@ async fn render_prometheus_text(app: &AppState) -> String {
             "# HELP roc_arrow_flight_enabled Whether external Arrow Flight gRPC (FLIGHT_ADDR) is active.\n",
             "# TYPE roc_arrow_flight_enabled gauge\n",
             "roc_arrow_flight_enabled {flight_enabled}\n",
+            "# HELP roc_arrow_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests.\n",
+            "# TYPE roc_arrow_rate_limited_total counter\n",
+            "roc_arrow_rate_limited_total {rate_limited}\n",
         ),
         active_sessions = active_sessions,
         cached_datasets = cached_datasets,
@@ -696,6 +716,7 @@ async fn render_prometheus_text(app: &AppState) -> String {
         allow_rls = audit.allow_rls_total,
         deny = audit.deny_total,
         flight_enabled = flight_enabled,
+        rate_limited = app.security.total_rate_limited(),
     )
 }
 
@@ -753,6 +774,8 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
         "audit_allow_rls_total": audit_stats.allow_rls_total,
         "audit_deny_total": audit_stats.deny_total,
         "audit_log_file": app.authz.audit_log_path(),
+        "rate_limited_total": app.security.total_rate_limited(),
+        "query_timeout_secs": app.query_timeout.as_secs(),
     }))
     .into_response()
 }
@@ -801,8 +824,14 @@ struct ExportQuery {
 /// (with partial-eval RLS predicate pushdown) before reading or exporting any rows.
 async fn export_filtered(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ExportQuery>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
+    let client_key = client_key_from_headers(&headers);
+    if let Err(retry_after) = app.security.export_limiter.check(&client_key) {
+        return Ok(too_many_requests_response(retry_after));
+    }
+
     let (mut claims, mut raw_ticket_bytes) = app
         .signer
         .verify(&q.ticket)
@@ -892,10 +921,14 @@ async fn export_filtered(
         } else {
             None
         };
-        app.df_engine
-            .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
-            .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?
+        tokio::time::timeout(
+            app.query_timeout,
+            app.df_engine
+                .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?
     } else {
         app.df_engine
             .query_batches(&catalog, &dataset, &filter)
@@ -953,7 +986,7 @@ async fn export_filtered(
         header::CONTENT_DISPOSITION,
         format!("attachment; filename=\"{filename}\"").parse().unwrap(),
     );
-    Ok((headers, bytes))
+    Ok((headers, bytes).into_response())
 }
 
 async fn handle_action(
@@ -1445,6 +1478,8 @@ mod tests {
             authn: JwtAuthenticator::disabled(),
             oidc: None,
             is_prod: false,
+            security: SecurityConfig::test_default(),
+            query_timeout: Duration::from_secs(30),
             authz: CedarAuthorizer::load(None).expect("embedded cedar policies"),
             session_secret: Arc::new(b"test-secret".to_vec()),
             flight_channel: None,

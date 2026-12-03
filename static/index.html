@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Roc + Axum + Datastar + Arrow IPC Explorer</title>
   <link rel="stylesheet" href="/vendor/ag-grid.css" />
   <link rel="stylesheet" href="/vendor/ag-theme-quartz.css" />
@@ -12,15 +13,42 @@
   <script type="module" src="/arrow-kpi.js"></script>
   <style>
     :root {
+      color-scheme: light dark;
+      --bg: light-dark(#f6f8fa, #0d1117);
+      --surface: light-dark(#ffffff, #161b22);
+      --border: light-dark(#d8dee4, #30363d);
+      --text: light-dark(#1f2328, #e6edf3);
+      --muted: light-dark(#59636e, #8b949e);
+      --accent: light-dark(#0969da, #58a6ff);
+      --accent-soft: light-dark(#ddf4ff, #1f334a);
+      --danger: light-dark(#cf222e, #f85149);
+    }
+
+    :root:has(#app-header[data-theme="dark"]) {
+      color-scheme: dark;
+    }
+
+    :root:has(#app-header[data-theme="light"]) {
       color-scheme: light;
-      --bg: #f6f8fa;
-      --surface: #ffffff;
-      --border: #d8dee4;
-      --text: #1f2328;
-      --muted: #59636e;
-      --accent: #0969da;
-      --accent-soft: #ddf4ff;
-      --danger: #cf222e;
+    }
+
+    .ag-theme-quartz {
+      --ag-background-color: var(--surface);
+      --ag-foreground-color: var(--text);
+      --ag-header-background-color: var(--bg);
+      --ag-header-foreground-color: var(--text);
+      --ag-border-color: var(--border);
+      --ag-row-border-color: var(--border);
+      --ag-odd-row-background-color: light-dark(#fbfcfd, #12171f);
+      --ag-row-hover-color: light-dark(#eef4fb, #1f2937);
+      --ag-selected-row-background-color: var(--accent-soft);
+      --ag-input-background-color: var(--surface);
+      --ag-input-border-color: var(--border);
+    }
+
+    .sql-editor {
+      color: var(--text);
+      background: light-dark(#fbfcfd, #0d1117);
     }
 
     * { box-sizing: border-box; }

@@ -1,0 +1,297 @@
+//! Production HTTP hardening:
+//! - Bounded per-client token-bucket rate limiter (`RATE_LIMIT_RPS`, `EXPORT_RATE_LIMIT_RPM`)
+//!   returning `429 Too Many Requests` + `Retry-After` and incrementing Prometheus counters.
+//! - Defense-in-depth HTTP security headers middleware (strict air-gapped CSP, `X-Frame-Options`,
+//!   `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, HSTS in production)
+//!   plus `X-Request-Id` correlation header propagation.
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const MAX_TRACKED_KEYS: usize = 4096;
+const STALE_BUCKET_TTL: Duration = Duration::from_secs(300);
+
+/// Strict air-gapped Content Security Policy:
+/// - Zero external origins (`default-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`).
+/// - Allows Datastar expression evaluation (`'unsafe-eval'`) and local inline bootstrap styles/scripts.
+pub const AIR_GAPPED_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct Bucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+#[derive(Clone)]
+pub struct TokenBucketLimiter {
+    refill_per_sec: f64,
+    capacity: f64,
+    buckets: Arc<Mutex<HashMap<String, Bucket>>>,
+    rejected_total: Arc<AtomicU64>,
+}
+
+impl TokenBucketLimiter {
+    /// Creates a token bucket limiter. Setting `refill_per_sec <= 0.0` disables limiting.
+    pub fn new(refill_per_sec: f64, capacity: f64) -> Self {
+        Self {
+            refill_per_sec: refill_per_sec.max(0.0),
+            capacity: capacity.max(1.0),
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+            rejected_total: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(0.0, 1.0)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.refill_per_sec > 0.0
+    }
+
+    pub fn rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// Consumes 1 token for `key`. Returns `Ok(())` if allowed, or `Err(retry_after_secs)` if throttled.
+    pub fn check(&self, key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return Ok(());
+        };
+
+        // Bound memory under high-cardinality client keys.
+        if map.len() >= MAX_TRACKED_KEYS {
+            map.retain(|_, b| now.duration_since(b.last_refill) < STALE_BUCKET_TTL);
+            if map.len() >= MAX_TRACKED_KEYS {
+                map.clear();
+            }
+        }
+
+        let bucket = map.entry(key.to_owned()).or_insert_with(|| Bucket {
+            tokens: self.capacity,
+            last_refill: now,
+        });
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        bucket.last_refill = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            self.rejected_total.fetch_add(1, Ordering::Relaxed);
+            let deficit = 1.0 - bucket.tokens;
+            let retry_secs = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            Err(retry_secs)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SecurityConfig {
+    pub is_prod: bool,
+    pub global_limiter: TokenBucketLimiter,
+    pub export_limiter: TokenBucketLimiter,
+}
+
+impl SecurityConfig {
+    pub fn from_env(is_prod: bool) -> Self {
+        let global_rps: f64 = std::env::var("RATE_LIMIT_RPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0.0);
+        let global_limiter = if global_rps > 0.0 {
+            TokenBucketLimiter::new(global_rps, (global_rps * 2.0).max(10.0))
+        } else {
+            TokenBucketLimiter::disabled()
+        };
+
+        let export_rpm: f64 = std::env::var("EXPORT_RATE_LIMIT_RPM")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(60.0);
+        let export_limiter = if export_rpm > 0.0 {
+            TokenBucketLimiter::new(export_rpm / 60.0, 20.0_f64.max(export_rpm / 3.0))
+        } else {
+            TokenBucketLimiter::disabled()
+        };
+
+        Self {
+            is_prod,
+            global_limiter,
+            export_limiter,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_default() -> Self {
+        Self {
+            is_prod: false,
+            global_limiter: TokenBucketLimiter::disabled(),
+            export_limiter: TokenBucketLimiter::new(1.0, 20.0),
+        }
+    }
+
+    pub fn total_rate_limited(&self) -> u64 {
+        self.global_limiter.rejected_total() + self.export_limiter.rejected_total()
+    }
+}
+
+pub fn client_key_from_headers(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.chars().take(64).collect();
+    }
+    if let Some(xri) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xri.chars().take(64).collect();
+    }
+    "local".to_owned()
+}
+
+pub fn sanitize_or_mint_request_id(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let seq = REQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("req-{}-{seq}", std::process::id())
+}
+
+pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        headers.insert(header::RETRY_AFTER, val);
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        "Rate limit exceeded; please retry shortly",
+    )
+        .into_response()
+}
+
+/// Axum middleware that enforces optional global rate limiting (`RATE_LIMIT_RPS`), propagates
+/// `X-Request-Id`, and injects defense-in-depth HTTP security headers (CSP, XFO, XCTO, HSTS).
+pub async fn security_headers_middleware(
+    State(sec): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let req_id = sanitize_or_mint_request_id(req.headers());
+    let path = req.uri().path();
+    let skip_rate_limit = path == "/healthz" || path == "/metrics" || path == "/metrics/prometheus";
+
+    let mut resp = if !skip_rate_limit && sec.global_limiter.is_enabled() {
+        let key = client_key_from_headers(req.headers());
+        match sec.global_limiter.check(&key) {
+            Ok(()) => next.run(req).await,
+            Err(retry_after) => too_many_requests_response(retry_after),
+        }
+    } else {
+        next.run(req).await
+    };
+
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&req_id) {
+        h.insert(HeaderName::from_static("x-request-id"), v);
+    }
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(AIR_GAPPED_CSP),
+    );
+    if sec.is_prod {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_bucket_allows_burst_throttles_excess_and_tracks_rejections() {
+        let limiter = TokenBucketLimiter::new(10.0, 3.0);
+        assert!(limiter.check("10.0.0.1").is_ok());
+        assert!(limiter.check("10.0.0.1").is_ok());
+        assert!(limiter.check("10.0.0.1").is_ok());
+        // 4th immediate call exceeds burst capacity -> 429 retry-after >= 1s
+        let err = limiter.check("10.0.0.1").unwrap_err();
+        assert!(err >= 1);
+        assert_eq!(limiter.rejected_total(), 1);
+        // Distinct client has its own independent bucket
+        assert!(limiter.check("10.0.0.2").is_ok());
+    }
+
+    #[test]
+    fn request_id_sanitizes_incoming_or_mints_fresh() {
+        let mut h = HeaderMap::new();
+        let minted = sanitize_or_mint_request_id(&h);
+        assert!(minted.starts_with("req-"));
+
+        h.insert(
+            HeaderName::from_static("x-request-id"),
+            HeaderValue::from_static("trace-abc_123.45"),
+        );
+        assert_eq!(sanitize_or_mint_request_id(&h), "trace-abc_123.45");
+
+        h.insert(
+            HeaderName::from_static("x-request-id"),
+            HeaderValue::from_static("bad<script>inject"),
+        );
+        assert_eq!(sanitize_or_mint_request_id(&h), "badscriptinject");
+    }
+}
