@@ -209,6 +209,10 @@ impl DataFusionFlightService {
         cfg.options_mut().execution.parquet.schema_force_view_types = false;
         let ctx = SessionContext::new_with_config(cfg);
 
+        if claims.dataset == "__sql__" {
+            return self.execute_readonly_sql_ticket(&ctx, claims).await;
+        }
+
         let envelope: QueryEnvelope = if claims.filter.trim().is_empty() {
             QueryEnvelope::default()
         } else {
@@ -489,7 +493,141 @@ fn with_metadata(schema: &Schema, extra: &[(&str, String)]) -> Arc<Schema> {
     Arc::new(Schema::new_with_metadata(schema.fields().clone(), meta))
 }
 
+fn validate_readonly_sql(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("SQL query cannot be empty");
+    }
+    let without_trailing = trimmed.trim_end_matches(';').trim();
+    if without_trailing.is_empty() {
+        bail!("SQL query cannot be empty");
+    }
+    if without_trailing.contains(';') {
+        bail!("Only a single read-only SQL statement is permitted");
+    }
+    let mut rest = without_trailing;
+    loop {
+        let s = rest.trim_start();
+        if let Some(after_dash) = s.strip_prefix("--") {
+            rest = after_dash.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        rest = s;
+        break;
+    }
+    let first_word = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if first_word != "SELECT" && first_word != "WITH" {
+        bail!("Only read-only SELECT / WITH queries are permitted (got '{first_word}')");
+    }
+    Ok(without_trailing.to_owned())
+}
+
+fn ensure_readonly_logical_plan(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    use datafusion::logical_expr::LogicalPlan;
+    match plan {
+        LogicalPlan::Dml(_)
+        | LogicalPlan::Ddl(_)
+        | LogicalPlan::Copy(_)
+        | LogicalPlan::Statement(_) => {
+            bail!("Write/DDL SQL statements are strictly forbidden");
+        }
+        _ => {}
+    }
+    for child in plan.inputs() {
+        ensure_readonly_logical_plan(child)?;
+    }
+    Ok(())
+}
+
 impl DataFusionFlightService {
+    async fn execute_readonly_sql_ticket(
+        &self,
+        ctx: &SessionContext,
+        claims: &FlightTicketClaims,
+    ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+        let filter_val: serde_json::Value = serde_json::from_str(&claims.filter)
+            .context("invalid __sql__ filter JSON")?;
+        let raw_sql = filter_val
+            .get("sql")
+            .and_then(|s| s.as_str())
+            .context("missing 'sql' string in __sql__ filter")?;
+        let cleaned = validate_readonly_sql(raw_sql)?;
+
+        for (alias, source) in [
+            ("equities", "equity-000.csv"),
+            ("accounts", "account-000.csv"),
+            ("trades", "trades-10m.csv"),
+            ("venues", "venues-000.csv"),
+        ] {
+            let _ = self.register_source(ctx, alias, source).await;
+        }
+
+        const MAX_SQL_ROWS: usize = 50_000;
+        let df = ctx.sql(&cleaned).await?;
+        ensure_readonly_logical_plan(df.logical_plan())?;
+        let df = df.limit(0, Some(MAX_SQL_ROWS))?;
+        let schema = Arc::new(df.schema().as_arrow().clone());
+
+        match claims.rpc.as_ref().map(|r| r.op.as_str()) {
+            Some("summary") => {
+                let batch = execute_kpi_aggregate(df, &schema, None, None).await?;
+                Ok((batch.schema(), vec![batch]))
+            }
+            Some("page_meta") => {
+                let cnt_batches = df
+                    .aggregate(vec![], vec![count(lit(1i64)).alias("n")])?
+                    .collect()
+                    .await?;
+                let mut total_rows = 0usize;
+                if let Some(b) = cnt_batches.first()
+                    && b.num_rows() > 0
+                {
+                    total_rows = extract_i64(b.column(0).as_ref(), 0).max(0) as usize;
+                }
+                let meta_schema = with_metadata(
+                    &schema,
+                    &[
+                        ("flight_pushdown", "page_meta".to_owned()),
+                        ("total_rows", total_rows.to_string()),
+                    ],
+                );
+                Ok((meta_schema.clone(), vec![RecordBatch::new_empty(meta_schema)]))
+            }
+            Some("page") => {
+                let rpc = claims.rpc.as_ref().unwrap();
+                let req_offset = rpc.offset.unwrap_or(0);
+                let req_limit = rpc.limit.unwrap_or(500).min(10_000);
+                let page_schema =
+                    with_metadata(&schema, &[("flight_pushdown", "page".to_owned())]);
+                let raw_batches = df.limit(req_offset, Some(req_limit))?.collect().await?;
+                let mut out_batches = Vec::with_capacity(raw_batches.len().max(1));
+                for b in raw_batches {
+                    if b.num_rows() > 0 {
+                        out_batches.push(RecordBatch::try_new(
+                            page_schema.clone(),
+                            b.columns().to_vec(),
+                        )?);
+                    }
+                }
+                if out_batches.is_empty() {
+                    out_batches.push(RecordBatch::new_empty(page_schema.clone()));
+                }
+                Ok((page_schema, out_batches))
+            }
+            _ => {
+                let mut batches = df.collect().await?;
+                if batches.is_empty() {
+                    batches.push(RecordBatch::new_empty(schema.clone()));
+                }
+                Ok((schema, batches))
+            }
+        }
+    }
+
     /// Samples up to 512 rows matching the verified ticket's predicates, joins, and Cedar RLS
     /// so synthesized live CDC batches strictly satisfy every active filter and RLS constraint.
     async fn sample_for_live_cdc(
@@ -1485,6 +1623,27 @@ mod tests {
                 .value(0),
             "upsert"
         );
+
+        // 5. Read-only SQL Workbench ticket (`dataset == "__sql__"`)
+        let sql_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "__sql__".into(),
+            filter: r#"{"sql":"SELECT share_class, COUNT(*) AS cnt FROM equities GROUP BY share_class ORDER BY cnt DESC"}"#.into(),
+            exp_unix: 9999999999,
+            denied_columns: vec![],
+            rpc: Some(FlightRpcSpec {
+                op: "page".into(),
+                group_by: None,
+                price_col: None,
+                value_col: None,
+                offset: Some(0),
+                limit: Some(50),
+            }),
+        };
+        let (sql_schema, sql_batches) = svc.execute_ticket(&sql_claims).await.expect("sql workbench");
+        assert!(sql_schema.index_of("share_class").is_ok());
+        assert!(sql_batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= 2);
+        assert!(validate_readonly_sql("DROP TABLE equities").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

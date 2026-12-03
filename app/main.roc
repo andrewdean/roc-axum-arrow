@@ -14,12 +14,14 @@ import Domain/Equity
 import Domain/Account
 import Domain/Trade
 import Domain/VenueAnalytics
+import Domain/SqlWorkbench
 
 ActiveView : [
     EquitiesView(Equity.State),
     AccountsView(Account.State),
     TradesView(Trade.State),
     VenueJoinView(VenueAnalytics.State),
+    SqlWorkbenchView(SqlWorkbench.State),
 ]
 
 AppError : [
@@ -36,6 +38,7 @@ Model : {
     role : Auth.Role,
     role_locked : Bool,
     can_live_tape : Bool,
+    can_sql_query : Bool,
     active_view : ActiveView,
     grid_query_raw : Str,
     clear_seq : U64,
@@ -59,6 +62,7 @@ rls_predicates = |role, active_view| match active_view {
     AccountsView(_) => Auth.accounts_rls(role)
     TradesView(_) => Auth.trades_rls(role)
     VenueJoinView(_) => Auth.trades_rls(role)
+    SqlWorkbenchView(_) => []
 }
 
 view_slug : ActiveView -> Str
@@ -67,6 +71,7 @@ view_slug = |active_view| match active_view {
     AccountsView(_) => "accounts"
     TradesView(_) => "trades"
     VenueJoinView(_) => "venue_join"
+    SqlWorkbenchView(_) => "sql"
 }
 
 chart_grid_filter_only : Str -> Str
@@ -114,6 +119,10 @@ grid_query_spec = |role, active_view, grid_query_raw| {
                 VenueAnalytics.row_limit_to_u64(va.row_limit),
                 VenueAnalytics.join_spec,
             ),
+        }
+        SqlWorkbenchView(sw) => {
+            dataset: SqlWorkbench.source_file,
+            filter: SqlWorkbench.encode_sql_filter(sw.sql),
         }
     }
 }
@@ -181,6 +190,10 @@ chart_query_spec = |role, active_view, grid_query_raw| {
                 }
             }
         }
+        SqlWorkbenchView(sw) => {
+            dataset: SqlWorkbench.source_file,
+            filter: SqlWorkbench.encode_sql_filter(sw.sql),
+        }
     }
 }
 
@@ -198,6 +211,7 @@ grid_subscription = |model| {
         AccountsView(_) => (Account.row_id_col, Account.col_config_json)
         TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
         VenueJoinView(_) => (VenueAnalytics.row_id_col, VenueAnalytics.col_config_json)
+        SqlWorkbenchView(_) => (SqlWorkbench.row_id_col, SqlWorkbench.col_config_json)
     }
     live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
@@ -220,6 +234,7 @@ kpi_subscription = |model| {
         AccountsView(_) => Account.kpi_spec
         TradesView(_) => Trade.kpi_spec
         VenueJoinView(_) => VenueAnalytics.kpi_spec
+        SqlWorkbenchView(_) => SqlWorkbench.kpi_spec
     }
     Sub.island({
         id: "live-kpi",
@@ -239,6 +254,7 @@ chart_subscription = |model| {
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
         VenueJoinView(va) => VenueAnalytics.chart_spec(va)
+        SqlWorkbenchView(_) => Equity.chart_spec(Equity.default_state)
     }
     live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
@@ -254,19 +270,53 @@ chart_subscription = |model| {
 # Any number of islands (1, 2, 3, or N) subscribe purely as a function of `Model`.
 # The host diffs identities automatically on every transition.
 subscriptions : Model -> List(Sub)
-subscriptions = |model| [
-    grid_subscription(model),
-    kpi_subscription(model),
-    chart_subscription(model),
-]
+subscriptions = |model| match model.active_view {
+    SqlWorkbenchView(_) =>
+        if model.can_sql_query {
+            [
+                grid_subscription(model),
+                kpi_subscription(model),
+            ]
+        } else {
+            []
+        }
+    _ => [
+        grid_subscription(model),
+        kpi_subscription(model),
+        chart_subscription(model),
+    ]
+}
+
+view_hidden_chart : Str
+view_hidden_chart = Html.render(
+    Html.element(
+        "arrow-chart",
+        [Html.id("live-chart"), Html.attr("style", "display:none")],
+        [Html.div([Html.class("chart-mount")].concat(Html.ds_ignore_island), [])],
+    ),
+)
 
 patch_chrome : Model -> List(Cmd)
-patch_chrome = |model| [
-    Cmd.PatchElements({ selector: "#app-header", html: view_header(model) }),
-    Cmd.PatchElements({ selector: "#view-tabs", html: view_tabs(model) }),
-    Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(model) }),
-    Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(model) }),
-]
+patch_chrome = |model| {
+    base = [
+        Cmd.PatchElements({ selector: "#app-header", html: view_header(model) }),
+        Cmd.PatchElements({ selector: "#view-tabs", html: view_tabs(model) }),
+        Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(model) }),
+        Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(model) }),
+    ]
+    match model.active_view {
+        SqlWorkbenchView(_) =>
+            if model.can_sql_query {
+                base.append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
+            } else {
+                base
+                    .append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
+                    .append(Cmd.PatchElements({ selector: "#live-kpi", html: view_kpi_with_ticket(model, "") }))
+                    .append(Cmd.PatchElements({ selector: "#live-grid", html: view_grid_with_ticket(model, "") }))
+            }
+        _ => base
+    }
+}
 
 # --- Boot Flags & URL Navigation Codec (inspired by Joy) ---
 
@@ -352,6 +402,7 @@ hydrate_from_query = |raw_query, header_role_raw| {
                 "accounts" => AccountsView(Account.default_state)
                 "trades" => TradesView(Trade.default_state)
                 "venue_join" => VenueJoinView(VenueAnalytics.default_state)
+                "sql" => SqlWorkbenchView(SqlWorkbench.default_state)
                 _ => EquitiesView(Equity.default_state)
             }
         }
@@ -440,6 +491,13 @@ model_to_url = |role, active_view| {
             }
             $p
         }
+        SqlWorkbenchView(sw) => {
+            var $p = ["view=sql"]
+            if sw.preset != VenueVwap and sw.preset != Custom {
+                $p = $p.append("sql_preset=${SqlWorkbench.preset_to_str(sw.preset)}")
+            }
+            $p
+        }
     }
 
     params = view_params.concat(role_params)
@@ -487,6 +545,10 @@ init = |flags| {
         Ok("false") => False
         _ => True
     }
+    can_sql_query = match WireJson.get_str(flags, "can_sql_query") {
+        Ok("false") => False
+        _ => True
+    }
     (initial_role, raw_view) = hydrate_from_query(boot_query, header_role)
     initial_view = enforce_live_cap(raw_view, can_live_tape)
     model = {
@@ -495,6 +557,7 @@ init = |flags| {
         role: initial_role,
         role_locked,
         can_live_tape,
+        can_sql_query,
         active_view: initial_view,
         grid_query_raw: "",
         clear_seq: 0,
@@ -518,10 +581,16 @@ update = |model, event| match event {
             Ok("true") => True
             _ => model.can_live_tape
         }
+        next_can_sql = match WireJson.get_str(signals_json, "canSqlQuery") {
+            Ok("false") => False
+            Ok("true") => True
+            _ => model.can_sql_query
+        }
         next_view = enforce_live_cap(model.active_view, next_can_live)
         next = {
             ..model,
             can_live_tape: next_can_live,
+            can_sql_query: next_can_sql,
             active_view: next_view,
         }
         (next, patch_chrome(next))
@@ -540,6 +609,11 @@ update = |model, event| match event {
                 Ok("true") => True
                 _ => model.can_live_tape
             }
+            next_can_sql = match WireJson.get_str(signals_json, "canSqlQuery") {
+                Ok("false") => False
+                Ok("true") => True
+                _ => model.can_sql_query
+            }
             match Auth.parse_role(raw_role) {
                 Ok(next_role) => {
                     next_view = enforce_live_cap(model.active_view, next_can_live)
@@ -547,6 +621,7 @@ update = |model, event| match event {
                         ..model,
                         role: next_role,
                         can_live_tape: next_can_live,
+                        can_sql_query: next_can_sql,
                         active_view: next_view,
                         selected_row: Err(NoneSelected),
                         last_error: Ok({}),
@@ -602,6 +677,17 @@ update = |model, event| match event {
             }
             "venue_join" => {
                 next_view = VenueJoinView(VenueAnalytics.default_state)
+                next = {
+                    ..model,
+                    active_view: next_view,
+                    grid_query_raw: "",
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+            }
+            "sql" => {
+                next_view = SqlWorkbenchView(SqlWorkbench.default_state)
                 next = {
                     ..model,
                     active_view: next_view,
@@ -674,6 +760,36 @@ update = |model, event| match event {
         (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
     }
 
+    Event.HttpAction({ path: "/run-sql", signals_json }) => {
+        if !model.can_sql_query {
+            (model, [Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(model) })])
+        } else {
+            raw_sql = match WireJson.get_str(signals_json, "sqlText") {
+                Ok(s) => s.trim()
+                Err(_) => ""
+            }
+            if raw_sql.is_empty() {
+                (model, [])
+            } else {
+                next_view = SqlWorkbenchView({ preset: Custom, sql: raw_sql })
+                next = {
+                    ..model,
+                    active_view: next_view,
+                    grid_query_raw: "",
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (
+                    next,
+                    [
+                        Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
+                        Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
+                    ],
+                )
+            }
+        }
+    }
+
     Event.HttpAction({ path: "/clear-filters", signals_json: _ }) => {
         # Note: Clearing filters resets user filters ONLY; `model.role` and its mandatory
         # Row-Level Security predicates remain strictly enforced!
@@ -682,6 +798,7 @@ update = |model, event| match event {
             AccountsView(_) => AccountsView(Account.default_state)
             TradesView(tr) => TradesView({ ..Trade.default_state, row_limit: tr.row_limit, chunk_size: tr.chunk_size, live_tape: tr.live_tape })
             VenueJoinView(va) => VenueJoinView({ ..VenueAnalytics.default_state, row_limit: va.row_limit })
+            SqlWorkbenchView(_) => SqlWorkbenchView(SqlWorkbench.default_state)
         }
         next = {
             ..model,
@@ -798,6 +915,15 @@ apply_filter = |active_view, key, val| match active_view {
             }
             other => Err(UnknownFilter(other))
         }
+
+    SqlWorkbenchView(_) =>
+        match key {
+            "sql_preset" => {
+                p = SqlWorkbench.parse_preset(val)?
+                Ok(SqlWorkbenchView({ preset: p, sql: SqlWorkbench.preset_sql(p) }))
+            }
+            other => Err(UnknownFilter(other))
+        }
 }
 
 # --- Pure HTML Views (Typed Datastar Helpers) ---
@@ -824,6 +950,7 @@ view_header_node = |model| {
         AccountsView(_) => ("Account Explorer", Account.source_file)
         TradesView(_) => ("Trade Tape Explorer (10M Rows)", Trade.source_file)
         VenueJoinView(_) => ("Venue Analytics (DataFusion SQL Join)", "trades-10m ⋈ venues-000.csv")
+        SqlWorkbenchView(_) => ("DataFusion SQL Workbench (Read-Only)", "equities · accounts · trades · venues")
     }
     rls_text = Auth.rls_badge_text(model.role, view_slug(model.active_view))
     rls_cls = if model.role == Admin { "rls-pill" } else { "rls-pill enforced" }
@@ -886,11 +1013,12 @@ tab_button = |session_id, view_key, label, is_active| {
 
 view_tabs_node : Model -> Html
 view_tabs_node = |model| {
-    (is_eq, is_acc, is_tr, is_vj) = match model.active_view {
-        EquitiesView(_) => (True, False, False, False)
-        AccountsView(_) => (False, True, False, False)
-        TradesView(_) => (False, False, True, False)
-        VenueJoinView(_) => (False, False, False, True)
+    (is_eq, is_acc, is_tr, is_vj, is_sql) = match model.active_view {
+        EquitiesView(_) => (True, False, False, False, False)
+        AccountsView(_) => (False, True, False, False, False)
+        TradesView(_) => (False, False, True, False, False)
+        VenueJoinView(_) => (False, False, False, True, False)
+        SqlWorkbenchView(_) => (False, False, False, False, True)
     }
     Html.nav(
         [Html.id("view-tabs"), Html.class("view-tabs"), Html.role("tablist"), Html.aria_label("Datasets")],
@@ -899,6 +1027,7 @@ view_tabs_node = |model| {
             tab_button(model.session_id, "accounts", "Accounts (account-000.csv)", is_acc),
             tab_button(model.session_id, "trades", "Trades (10M)", is_tr),
             tab_button(model.session_id, "venue_join", "Venue Analytics (trades ⋈ venues)", is_vj),
+            tab_button(model.session_id, "sql", "SQL Workbench (DataFusion)", is_sql),
         ],
     )
 }
@@ -1093,22 +1222,84 @@ view_toolbar_node = |model| {
                 ],
             ),
         ]
-    }
-    clear_post = Html.ds_post_action(sid, "clear-filters")
-    clear_group = Html.div(
-        [Html.class("filter-group"), Html.role("group"), Html.aria_label("Reset filters")],
-        [
-            Html.button(
+
+        SqlWorkbenchView(sw) =>
+            if !model.can_sql_query {
                 [
-                    Html.type_button,
-                    Html.class("filter-btn clear-all"),
-                    Html.ds_on("click", clear_post),
+                    Html.div(
+                        [Html.class("sql-denied-banner"), Html.role("alert")],
+                        [
+                            Html.text("SQL Workbench Denied by AWS Cedar (Action::SqlQuery) — Switch to an authorized role or update policies/authz.cedar."),
+                        ],
+                    ),
+                ]
+            } else {
+                run_post = Html.ds_post_action(sid, "run-sql")
+                [
+                    Html.div(
+                        [Html.class("sql-workbench-wrap")],
+                        [
+                            Html.div(
+                                [Html.class("filter-group"), Html.role("group"), Html.aria_label("SQL query presets")],
+                                [
+                                    Html.span([Html.class("filter-label")], [Html.text("Presets")]),
+                                    filter_btn(sid, "sql_preset", "venue_vwap", "Venue VWAP Join", "", sw.preset == VenueVwap),
+                                    filter_btn(sid, "sql_preset", "top_symbols", "Top Symbols", "", sw.preset == TopSymbols),
+                                    filter_btn(sid, "sql_preset", "account_currencies", "Accounts by Currency", "", sw.preset == AccountCurrencies),
+                                    filter_btn(sid, "sql_preset", "preferred_equities", "Preferred Equities", "", sw.preset == PreferredEquities),
+                                    Html.span([Html.class("sql-tables-hint")], [Html.text("Tables: equities, accounts, trades, venues (read-only SELECT/WITH, max 50k rows)")]),
+                                ],
+                            ),
+                            Html.div(
+                                [Html.class("sql-editor-row")],
+                                [
+                                    Html.element(
+                                        "textarea",
+                                        [
+                                            Html.id("sql-editor"),
+                                            Html.class("sql-editor"),
+                                            Html.aria_label("Read-only DataFusion SQL query"),
+                                            Html.attr("spellcheck", "false"),
+                                        ],
+                                        [Html.text(sw.sql)],
+                                    ),
+                                    Html.button(
+                                        [
+                                            Html.type_button,
+                                            Html.id("run-sql-btn"),
+                                            Html.class("sql-run-btn"),
+                                            Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; ${run_post}"),
+                                        ],
+                                        [Html.text("Run SQL")],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                ]
+            }
+    }
+    toolbar_children = match model.active_view {
+        SqlWorkbenchView(_) => groups
+        _ => {
+            clear_post = Html.ds_post_action(sid, "clear-filters")
+            clear_group = Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Reset filters")],
+                [
+                    Html.button(
+                        [
+                            Html.type_button,
+                            Html.class("filter-btn clear-all"),
+                            Html.ds_on("click", clear_post),
+                        ],
+                        [Html.text("Clear Filters")],
+                    ),
                 ],
-                [Html.text("Clear Filters")],
-            ),
-        ],
-    )
-    Html.div([Html.id("toolbar"), Html.class("toolbar")], groups.append(clear_group))
+            )
+            groups.append(clear_group)
+        }
+    }
+    Html.div([Html.id("toolbar"), Html.class("toolbar")], toolbar_children)
 }
 
 view_toolbar : Model -> Str
@@ -1121,6 +1312,7 @@ view_grid_node_with_ticket = |model, ticket_str| {
         AccountsView(_) => (Account.row_id_col, Account.col_config_json)
         TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
         VenueJoinView(_) => (VenueAnalytics.row_id_col, VenueAnalytics.col_config_json)
+        SqlWorkbenchView(_) => (SqlWorkbench.row_id_col, SqlWorkbench.col_config_json)
     }
 
     ticket_attr =
@@ -1172,6 +1364,7 @@ view_kpi_node_with_ticket = |model, ticket_str| {
         AccountsView(_) => Account.kpi_spec
         TradesView(_) => Trade.kpi_spec
         VenueJoinView(_) => VenueAnalytics.kpi_spec
+        SqlWorkbenchView(_) => SqlWorkbench.kpi_spec
     }
     ticket_attr =
         if ticket_str.is_empty() {
@@ -1218,6 +1411,7 @@ view_chart_node_with_ticket = |model, ticket_str| {
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
         VenueJoinView(va) => VenueAnalytics.chart_spec(va)
+        SqlWorkbenchView(_) => Equity.chart_spec(Equity.default_state)
     }
 
     ticket_attr =
@@ -1270,6 +1464,7 @@ view_inspector_node = |model| {
         AccountsView(acc) => ("Account", Account.summary(acc))
         TradesView(tr) => ("Trade", Trade.summary(tr))
         VenueJoinView(va) => ("Trade", VenueAnalytics.summary(va))
+        SqlWorkbenchView(sw) => ("Row", SqlWorkbench.summary(sw))
     }
 
     clear_post = Html.ds_post_action(model.session_id, "clear-selection")
@@ -1539,4 +1734,16 @@ expect {
         and m1.role == EmeaDesk
         and cmds1.is_empty()
         and hdr.contains("JWT: alice@desk.io")
+}
+
+expect {
+    # Cedar-gated SQL Workbench: Admin gets 2 subscriptions (grid + kpi) and Run SQL;
+    # when can_sql_query is False, subscriptions drop to [] and Cedar denial banner renders.
+    (m0, _) = init("{\"session_id\":\"s_sql1\",\"query\":\"view=sql\",\"can_sql_query\":\"true\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT COUNT(*) AS n FROM equities\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
+    subscriptions(m1).len() == 2
+        and subscriptions(m2).is_empty()
+        and view_toolbar(m1).contains("Run SQL")
+        and view_toolbar(m2).contains("SQL Workbench Denied by AWS Cedar")
 }

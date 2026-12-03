@@ -1,0 +1,121 @@
+# Pure Roc Domain module for the Cedar-gated (`Action::"SqlQuery"`) Read-Only DataFusion SQL Workbench.
+# Provides curated analytical presets across `equities`, `accounts`, `trades`, and `venues`,
+# plus safe JSON filter encoding for `__sql__` Flight/DataFusion tickets.
+
+SqlWorkbench :: {}.{
+    Preset : [
+        VenueVwap,
+        TopSymbols,
+        AccountCurrencies,
+        PreferredEquities,
+        Custom,
+    ]
+
+    State : {
+        preset : Preset,
+        sql : Str,
+    }
+
+    source_file : Str
+    source_file = "__sql__"
+
+    row_id_col : Str
+    row_id_col = "id"
+
+    # Empty JSON object tells `<arrow-grid>` to auto-generate typed AG Grid columns
+    # directly from the arbitrary Arrow IPC `0x00 Schema` returned by DataFusion SQL!
+    col_config_json : Str
+    col_config_json = "{}"
+
+    kpi_spec : { price_col : Str, value_col : Str, value_label : Str, price_label : Str }
+    kpi_spec = {
+        price_col: "",
+        value_col: "",
+        value_label: "SQL Rows",
+        price_label: "",
+    }
+
+    preset_sql : Preset -> Str
+    preset_sql = |p| match p {
+        VenueVwap => "SELECT v.venue_name, v.region, v.mic_code, COUNT(*) AS trades, SUM(t.quantity) AS volume, ROUND(SUM(t.price * t.quantity) / SUM(t.quantity), 2) AS vwap FROM trades t JOIN venues v ON t.venue = v.venue GROUP BY v.venue_name, v.region, v.mic_code ORDER BY trades DESC"
+        TopSymbols => "SELECT symbol, side, COUNT(*) AS trades, SUM(quantity) AS total_qty, ROUND(AVG(price), 2) AS avg_price FROM trades GROUP BY symbol, side ORDER BY trades DESC LIMIT 20"
+        AccountCurrencies => "SELECT currency_code, account_type, COUNT(*) AS accounts FROM accounts GROUP BY currency_code, account_type ORDER BY accounts DESC"
+        PreferredEquities => "SELECT instrument_id, share_class, voting_rights, par_value, shares_outstanding FROM equities WHERE share_class = 'PREFERRED' ORDER BY shares_outstanding DESC"
+        Custom => "SELECT v.venue_name, COUNT(*) AS trades FROM trades t JOIN venues v ON t.venue = v.venue GROUP BY v.venue_name ORDER BY trades DESC"
+    }
+
+    default_state : State
+    default_state = {
+        preset: VenueVwap,
+        sql: preset_sql(VenueVwap),
+    }
+
+    parse_preset : Str -> Try(Preset, [UnknownFilter(Str)])
+    parse_preset = |raw| match raw.trim() {
+        "venue_vwap" => Ok(VenueVwap)
+        "top_symbols" => Ok(TopSymbols)
+        "account_currencies" => Ok(AccountCurrencies)
+        "preferred_equities" => Ok(PreferredEquities)
+        other => Err(UnknownFilter(other))
+    }
+
+    preset_to_str : Preset -> Str
+    preset_to_str = |p| match p {
+        VenueVwap => "venue_vwap"
+        TopSymbols => "top_symbols"
+        AccountCurrencies => "account_currencies"
+        PreferredEquities => "preferred_equities"
+        Custom => "custom"
+    }
+
+    preset_label : Preset -> Str
+    preset_label = |p| match p {
+        VenueVwap => "Venue VWAP Join"
+        TopSymbols => "Top Symbols"
+        AccountCurrencies => "Accounts by Currency"
+        PreferredEquities => "Preferred Equities"
+        Custom => "Custom SQL"
+    }
+
+    json_escape : Str -> Str
+    json_escape = |s| {
+        bytes = s.to_utf8()
+        var $out = []
+        for b in bytes {
+            if b == 92 {
+                # '\\'
+                $out = $out.append(92).append(92)
+            } else if b == 34 {
+                # '"'
+                $out = $out.append(92).append(34)
+            } else if b == 10 {
+                # '\n'
+                $out = $out.append(92).append(110)
+            } else if b == 13 {
+                # '\r'
+                $out = $out.append(92).append(114)
+            } else if b == 9 {
+                # '\t'
+                $out = $out.append(92).append(116)
+            } else {
+                $out = $out.append(b)
+            }
+        }
+        match Str.from_utf8($out) {
+            Ok(escaped) => escaped
+            Err(_) => ""
+        }
+    }
+
+    encode_sql_filter : Str -> Str
+    encode_sql_filter = |sql| "{\"sql\":\"${json_escape(sql)}\"}"
+
+    summary : State -> Str
+    summary = |st| "SQL Workbench · ${preset_label(st.preset)}"
+}
+
+expect SqlWorkbench.parse_preset("venue_vwap") == Ok(VenueVwap)
+expect SqlWorkbench.parse_preset("top_symbols") == Ok(TopSymbols)
+expect SqlWorkbench.parse_preset("bad") == Err(UnknownFilter("bad"))
+expect SqlWorkbench.encode_sql_filter("SELECT \"a\"\nFROM equities") == "{\"sql\":\"SELECT \\\"a\\\"\\nFROM equities\"}"
+expect SqlWorkbench.default_state.preset == VenueVwap

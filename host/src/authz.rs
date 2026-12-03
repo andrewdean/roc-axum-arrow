@@ -44,6 +44,7 @@ pub enum AuthzAction {
     Query,
     Export,
     LiveTape,
+    SqlQuery,
 }
 
 impl AuthzAction {
@@ -52,6 +53,7 @@ impl AuthzAction {
             AuthzAction::Query => "Query",
             AuthzAction::Export => "Export",
             AuthzAction::LiveTape => "LiveTape",
+            AuthzAction::SqlQuery => "SqlQuery",
         }
     }
 }
@@ -75,6 +77,7 @@ pub struct ActionCapabilities {
     pub can_query: bool,
     pub can_export: bool,
     pub can_live_tape: bool,
+    pub can_sql_query: bool,
 }
 
 struct LoadedPolicies {
@@ -394,6 +397,10 @@ impl CedarAuthorizer {
             ),
             can_live_tape: !matches!(
                 self.authorize_principal(principal, role, AuthzAction::LiveTape, dataset, false),
+                AuthzDecision::Deny
+            ),
+            can_sql_query: !matches!(
+                self.authorize_principal(principal, role, AuthzAction::SqlQuery, "__sql__", false),
                 AuthzDecision::Deny
             ),
         }

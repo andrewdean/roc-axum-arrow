@@ -6,10 +6,10 @@
 //   - Unknown (evaluated at 10M-row scale via Arrow / DataFusion predicate pushdown):
 //     row-level attributes (`resource.voting_rights`, `resource.currency_code`, `resource.venue`).
 
-// 1. Admin: unrestricted Query, Export, and LiveTape across every dataset.
+// 1. Admin: unrestricted Query, Export, LiveTape, and Read-Only SQL Workbench across every dataset.
 permit(
     principal in Role::"admin",
-    action in [Action::"Query", Action::"Export", Action::"LiveTape"],
+    action in [Action::"Query", Action::"Export", Action::"LiveTape", Action::"SqlQuery"],
     resource
 );
 

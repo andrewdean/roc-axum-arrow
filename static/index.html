@@ -572,9 +572,76 @@
       opacity: 0.85;
       cursor: not-allowed;
     }
+
+    .sql-workbench-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+      width: 100%;
+    }
+
+    .sql-editor-row {
+      display: flex;
+      gap: 0.6rem;
+      align-items: stretch;
+      width: 100%;
+    }
+
+    .sql-editor {
+      flex: 1;
+      min-height: 64px;
+      padding: 0.55rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.82rem;
+      line-height: 1.4;
+      color: var(--text);
+      background: #fbfcfd;
+      resize: vertical;
+    }
+
+    .sql-editor:focus {
+      outline: 2px solid #0969da55;
+      border-color: var(--accent);
+    }
+
+    .sql-run-btn {
+      appearance: none;
+      border: 1px solid #1a7f37;
+      background: #1a7f37;
+      color: #ffffff;
+      border-radius: 6px;
+      padding: 0.5rem 1.05rem;
+      font-size: 0.85rem;
+      font-weight: 650;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .sql-run-btn:hover { background: #156d2e; }
+
+    .sql-denied-banner {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      width: 100%;
+      padding: 0.65rem 0.85rem;
+      border-radius: 6px;
+      background: #ffebe9;
+      border: 1px solid #ff818266;
+      color: #82071e;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+
+    .sql-tables-hint {
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
   </style>
 </head>
-<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
+<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', sqlText: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
   <main class="shell">
     <header class="page-header">
       <div id="app-header">
@@ -623,9 +690,9 @@
   <script type="module">
     const statusEl = document.getElementById('stream-status');
     document.addEventListener('grid-stats', (e) => {
-      const { rowCount, queryMs, status, live, liveTicks } = e.detail;
+      const { rowCount, queryMs, status, live, liveTicks, errorMessage } = e.detail;
       if (status === 'error') {
-        statusEl.textContent = 'WebSocket error';
+        statusEl.textContent = errorMessage ? `SQL Error: ${errorMessage}` : 'WebSocket error';
       } else if (status === 'streaming') {
         statusEl.textContent = 'Querying Arrow IPC…';
       } else {

@@ -2,7 +2,9 @@ use crate::{
     AppState,
     authz::{AuthzAction, CedarAuthorizer},
     catalog::{DataCatalog, PagedQuery},
-    datafusion_engine::{DataFusionEngine, filter_has_join},
+    datafusion_engine::{
+        DataFusionEngine, SQL_WORKBENCH_DATASET, extract_sql_from_filter, filter_has_join,
+    },
     live_feed::LiveFeed,
     tickets::FlightTicketClaims,
 };
@@ -92,7 +94,9 @@ pub async fn ws_flight_handler(
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     let live = q.live.unwrap_or(false);
-    let cedar_action = if live {
+    let cedar_action = if claims.dataset == SQL_WORKBENCH_DATASET {
+        AuthzAction::SqlQuery
+    } else if live {
         AuthzAction::LiveTape
     } else {
         AuthzAction::Query
@@ -383,7 +387,19 @@ pub async fn bridge_flight_to_ws(
         Some("paged") => {
             let meta_ticket =
                 inject_flight_rpc(&ticket_bytes, serde_json::json!({ "op": "page_meta" }));
-            let mut stream = client.do_get(Ticket::new(meta_ticket)).await?;
+            let mut stream = match client.do_get(Ticket::new(meta_ticket)).await {
+                Ok(s) => s,
+                Err(status) if claims.dataset == SQL_WORKBENCH_DATASET => {
+                    let err_json = serde_json::json!({
+                        "type": "error",
+                        "message": status.to_string(),
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(err_json.into())).await;
+                    return Ok(());
+                }
+                Err(status) => return Err(status.into()),
+            };
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -738,7 +754,20 @@ pub async fn bridge_flight_to_ws(
                     "value_col": value_col,
                 }),
             );
-            let mut stream = client.do_get(Ticket::new(sum_ticket)).await?;
+            let mut stream = match client.do_get(Ticket::new(sum_ticket)).await {
+                Ok(s) => s,
+                Err(_) if claims.dataset == SQL_WORKBENCH_DATASET => {
+                    let ready_json = serde_json::json!({
+                        "type": "ready",
+                        "queryMs": 0.0,
+                        "engine": "Arrow Flight · SQL Error",
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(ready_json.into())).await;
+                    return Ok(());
+                }
+                Err(status) => return Err(status.into()),
+            };
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -852,6 +881,26 @@ pub async fn serve_datafusion_summary(
     value_col: Option<String>,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
+    if claims.dataset == SQL_WORKBENCH_DATASET {
+        let sql = extract_sql_from_filter(&claims.filter).unwrap_or_default();
+        match df_engine.summarize_readonly_sql(&catalog, &sql).await {
+            Ok(kpi_batch) => {
+                let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                return send_summary_batch(&mut ws, &kpi_batch, query_ms, "DataFusion · SQL").await;
+            }
+            Err(_) => {
+                let ready_json = serde_json::json!({
+                    "type": "ready",
+                    "queryMs": 0.0,
+                    "engine": "DataFusion · SQL Error",
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(ready_json.into())).await;
+                return Ok(());
+            }
+        }
+    }
+
     let kpi_batch = df_engine
         .summarize_kpi(
             &catalog,
@@ -936,7 +985,21 @@ pub async fn serve_catalog_paged(
     let ds = claims.dataset.clone();
     let flt = claims.filter.clone();
 
-    let paged: Arc<PagedQuery> = if use_datafusion_paged || filter_has_join(&flt) {
+    let paged: Arc<PagedQuery> = if ds == SQL_WORKBENCH_DATASET {
+        let sql = extract_sql_from_filter(&flt).unwrap_or_default();
+        match df_engine.execute_readonly_sql(&catalog, &sql).await {
+            Ok((schema, batches)) => Arc::new(PagedQuery::from_batches(schema, batches)),
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "type": "error",
+                    "message": format!("{err:#}"),
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(err_json.into())).await;
+                return Ok(());
+            }
+        }
+    } else if use_datafusion_paged || filter_has_join(&flt) {
         let (schema, batches) = df_engine.query_batches(&catalog, &ds, &flt).await?;
         Arc::new(PagedQuery::from_batches(schema, batches))
     } else {

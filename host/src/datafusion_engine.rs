@@ -259,6 +259,118 @@ impl DataFusionEngine {
     }
 }
 
+pub const SQL_WORKBENCH_DATASET: &str = "__sql__";
+const MAX_SQL_ROWS: usize = 50_000;
+
+/// Strict read-only SQL validation guard: accepts a single `SELECT` or `WITH` statement
+/// (stripping a single optional trailing semicolon) and rejects empty/multi-statement/DDL/DML text.
+pub fn validate_readonly_sql(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("SQL query cannot be empty");
+    }
+    let without_trailing = trimmed.trim_end_matches(';').trim();
+    if without_trailing.is_empty() {
+        anyhow::bail!("SQL query cannot be empty");
+    }
+    if without_trailing.contains(';') {
+        anyhow::bail!("Only a single read-only SQL statement is permitted");
+    }
+    // Skip leading `-- line comments` to inspect the first keyword.
+    let mut rest = without_trailing;
+    loop {
+        let s = rest.trim_start();
+        if let Some(after_dash) = s.strip_prefix("--") {
+            rest = after_dash.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        rest = s;
+        break;
+    }
+    let first_word = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if first_word != "SELECT" && first_word != "WITH" {
+        anyhow::bail!("Only read-only SELECT / WITH queries are permitted (got '{first_word}')");
+    }
+    Ok(without_trailing.to_owned())
+}
+
+fn ensure_readonly_logical_plan(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    use datafusion::logical_expr::LogicalPlan;
+    match plan {
+        LogicalPlan::Dml(_)
+        | LogicalPlan::Ddl(_)
+        | LogicalPlan::Copy(_)
+        | LogicalPlan::Statement(_) => {
+            anyhow::bail!("Write/DDL SQL statements are strictly forbidden");
+        }
+        _ => {}
+    }
+    for child in plan.inputs() {
+        ensure_readonly_logical_plan(child)?;
+    }
+    Ok(())
+}
+
+/// Extracts the raw SQL query from a `__sql__` ticket's filter JSON (`{"sql": "..."}`).
+pub fn extract_sql_from_filter(filter_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(filter_json).ok()?;
+    v.get("sql")
+        .and_then(|s| s.as_str())
+        .map(str::to_owned)
+}
+
+impl DataFusionEngine {
+    async fn register_sql_catalog(
+        &self,
+        ctx: &SessionContext,
+        catalog: &DataCatalog,
+    ) -> Result<()> {
+        for (alias, source) in [
+            ("equities", "equity-000.csv"),
+            ("accounts", "account-000.csv"),
+            ("trades", "trades-10m.csv"),
+            ("venues", "venues-000.csv"),
+        ] {
+            if self.register_named_source(ctx, catalog, alias, source).await.is_err() {
+                // Skip optional tables not present in DATA_DIR (e.g. minimal fixtures).
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a validated read-only SQL query across the logical catalog tables
+    /// (`equities`, `accounts`, `trades`, `venues`), capped at `MAX_SQL_ROWS`.
+    pub async fn execute_readonly_sql(
+        &self,
+        catalog: &DataCatalog,
+        raw_sql: &str,
+    ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+        let cleaned = validate_readonly_sql(raw_sql)?;
+        let ctx = self.new_context();
+        self.register_sql_catalog(&ctx, catalog).await?;
+        let df = ctx.sql(&cleaned).await?;
+        ensure_readonly_logical_plan(df.logical_plan())?;
+        let df = df.limit(0, Some(MAX_SQL_ROWS))?;
+        let out_schema = Arc::new(df.schema().as_arrow().clone());
+        let batches = df.collect().await?;
+        Ok((out_schema, batches))
+    }
+
+    /// Summarizes a read-only SQL query result (row_count + timing) for `<arrow-kpi>`.
+    pub async fn summarize_readonly_sql(
+        &self,
+        catalog: &DataCatalog,
+        raw_sql: &str,
+    ) -> Result<RecordBatch> {
+        let (schema, batches) = self.execute_readonly_sql(catalog, raw_sql).await?;
+        self.summarize_batches(schema, batches, None, None).await
+    }
+}
+
 fn parse_envelope(filter_json: &str) -> QueryEnvelope {
     if filter_json.trim().is_empty() {
         QueryEnvelope::default()
@@ -708,5 +820,28 @@ mod tests {
         assert_eq!(total, 10);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn readonly_sql_workbench_executes_joins_and_rejects_writes() {
+        assert!(validate_readonly_sql("DROP TABLE equities").is_err());
+        assert!(validate_readonly_sql("DELETE FROM accounts").is_err());
+        assert!(validate_readonly_sql("SELECT 1; DROP TABLE equities").is_err());
+        assert!(validate_readonly_sql("   ").is_err());
+        assert!(validate_readonly_sql("SELECT * FROM equities;").is_ok());
+
+        let catalog = DataCatalog::new("..");
+        let engine = DataFusionEngine::new("..");
+        let (schema, batches) = engine
+            .execute_readonly_sql(
+                &catalog,
+                "SELECT share_class, COUNT(*) AS cnt FROM equities GROUP BY share_class ORDER BY cnt DESC",
+            )
+            .await
+            .expect("readonly sql");
+        assert!(schema.index_of("share_class").is_ok());
+        assert!(schema.index_of("cnt").is_ok());
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert!(rows >= 2);
     }
 }

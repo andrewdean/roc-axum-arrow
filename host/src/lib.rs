@@ -572,7 +572,18 @@ async fn export_filtered(
         .verify(&q.ticket)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    // Authoritative AWS Cedar Export RBAC + RLS check (e.g. denies IEX Trader exporting 10M tape).
+    // Authoritative AWS Cedar Export RBAC + RLS check (and SqlQuery for SQL Workbench exports).
+    if claims.dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+        app.authz
+            .enforce_filter_json_for_principal(
+                &claims.principal,
+                &claims.role,
+                AuthzAction::SqlQuery,
+                &claims.dataset,
+                &claims.filter,
+            )
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
     let hardened_filter = app
         .authz
         .enforce_filter_json_for_principal(
@@ -628,6 +639,13 @@ async fn export_filtered(
         }
         let schema = schema_opt.ok_or(StatusCode::NO_CONTENT)?;
         (schema, batches)
+    } else if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+        let sql = datafusion_engine::extract_sql_from_filter(&filter)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        app.df_engine
+            .execute_readonly_sql(&catalog, &sql)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
     } else {
         app.df_engine
             .query_batches(&catalog, &dataset, &filter)
@@ -786,16 +804,17 @@ async fn run_http_action_with_boot(
     }
 
     let force_resync = path == "/init" || path == "/refresh-tickets" || path == "/sync-caps";
-    let can_live_tape = app
+    let live_caps = app
         .authz
-        .capabilities_for_principal(&tea.principal, &tea.role, LIVE_TAPE_DATASET)
-        .can_live_tape;
-    let can_live_tape_str = if can_live_tape { "true" } else { "false" };
+        .capabilities_for_principal(&tea.principal, &tea.role, LIVE_TAPE_DATASET);
+    let can_live_tape_str = if live_caps.can_live_tape { "true" } else { "false" };
+    let can_sql_query_str = if live_caps.can_sql_query { "true" } else { "false" };
 
-    // Enrich `/set-role` and `/sync-caps` signals with live Cedar `canLiveTape` capability so
-    // Roc renders disabled Live Tape controls directly from active `.cedar` policies.
+    // Enrich `/set-role` and `/sync-caps` signals with live Cedar capabilities so
+    // Roc renders disabled Live Tape / SQL Workbench controls directly from `.cedar` policies.
     let effective_signals = if path == "/set-role" || path == "/sync-caps" {
-        inject_json_str_field(signals_json, "canLiveTape", can_live_tape_str)
+        let s1 = inject_json_str_field(signals_json, "canLiveTape", can_live_tape_str);
+        inject_json_str_field(&s1, "canSqlQuery", can_sql_query_str)
     } else {
         signals_json.to_owned()
     };
@@ -869,6 +888,7 @@ async fn run_http_action_with_boot(
                 "principal": tea.principal,
                 "role_locked": if tea.role_locked { "true" } else { "false" },
                 "can_live_tape": can_live_tape_str,
+                "can_sql_query": can_sql_query_str,
             })
             .to_string();
             let init_out =
@@ -961,10 +981,15 @@ fn reconcile_subscriptions(
             html_template,
         } = sub;
 
+        let sub_action = if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+            AuthzAction::SqlQuery
+        } else {
+            AuthzAction::Query
+        };
         let Ok(hardened_filter) = app.authz.enforce_filter_json_for_principal(
             &tea.principal,
             &tea.role,
-            AuthzAction::Query,
+            sub_action,
             &dataset,
             &filter,
         ) else {

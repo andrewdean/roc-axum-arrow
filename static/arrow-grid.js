@@ -241,8 +241,21 @@ class ArrowGrid extends HTMLElement {
     if ((name === 'ticket' || name === 'live') && oldVal !== newVal && this.#gridApi) {
       const ticket = this.getAttribute('ticket') ?? '';
       const live = this.getAttribute('live') === 'true';
+      if (!ticket) {
+        this.#ws?.close();
+        this.#ws = null;
+        this.#lastConnKey = '';
+        this.#failPendingPages();
+        this.#gridApi.setGridOption('columnDefs', []);
+        this.#gridApi.setGridOption('datasource', {
+          getRows: (p) => p.successCallback([], 0),
+        });
+        this.#rowCount = 0;
+        this.#emitStats('live');
+        return;
+      }
       const connKey = `${ticket}|${live}`;
-      if (!ticket || connKey === this.#lastConnKey) return;
+      if (connKey === this.#lastConnKey) return;
       this.#lastConnKey = connKey;
 
       this.#failPendingPages();
@@ -259,7 +272,7 @@ class ArrowGrid extends HTMLElement {
     }
   }
 
-  #emitStats(status) {
+  #emitStats(status, errorMessage = '') {
     const live = this.getAttribute('live') === 'true';
     this.dispatchEvent(new CustomEvent('grid-stats', {
       bubbles: true,
@@ -269,6 +282,7 @@ class ArrowGrid extends HTMLElement {
         status,
         live,
         liveTicks: this.#liveTicks,
+        errorMessage,
       },
     }));
   }
@@ -358,6 +372,15 @@ class ArrowGrid extends HTMLElement {
             this.#awaitingTicket = false;
             this.#emitStats('live');
             this.#installDatasource(ws);
+          } else if (msg.type === 'error') {
+            this.#receivedReady = true;
+            this.#baseRowCount = 0;
+            this.#rowCount = 0;
+            this.#awaitingTicket = false;
+            this.#gridApi.setGridOption('datasource', {
+              getRows: (p) => p.successCallback([], 0),
+            });
+            this.#emitStats('error', msg.message || 'Query error');
           }
         } catch {
           // ignore malformed control frames

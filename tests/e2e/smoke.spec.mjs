@@ -136,6 +136,29 @@ async function run() {
     }
   }
 
+  // 7b. Cedar-gated DataFusion SQL Workbench tab:
+  //     - Denied for IEX Trader (`SQL Workbench Denied by AWS Cedar`).
+  //     - Permitted for Admin: executes default Venue VWAP join + custom read-only SQL!
+  await page.getByRole('tab', { name: /SQL Workbench/ }).click();
+  await page.waitForFunction(() => {
+    const tb = document.querySelector('#toolbar')?.textContent || '';
+    return tb.includes('SQL Workbench Denied by AWS Cedar');
+  }, undefined, { timeout: 10000 });
+
+  await page.getByRole('button', { name: 'Admin' }).click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return grid.includes('Investors Exchange') && grid.includes('New York Stock Exchange');
+  }, undefined, { timeout: 15000 });
+
+  await page.locator('#sql-editor').fill('SELECT currency_code, COUNT(*) AS cnt FROM accounts GROUP BY currency_code ORDER BY cnt DESC');
+  await page.locator('#run-sql-btn').click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    const kpi = document.querySelector('#live-kpi')?.textContent || '';
+    return grid.includes('USD') && grid.includes('EUR') && kpi.includes('Matched Rows');
+  }, undefined, { timeout: 15000 });
+
   // 8. Health & Metrics endpoints (JSON + Prometheus exposition format)
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
