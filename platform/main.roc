@@ -1,22 +1,26 @@
 platform "axum-tea"
     requires {
         [Model : model] for program : {
-            init : {} -> (model, List(Cmd)),
+            init : Str -> (model, List(Cmd)),
             update : model, Event -> (model, List(Cmd)),
+            subscriptions : model -> List(Sub),
             view : model -> Str,
-            encode_model : model -> Str,
-            decode_model : Str -> Try(model, [InvalidState]),
         }
     }
     exposes [
         Event,
         Cmd,
+        Sub,
         Html,
+        Wire,
         WireJson,
+        Query,
     ]
     packages {}
     provides {
-        "roc_step": step_for_host,
+        "roc_init": init_for_host,
+        "roc_update": update_for_host,
+        "roc_drop_model": drop_model_for_host,
     }
     targets: {
         inputs_dir: "targets/",
@@ -28,86 +32,120 @@ platform "axum-tea"
 
 import Event
 import Cmd
+import Sub
 import Html
+import Wire
 import WireJson
+import Query
 
-step_for_host : List(U8) -> List(U8)
-step_for_host = |req_bytes| {
-    req_json = Str.from_utf8_lossy(req_bytes)
+# Opaque Box(Model) + type-tagged binary Wire FFI + declarative subscriptions (inspired by Joy):
+# - Rust holds `Box(Model)` as an opaque pointer per session and frees via `roc_drop_model`.
+# - All FFI envelopes (events, commands, HTML patches, island subscriptions) cross as raw
+#   type-tagged binary `Wire` bytes—zero JSON escaping/parsing across the FFI boundary.
 
-    state_str = match WireJson.get_str(req_json, "state_b64") {
-        Ok(s) => s
+init_for_host : List(U8) -> (Box(Model), List(U8))
+init_for_host = |flags_wire| {
+    flags = match Wire.reader(flags_wire).str() {
+        Ok((s, _)) => s
         Err(_) => ""
     }
-
     init_fn = program.init
+    subs_fn = program.subscriptions
+    (model, cmds) = init_fn(flags)
+    subs = subs_fn(model)
+    (Box.box(model), encode_step_wire(cmds, subs))
+}
+
+update_for_host : Box(Model), List(U8) -> (Box(Model), List(U8))
+update_for_host = |boxed_model, event_wire| {
+    model = Box.unbox(boxed_model)
     update_fn = program.update
-    encode_fn = program.encode_model
-    decode_fn = program.decode_model
-
-    (initial_model, init_cmds) =
-        if state_str.is_empty() {
-            init_fn({})
-        } else {
-            match decode_fn(state_str) {
-                Ok(m) => (m, [])
-                Err(_) => init_fn({})
-            }
-        }
-
-    (next_model, step_cmds) = match parse_event(req_json) {
-        Ok(event) => update_fn(initial_model, event)
-        Err(_) => (initial_model, init_cmds)
+    subs_fn = program.subscriptions
+    (next_model, cmds) = match decode_event_wire(event_wire) {
+        Ok(event) => update_fn(model, event)
+        Err(_) => (model, [])
     }
-
-    next_state = encode_fn(next_model)
-    resp_json = encode_step_response(next_state, step_cmds)
-    resp_json.to_utf8()
+    subs = subs_fn(next_model)
+    (Box.box(next_model), encode_step_wire(cmds, subs))
 }
 
-parse_event : Str -> Try(Event, [InvalidEvent])
-parse_event = |req_json| {
-    event_json = match WireJson.get_raw(req_json, "event") {
-        Ok(raw) => raw
+drop_model_for_host : Box(Model) -> {}
+drop_model_for_host = |_| {}
+
+# Event tags matching `host/src/ffi.rs`
+event_http_action : U8
+event_http_action = 1
+
+event_ticket_minted : U8
+event_ticket_minted = 2
+
+decode_event_wire : List(U8) -> Try(Event, [InvalidEvent])
+decode_event_wire = |bytes| {
+    (tag, r1) = match Wire.reader(bytes).u8() {
+        Ok(pair) => pair
         Err(_) => return Err(InvalidEvent)
     }
-    event_type = match WireJson.get_str(event_json, "type") {
-        Ok(t) => t
-        Err(_) => return Err(InvalidEvent)
-    }
-    match event_type {
-        "HttpAction" => {
-            path = match WireJson.get_str(event_json, "path") {
-                Ok(p) => p
-                Err(_) => ""
-            }
-            signals_json = match WireJson.get_str(event_json, "signals_json") {
-                Ok(s) => s
-                Err(_) => "{}"
-            }
-            Ok(Event.HttpAction({ path, signals_json }))
+    if tag == event_http_action {
+        (path, r2) = match r1.str() {
+            Ok(pair) => pair
+            Err(_) => return Err(InvalidEvent)
         }
-        "TicketMinted" => {
-            ticket = match WireJson.get_str(event_json, "ticket") {
-                Ok(t) => t
-                Err(_) => ""
-            }
-            Ok(Event.TicketMinted({ ticket: ticket }))
+        (signals_json, _) = match r2.str() {
+            Ok(pair) => pair
+            Err(_) => return Err(InvalidEvent)
         }
-        _ => Err(InvalidEvent)
+        Ok(Event.HttpAction({ path, signals_json }))
+    } else if tag == event_ticket_minted {
+        (ticket, _) = match r1.str() {
+            Ok(pair) => pair
+            Err(_) => return Err(InvalidEvent)
+        }
+        Ok(Event.TicketMinted({ ticket: ticket }))
+    } else {
+        Err(InvalidEvent)
     }
 }
 
-encode_cmd : Cmd -> Str
-encode_cmd = |cmd| match cmd {
-    Cmd.MintFlightTicket({ dataset, filter }) =>
-        "{\"type\":\"MintFlightTicket\",\"dataset\":${WireJson.encode_str(dataset)},\"filter\":${WireJson.encode_str(filter)}}"
-    Cmd.PatchElements({ selector, html }) =>
-        "{\"type\":\"PatchElements\",\"selector\":${WireJson.encode_str(selector)},\"html\":${WireJson.encode_str(html)}}"
-}
+# Command tags matching `host/src/ffi.rs`
+cmd_mint_flight_ticket : U8
+cmd_mint_flight_ticket = 1
 
-encode_step_response : Str, List(Cmd) -> Str
-encode_step_response = |next_state, cmds| {
-    cmds_json = Str.join_with(cmds.map(encode_cmd), ",")
-    "{\"next_state_b64\":${WireJson.encode_str(next_state)},\"cmds\":[${cmds_json}]}"
+cmd_patch_elements : U8
+cmd_patch_elements = 2
+
+cmd_replace_url : U8
+cmd_replace_url = 3
+
+# Subscription tags matching `host/src/ffi.rs`
+sub_island : U8
+sub_island = 1
+
+encode_step_wire : List(Cmd), List(Sub) -> List(U8)
+encode_step_wire = |cmds, subs| {
+    var $w = Wire.writer({}).u32(cmds.len().to_u32_wrap())
+    for cmd in cmds {
+        $w = match cmd {
+            Cmd.MintFlightTicket({ dataset, filter }) =>
+                $w.u8(cmd_mint_flight_ticket).str(dataset).str(filter)
+            Cmd.PatchElements({ selector, html }) =>
+                $w.u8(cmd_patch_elements).str(selector).str(html)
+            Cmd.ReplaceUrl(url) =>
+                $w.u8(cmd_replace_url).str(url)
+        }
+    }
+    $w = $w.u32(subs.len().to_u32_wrap())
+    for sub in subs {
+        $w = match sub {
+            Sub.Island({ id, selector, dataset, filter, render_key, html_template }) =>
+                $w
+                .u8(sub_island)
+                .str(id)
+                .str(selector)
+                .str(dataset)
+                .str(filter)
+                .str(render_key)
+                .str(html_template)
+        }
+    }
+    $w.done()
 }

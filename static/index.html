@@ -3,11 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equity Explorer — Roc + Axum + Datastar + Arrow IPC</title>
+  <title>Roc + Axum + Datastar + Arrow IPC Explorer</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community@33/styles/ag-grid.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community@33/styles/ag-theme-quartz.css" />
   <script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.4/bundles/datastar.js"></script>
   <script type="module" src="/arrow-grid.js"></script>
+  <script type="module" src="/arrow-chart.js"></script>
   <style>
     :root {
       color-scheme: light;
@@ -32,17 +33,17 @@
     }
 
     .shell {
-      max-width: 1180px;
+      max-width: 1240px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 1rem;
+      gap: 0.9rem;
     }
 
     .page-header {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: center;
       flex-wrap: wrap;
       gap: 0.75rem;
     }
@@ -80,6 +81,38 @@
       background: #1a7f37;
     }
 
+    .view-tabs {
+      display: flex;
+      gap: 0.5rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.5rem;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 0.45rem 0.9rem;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .tab-btn:hover {
+      background: #eaeef2;
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(31, 35, 40, 0.06);
+    }
+
     .toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -112,17 +145,15 @@
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      padding: 0.38rem 0.75rem;
+      padding: 0.36rem 0.72rem;
       border-radius: 6px;
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       font-weight: 500;
       cursor: pointer;
       transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
     }
 
-    .filter-btn:hover {
-      background: #f3f4f6;
-    }
+    .filter-btn:hover { background: #f3f4f6; }
 
     .filter-btn.active {
       background: var(--accent);
@@ -136,11 +167,17 @@
       color: #ffffff;
     }
 
-    arrow-grid {
-      display: block;
+    .filter-btn.tertiary.active {
+      background: #1a7f37;
+      border-color: #1a7f37;
+      color: #ffffff;
     }
 
-    arrow-grid:not(:defined) {
+    arrow-grid,
+    arrow-chart { display: block; }
+
+    arrow-grid:not(:defined),
+    arrow-chart:not(:defined) {
       visibility: hidden;
       opacity: 0;
       animation: defined-fallback 0.2s 2s forwards;
@@ -150,11 +187,159 @@
       to { visibility: visible; opacity: 1; }
     }
 
-    .grid-mount {
-      height: 540px;
-      width: 100%;
+    .chart-card {
+      padding: 0.85rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 8px;
+    }
+
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.7rem;
+    }
+
+    .chart-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+
+    .chart-title {
+      margin: 0;
+      font-size: 0.95rem;
+      font-weight: 650;
+    }
+
+    .chart-badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.16rem 0.5rem;
+      border-radius: 999px;
+      background: #eef6ff;
+      color: #0550ae;
+      border: 1px solid #b6e3ff;
+    }
+
+    .chart-controls {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+    }
+
+    .chart-metric-toggle {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
       overflow: hidden;
+    }
+
+    .chart-toggle-btn {
+      appearance: none;
+      border: 0;
+      background: var(--surface);
+      color: var(--muted);
+      padding: 0.25rem 0.6rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .chart-toggle-btn + .chart-toggle-btn {
+      border-left: 1px solid var(--border);
+    }
+
+    .chart-toggle-btn.active {
+      background: #1f2328;
+      color: #ffffff;
+    }
+
+    .chart-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .chart-empty {
+      padding: 1rem 0.5rem;
+      color: var(--muted);
+      font-size: 0.86rem;
+      text-align: center;
+    }
+
+    .chart-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 0.42rem;
+    }
+
+    .chart-bar-row {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      width: 100%;
+      display: grid;
+      grid-template-columns: 96px 1fr 140px;
+      align-items: center;
+      gap: 0.65rem;
+      padding: 0.22rem 0.4rem;
+      border-radius: 6px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text);
+      font-size: 0.82rem;
+      transition: background-color 100ms ease, border-color 100ms ease;
+    }
+
+    .chart-bar-row:hover {
+      background: #f3f4f6;
+    }
+
+    .chart-bar-row.selected {
+      background: var(--accent-soft);
+      border-color: #80ccff;
+    }
+
+    .chart-bar-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .chart-bar-track {
+      display: block;
+      height: 16px;
+      background: #eaeef2;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .chart-bar-fill {
+      display: block;
+      height: 100%;
+      border-radius: 4px;
+      transition: width 180ms ease-out;
+    }
+
+    .chart-bar-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .grid-mount {
+      height: 520px;
+      width: 100%;
     }
 
     .mono-cell {
@@ -189,19 +374,9 @@
       border-radius: 6px;
     }
 
-    .inspector-muted {
-      color: var(--muted);
-    }
-
-    .inspector-meta {
-      color: var(--muted);
-      font-size: 0.82rem;
-    }
-
-    .inspector-error {
-      color: var(--danger);
-      font-weight: 500;
-    }
+    .inspector-muted { color: var(--muted); }
+    .inspector-meta { color: var(--muted); font-size: 0.82rem; }
+    .inspector-error { color: var(--danger); font-weight: 500; }
 
     .clear-btn {
       border: 1px solid var(--border);
@@ -213,17 +388,15 @@
       cursor: pointer;
     }
 
-    .clear-btn:hover {
-      background: #f3f4f6;
-    }
+    .clear-btn:hover { background: #f3f4f6; }
   </style>
 </head>
-<body data-signals="{dataset: 'all', voting: 'all', selectedRow: '', gridQuery: {}}" data-init="@get('/session/default/stream')">
+<body data-signals="{view: 'equities', filterKey: '', filterVal: '', selectedRow: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
   <main class="shell">
     <header class="page-header">
-      <div>
-        <h1>Equity Explorer</h1>
-        <p class="subtitle">Roc 0.1.0 TEA control plane · Rust/Axum Arrow IPC data plane · Light-DOM AG Grid island (<code>equity-000.csv</code>)</p>
+      <div id="app-header">
+        <h1>Data Explorer</h1>
+        <p class="subtitle">Roc 0.1.0 TEA control plane · Generic Rust/Axum Arrow IPC data plane · Light-DOM AG Grid</p>
       </div>
       <div class="stream-badge" aria-live="polite">
         <span class="stream-dot" aria-hidden="true"></span>
@@ -232,37 +405,30 @@
     </header>
 
     <div id="app-root" style="display: flex; flex-direction: column; gap: 0.85rem;">
-      <div id="toolbar" class="toolbar">
-        <div class="filter-group" role="group" aria-label="Share class filter">
-          <span class="filter-label">Share Class</span>
-          <button type="button" class="filter-btn active" aria-pressed="true" data-on:click="$dataset = 'all'; @post('/session/default/action/select-dataset')">All Equities</button>
-          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'common'; @post('/session/default/action/select-dataset')">Common</button>
-          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'preferred'; @post('/session/default/action/select-dataset')">Preferred</button>
-          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'class_a'; @post('/session/default/action/select-dataset')">Class A</button>
-          <button type="button" class="filter-btn" aria-pressed="false" data-on:click="$dataset = 'class_b'; @post('/session/default/action/select-dataset')">Class B</button>
-        </div>
-        <div class="filter-group" role="group" aria-label="Voting rights filter">
-          <span class="filter-label">Voting</span>
-          <button type="button" class="filter-btn secondary active" aria-pressed="true" data-on:click="$voting = 'all'; @post('/session/default/action/select-voting')">All Voting</button>
-          <button type="button" class="filter-btn secondary" aria-pressed="false" data-on:click="$voting = 'voting'; @post('/session/default/action/select-voting')">Voting Only</button>
-          <button type="button" class="filter-btn secondary" aria-pressed="false" data-on:click="$voting = 'non_voting'; @post('/session/default/action/select-voting')">Non-Voting</button>
-        </div>
-      </div>
+      <nav id="view-tabs" class="view-tabs" aria-label="Datasets"></nav>
+      <div id="toolbar" class="toolbar"></div>
+
+      <arrow-chart
+        id="live-chart"
+        ws-url="/ws/flight"
+        chart-title="Distribution"
+        data-on:chart-slice-selected="$filterKey = evt.detail.filterKey; $filterVal = evt.detail.filterVal; @post('/session/__SESSION_ID__/action/set-filter')">
+        <div class="chart-mount" data-ignore data-ignore-morph></div>
+      </arrow-chart>
 
       <arrow-grid
         id="live-grid"
         ws-url="/ws/flight"
-        row-id="instrument_id"
-        data-on:grid-row-selected="$selectedRow = evt.detail.rowId; @post('/session/default/action/select-row')"
-        data-on:grid-query-changed="$gridQuery = evt.detail; @post('/session/default/action/query-changed')">
-        <div class="ag-theme-quartz grid-mount" data-ignore-morph></div>
+        row-id="id"
+        data-on:grid-row-selected="$selectedRow = evt.detail.rowId; @post('/session/__SESSION_ID__/action/select-row')"
+        data-on:grid-query-changed="$gridQuery = evt.detail; @post('/session/__SESSION_ID__/action/query-changed')">
+        <div class="ag-theme-quartz grid-mount" data-ignore data-ignore-morph></div>
       </arrow-grid>
 
       <section id="inspector-panel" class="inspector-panel" aria-live="polite">
         <div class="inspector-left">
-          <span class="inspector-muted">Click any equity row to inspect its instrument ID.</span>
+          <span class="inspector-muted">Loading workspace…</span>
         </div>
-        <span class="inspector-meta">Slice: All Equities · All Voting</span>
       </section>
     </div>
   </main>
@@ -270,13 +436,14 @@
   <script type="module">
     const statusEl = document.getElementById('stream-status');
     document.addEventListener('grid-stats', (e) => {
-      const { rowCount, status } = e.detail;
+      const { rowCount, queryMs, status } = e.detail;
       if (status === 'error') {
         statusEl.textContent = 'WebSocket error';
       } else if (status === 'streaming') {
-        statusEl.textContent = 'Streaming Arrow IPC…';
+        statusEl.textContent = 'Querying Arrow IPC…';
       } else {
-        statusEl.textContent = `${rowCount.toLocaleString()} rows · Arrow IPC`;
+        const timing = typeof queryMs === 'number' ? ` · ${queryMs < 1 ? '<1' : Math.round(queryMs)} ms` : '';
+        statusEl.textContent = `${rowCount.toLocaleString()} rows${timing} · Arrow IPC`;
       }
     });
   </script>

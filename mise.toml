@@ -3,15 +3,17 @@
 rust = "stable"
 
 [env]
-EQUITY_CSV_PATH = "{{config_root}}/equity-000.csv"
+DATA_DIR = "{{config_root}}"
 TICKET_SECRET = "dev-only-secret"
 
 [tasks.host-check]
-description = "Type-check the Rust Axum host crate"
+description = "Type-check the generic Rust Axum host crate"
 run = "cargo check --manifest-path host/Cargo.toml"
 
 [tasks.host-build]
-description = "Build the Rust Axum host staticlib and install it into platform/targets/<target>/"
+description = "Build the generic Rust Axum host staticlib (cached via sources/outputs when host/ is unchanged)"
+sources = ["host/Cargo.toml", "host/Cargo.lock", "host/src/**/*.rs"]
+outputs = ["platform/targets/.host-built"]
 run = """
 set -euo pipefail
 OS="$(uname -s)"
@@ -26,6 +28,7 @@ esac
 cargo build --release --manifest-path host/Cargo.toml
 mkdir -p "platform/targets/${ROC_TARGET}"
 cp host/target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+printf '%s\n' "${ROC_TARGET}" > platform/targets/.host-built
 """
 
 [tasks.host-test]
@@ -33,12 +36,20 @@ description = "Run Rust host unit tests"
 run = "cargo test --manifest-path host/Cargo.toml"
 
 [tasks.roc-check]
-description = "Type-check the Roc application and platform"
+description = "Type-check the Roc platform and application"
 run = "roc check platform/main.roc && roc check app/main.roc"
 
 [tasks.roc-test]
-description = "Run Roc unit tests"
+description = "Run all Roc unit tests"
 run = "roc test app/main.roc"
+
+[tasks.roc-build]
+description = "Link the Roc application against the prebuilt libhost.a (zero Cargo invocation)"
+run = "roc build app/main.roc --output=data-explorer"
+
+[tasks.dev]
+description = "Fast Roc-only iteration against the prebuilt libhost.a with SSE session action replay (zero Cargo invocation)"
+run = "DEV_REPLAY_FILE=.dev-replay.jsonl roc run app/main.roc"
 
 [tasks.check]
 description = "Run Rust and Roc type checks"
@@ -49,11 +60,11 @@ description = "Run Rust host tests and Roc unit tests"
 depends = ["host-test", "roc-test"]
 
 [tasks.build]
-description = "Build the host staticlib and compile the Roc executable"
+description = "Ensure host staticlib is up-to-date, then compile the Roc executable"
 depends = ["host-build"]
-run = "roc build app/main.roc --output=equity-explorer"
+run = "roc build app/main.roc --output=data-explorer"
 
 [tasks.run]
-description = "Build the host staticlib and start the Roc + Axum server"
+description = "Ensure host staticlib is up-to-date, then start the Roc + Axum server"
 depends = ["host-build"]
 run = "roc run app/main.roc"

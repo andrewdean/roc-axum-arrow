@@ -10,9 +10,11 @@ crate-type = ["staticlib"]
 [dependencies]
 anyhow = "1"
 arrow-array = "54"
+arrow-csv = "54"
 arrow-flight = "54"
 arrow-ipc = "54"
 arrow-schema = "54"
+arrow-select = "54"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 datastar = { version = "0.4.2", features = ["axum"] }

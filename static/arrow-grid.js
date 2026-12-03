@@ -1,14 +1,13 @@
-import { tableFromIPC } from 'https://cdn.jsdelivr.net/npm/apache-arrow@18/+esm';
+import { DataType, tableFromIPC } from 'https://cdn.jsdelivr.net/npm/apache-arrow@18/+esm';
 import { AllCommunityModule, ModuleRegistry, createGrid } from 'https://cdn.jsdelivr.net/npm/ag-grid-community@33/+esm';
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
 const OP_SCHEMA = 0x00;
-const OP_ADD    = 0x01;
-const OP_UPSERT = 0x02;
-const OP_REMOVE = 0x03;
+const OP_PAGE   = 0x04;
 
 const INT_FMT = new Intl.NumberFormat('en-US');
+const DEC_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
 const USD_FMT = new Intl.NumberFormat('en-US', {
   style: 'currency',
   currency: 'USD',
@@ -16,100 +15,141 @@ const USD_FMT = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 4,
 });
 
-function normalizeRow(row) {
-  const raw = row.toJSON();
-  for (const key of Object.keys(raw)) {
-    const val = raw[key];
-    if (typeof val === 'bigint') {
-      raw[key] =
-        val >= BigInt(Number.MIN_SAFE_INTEGER) && val <= BigInt(Number.MAX_SAFE_INTEGER)
-          ? Number(val)
-          : val.toString();
-    }
-  }
-  return raw;
+const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+function formatIsoDate(v) {
+  if (v == null || v === '') return '—';
+  if (typeof v === 'string') return v;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? String(v) : d.toISOString().slice(0, 10);
 }
 
-function columnDefForField(field) {
-  const name = field.name;
-  const headerName = name
+function formatUsdFast(v) {
+  if (typeof v !== 'number') return '—';
+  if (v >= 0 && v < 1000) return '$' + v.toFixed(2);
+  return USD_FMT.format(v);
+}
+
+function formatIntFast(v) {
+  if (typeof v !== 'number') return v ?? '—';
+  if (v > -1000 && v < 1000) return String(v);
+  return INT_FMT.format(v);
+}
+
+/** Direct columnar Arrow -> JS row materialization for a 500-row viewport block. */
+function materializeRows(table, colMeta) {
+  const numRows = table.numRows;
+  const numCols = colMeta.length;
+  const cols = new Array(numCols);
+  for (let c = 0; c < numCols; c++) {
+    cols[c] = table.getChildAt(c);
+  }
+
+  const rows = new Array(numRows);
+  for (let r = 0; r < numRows; r++) {
+    const obj = {};
+    for (let c = 0; c < numCols; c++) {
+      const meta = colMeta[c];
+      let val = cols[c].get(r);
+      if (meta.isBigInt && typeof val === 'bigint') {
+        val = val >= MIN_SAFE && val <= MAX_SAFE ? Number(val) : val.toString();
+      } else if (meta.isDate && val != null) {
+        val = formatIsoDate(val);
+      }
+      obj[meta.name] = val;
+    }
+    rows[r] = obj;
+  }
+  return rows;
+}
+
+function titleCase(name) {
+  return name
     .split('_')
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
+}
 
-  const base = {
+function columnDefForField(field, overrides) {
+  const name = field.name;
+  const cfg = overrides[name] ?? {};
+  const isInt = DataType.isInt(field.type);
+  const isFloat = DataType.isFloat(field.type);
+  const isBool = DataType.isBool(field.type);
+  const isDate = DataType.isDate(field.type);
+
+  const def = {
     field: name,
-    headerName,
+    headerName: cfg.header ?? titleCase(name),
     sortable: true,
-    comparator: () => 0,
     flex: 1,
-    minWidth: 130,
+    minWidth: cfg.minWidth ?? 120,
+    filter: isInt || isFloat ? 'agNumberColumnFilter' : 'agTextColumnFilter',
   };
 
-  if (name === 'instrument_id') {
-    return {
-      ...base,
-      filter: 'agNumberColumnFilter',
-      cellClass: 'mono-cell',
-      maxWidth: 170,
-    };
+  if (cfg.maxWidth) def.maxWidth = cfg.maxWidth;
+
+  const fmt = cfg.format ?? (isDate ? 'date' : isBool ? 'bool' : isFloat ? 'dec' : isInt ? 'int' : 'text');
+  if (cfg.align === 'right' || fmt === 'usd' || fmt === 'int' || fmt === 'dec') {
+    def.type = 'rightAligned';
   }
-  if (name === 'share_class') {
-    return {
-      ...base,
-      filter: 'agTextColumnFilter',
-      maxWidth: 160,
-    };
+  if (cfg.mono || fmt === 'id' || fmt === 'usd' || fmt === 'int' || fmt === 'dec' || fmt === 'date') {
+    def.cellClass = 'mono-cell';
   }
-  if (name === 'voting_rights') {
-    return {
-      ...base,
-      filter: 'agTextColumnFilter',
-      maxWidth: 150,
-      valueFormatter: (p) => (p.value ? 'Yes' : 'No'),
-    };
+
+  if (fmt === 'usd') {
+    def.valueFormatter = (p) => formatUsdFast(p.value);
+  } else if (fmt === 'int') {
+    def.valueFormatter = (p) => formatIntFast(p.value);
+  } else if (fmt === 'dec') {
+    def.valueFormatter = (p) => (typeof p.value === 'number' ? DEC_FMT.format(p.value) : (p.value ?? '—'));
+  } else if (fmt === 'id') {
+    def.valueFormatter = (p) => (p.value == null ? '—' : String(p.value));
+  } else if (fmt === 'date') {
+    def.valueFormatter = (p) => formatIsoDate(p.value);
+  } else if (fmt === 'bool') {
+    def.valueFormatter = (p) => (p.value == null ? '—' : p.value ? 'Yes' : 'No');
+  } else {
+    def.valueFormatter = (p) => (p.value == null || p.value === '' ? '—' : String(p.value));
   }
-  if (name === 'par_value') {
-    return {
-      ...base,
-      filter: 'agNumberColumnFilter',
-      type: 'rightAligned',
-      cellClass: 'mono-cell',
-      valueFormatter: (p) => (typeof p.value === 'number' ? USD_FMT.format(p.value) : ''),
-    };
-  }
-  if (name === 'shares_outstanding') {
-    return {
-      ...base,
-      filter: 'agNumberColumnFilter',
-      type: 'rightAligned',
-      cellClass: 'mono-cell',
-      valueFormatter: (p) => (typeof p.value === 'number' ? INT_FMT.format(p.value) : p.value ?? ''),
-    };
-  }
-  return { ...base, filter: true };
+
+  return def;
 }
 
 class ArrowGrid extends HTMLElement {
-  static observedAttributes = ['ticket'];
+  static observedAttributes = ['ticket', 'col-config'];
 
   #mountEl = null;
   #gridApi = null;
   #ws = null;
   #schemaBytes = null;
   #schemaKey = '';
+  #colMeta = [];
   #queryTimer = null;
   #rowCount = 0;
+  #queryMs = null;
+  #suppressQueryEvents = false;
+  #awaitingTicket = false;
+  #nextReqId = 0;
+  #pendingPages = new Map();
 
   get ticket() {
     return this.getAttribute('ticket') ?? '';
   }
 
   set ticket(v) {
-    if (v) {
-      this.setAttribute('ticket', v);
-    } else {
-      this.removeAttribute('ticket');
+    if (v) this.setAttribute('ticket', v);
+    else this.removeAttribute('ticket');
+  }
+
+  #parseColConfig() {
+    const raw = this.getAttribute('col-config');
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return {};
     }
   }
 
@@ -120,17 +160,25 @@ class ArrowGrid extends HTMLElement {
 
     this.#gridApi = createGrid(this.#mountEl, {
       theme: 'legacy',
-      getRowId: (p) => String(p.data[this.getAttribute('row-id') ?? 'instrument_id']),
-      rowSelection: { mode: 'singleRow', enableClickSelection: true },
-      asyncTransactionWaitMillis: 30,
+      rowModelType: 'infinite',
+      cacheBlockSize: 500,
+      maxBlocksInCache: 20,
+      maxConcurrentDatasourceRequests: 2,
+      blockLoadDebounceMillis: 16,
+      infiniteInitialRowCount: 1,
+      rowBuffer: 25,
+      rowSelection: { mode: 'singleRow', enableClickSelection: true, checkboxes: false },
       animateRows: false,
       defaultColDef: { resizable: true },
 
       onRowSelected: (e) => {
-        if (!e.node.isSelected()) return;
+        if (!e.node.isSelected() || !e.node.data) return;
+        const idCol = this.getAttribute('row-id') ?? 'id';
+        const rawId = e.node.data[idCol];
+        if (rawId == null) return;
         this.dispatchEvent(new CustomEvent('grid-row-selected', {
           bubbles: true,
-          detail: { rowId: e.node.id },
+          detail: { rowId: String(rawId) },
         }));
       },
 
@@ -139,15 +187,15 @@ class ArrowGrid extends HTMLElement {
     });
 
     const initialTicket = this.getAttribute('ticket');
-    if (initialTicket) {
-      this.#connect(initialTicket);
-    }
+    if (initialTicket) this.#connect(initialTicket);
   }
 
   #scheduleQueryChange() {
+    if (this.#suppressQueryEvents) return;
+    this.#awaitingTicket = true;
     clearTimeout(this.#queryTimer);
     this.#queryTimer = setTimeout(() => {
-      if (!this.#gridApi) return;
+      if (!this.#gridApi || this.#suppressQueryEvents) return;
       const sort = this.#gridApi
         .getColumnState()
         .filter((c) => c.sort)
@@ -159,14 +207,23 @@ class ArrowGrid extends HTMLElement {
         bubbles: true,
         detail: { sort, filter },
       }));
-    }, 150);
+    }, 50);
+  }
+
+  #failPendingPages() {
+    for (const p of this.#pendingPages.values()) {
+      try { p.fail(); } catch { /* ignore */ }
+    }
+    this.#pendingPages.clear();
   }
 
   attributeChangedCallback(name, oldVal, newVal) {
     if (name === 'ticket' && oldVal !== newVal && this.#gridApi) {
-      this.#gridApi.setGridOption('rowData', []);
+      this.#failPendingPages();
       this.#schemaBytes = null;
       this.#rowCount = 0;
+      this.#queryMs = null;
+      this.#awaitingTicket = false;
       this.#emitStats('streaming');
       this.#connect(newVal);
     }
@@ -175,18 +232,43 @@ class ArrowGrid extends HTMLElement {
   #emitStats(status) {
     this.dispatchEvent(new CustomEvent('grid-stats', {
       bubbles: true,
-      detail: { rowCount: this.#rowCount, status },
+      detail: { rowCount: this.#rowCount, queryMs: this.#queryMs, status },
     }));
+  }
+
+  #installDatasource(ws, totalRows) {
+    const self = this;
+    this.#gridApi.setGridOption('infiniteInitialRowCount', totalRows > 0 ? Math.min(totalRows, 500) : 0);
+    this.#gridApi.setGridOption('datasource', {
+      getRows(params) {
+        if (self.#ws !== ws || self.#awaitingTicket || ws.readyState !== WebSocket.OPEN) {
+          params.failCallback();
+          return;
+        }
+        if (totalRows === 0 || params.startRow >= totalRows) {
+          params.successCallback([], totalRows);
+          return;
+        }
+        const reqId = (++self.#nextReqId) >>> 0;
+        self.#pendingPages.set(reqId, {
+          success: params.successCallback,
+          fail: params.failCallback,
+          totalRows,
+        });
+        ws.send(JSON.stringify({ reqId, start: params.startRow, end: params.endRow }));
+      },
+    });
   }
 
   #connect(ticket) {
     this.#ws?.close();
     this.#ws = null;
+    this.#failPendingPages();
     if (!ticket) return;
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsPath = this.getAttribute('ws-url') ?? '/ws/flight';
-    const wsUrl = `${proto}//${location.host}${wsPath}?ticket=${encodeURIComponent(ticket)}`;
+    const wsUrl = `${proto}//${location.host}${wsPath}?ticket=${encodeURIComponent(ticket)}&mode=paged`;
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
@@ -197,51 +279,70 @@ class ArrowGrid extends HTMLElement {
 
     ws.onmessage = ({ data }) => {
       if (this.#ws !== ws || !this.#gridApi) return;
+
+      // Text control frame: {"type":"ready","totalRows":N,"queryMs":...}
+      if (typeof data === 'string') {
+        try {
+          const msg = JSON.parse(data);
+          if (msg.type === 'ready') {
+            this.#rowCount = msg.totalRows ?? 0;
+            this.#queryMs = typeof msg.queryMs === 'number' ? msg.queryMs : null;
+            this.#awaitingTicket = false;
+            this.#emitStats('live');
+            this.#installDatasource(ws, this.#rowCount);
+          }
+        } catch {
+          // ignore malformed control frames
+        }
+        return;
+      }
+
       const bytes = new Uint8Array(data);
       if (bytes.length < 2) return;
 
       const op = bytes[0];
-      const payload = bytes.subarray(1);
-
       if (op === OP_SCHEMA) {
+        const payload = bytes.subarray(1);
         this.#schemaBytes = payload;
         const emptyTable = tableFromIPC(payload);
         const fields = emptyTable.schema.fields;
-        const nextKey = fields.map((f) => f.name).join(',');
+        this.#colMeta = fields.map((f) => ({
+          name: f.name,
+          isBigInt: DataType.isInt(f.type) && f.type.bitWidth === 64,
+          isDate: DataType.isDate(f.type),
+        }));
+        const colConfigRaw = this.getAttribute('col-config') ?? '';
+        const nextKey = `${fields.map((f) => f.name).join(',')}|${colConfigRaw}`;
         if (nextKey !== this.#schemaKey) {
+          const schemaChanged = this.#schemaKey.split('|')[0] !== fields.map((f) => f.name).join(',');
           this.#schemaKey = nextKey;
-          this.#gridApi.setGridOption('columnDefs', fields.map(columnDefForField));
+          const overrides = this.#parseColConfig();
+          this.#suppressQueryEvents = true;
+          try {
+            if (schemaChanged) this.#gridApi.setFilterModel(null);
+            this.#gridApi.setGridOption('columnDefs', fields.map((f) => columnDefForField(f, overrides)));
+          } finally {
+            setTimeout(() => { this.#suppressQueryEvents = false; }, 0);
+          }
         }
-        this.#emitStats('live');
         return;
       }
 
-      if (!this.#schemaBytes) return;
+      if (op === OP_PAGE && bytes.length >= 5 && this.#schemaBytes) {
+        const reqId = new DataView(data, 1, 4).getUint32(0, true);
+        const pending = this.#pendingPages.get(reqId);
+        if (!pending) return;
+        this.#pendingPages.delete(reqId);
 
-      const table = tableFromIPC([this.#schemaBytes, payload]);
-      const rows = table.toArray().map(normalizeRow);
-      const idCol = this.getAttribute('row-id') ?? 'instrument_id';
-
-      if (op === OP_ADD) {
-        this.#rowCount += rows.length;
-        this.#gridApi.applyTransactionAsync({ add: rows });
-      } else if (op === OP_UPSERT) {
-        const add = [];
-        const update = [];
-        for (const r of rows) {
-          if (this.#gridApi.getRowNode(String(r[idCol]))) {
-            update.push(r);
-          } else {
-            add.push(r);
-          }
+        const payload = bytes.subarray(5);
+        if (payload.length === 0) {
+          pending.success([], pending.totalRows);
+          return;
         }
-        this.#rowCount += add.length;
-        this.#gridApi.applyTransactionAsync({ add, update });
-      } else if (op === OP_REMOVE) {
-        this.#rowCount = Math.max(0, this.#rowCount - rows.length);
-        this.#gridApi.applyTransactionAsync({ remove: rows });
+        const table = tableFromIPC([this.#schemaBytes, payload]);
+        const rows = materializeRows(table, this.#colMeta);
+        pending.success(rows, pending.totalRows);
       }
-      this.#emitStats('live');
     };
   }
 
@@ -249,6 +350,7 @@ class ArrowGrid extends HTMLElement {
     clearTimeout(this.#queryTimer);
     this.#ws?.close();
     this.#ws = null;
+    this.#pendingPages.clear();
     this.#gridApi?.destroy();
     this.#gridApi = null;
     this.#schemaBytes = null;

@@ -4,113 +4,398 @@ app [Model, program] {
 
 import pf.Event
 import pf.Cmd
+import pf.Sub
 import pf.Html
 import pf.WireJson
+import pf.Query
 import Domain/Grid
+import Domain/Equity
+import Domain/Account
+import Domain/Trade
+
+ActiveView : [
+    EquitiesView(Equity.State),
+    AccountsView(Account.State),
+    TradesView(Trade.State),
+]
+
+AppError : [
+    UnknownView(Str),
+    UnknownFilter(Str),
+    EmptyRowId,
+    InvalidRowId(Str),
+]
 
 Model : {
-    query : Grid.GridQuery,
+    session_id : Str,
+    active_view : ActiveView,
+    grid_query_raw : Str,
     active_ticket : Try(Grid.FlightTicket, [NoTicket]),
     selected_row : Try(Grid.RowId, [NoneSelected]),
-    last_error : Try({}, [UnknownDataset(Str), UnknownVotingFilter(Str), EmptyRowId, InvalidRowId(Str)]),
+    last_error : Try({}, AppError),
 }
 
 program = {
     init,
     update,
+    subscriptions,
     view,
-    encode_model,
-    decode_model,
 }
 
-build_filter_payload : Grid.GridQuery -> Str
-build_filter_payload = |query| {
-    voting_str = WireJson.encode_str(Grid.voting_filter_to_str(query.voting))
-    grid_query_json =
-        if query.filter.trim().is_empty() {
-            "{}"
-        } else {
-            query.filter
+# --- Declarative Island Subscriptions (inspired by Joy's `subscriptions`) ---
+
+chart_grid_filter_only : Str -> Str
+chart_grid_filter_only = |grid_query_raw|
+    match WireJson.get_raw(grid_query_raw, "filter") {
+        Ok(f) => {
+            trimmed = f.trim()
+            if trimmed.is_empty() or trimmed == "{}" {
+                ""
+            } else {
+                "{\"sort\":[],\"filter\":${trimmed}}"
+            }
         }
-    "{\"voting\":${voting_str},\"gridQuery\":${grid_query_json}}"
+        Err(_) => ""
+    }
+
+grid_query_spec : ActiveView, Str -> { dataset : Str, filter : Str }
+grid_query_spec = |active_view, grid_query_raw| match active_view {
+    EquitiesView(eq) => {
+        dataset: Equity.source_file,
+        filter: Query.encode_filter(Equity.to_predicates(eq), Equity.default_sort, grid_query_raw),
+    }
+    AccountsView(acc) => {
+        dataset: Account.source_file,
+        filter: Query.encode_filter(Account.to_predicates(acc), Account.default_sort, grid_query_raw),
+    }
+    TradesView(tr) => {
+        dataset: Trade.source_file,
+        filter: Query.encode_filter_with_opts(
+            Trade.to_predicates(tr),
+            Trade.default_sort,
+            grid_query_raw,
+            Trade.row_limit_to_u64(tr.row_limit),
+            Trade.chunk_size_to_u64(tr.chunk_size),
+        ),
+    }
 }
 
-mint_cmd_for : Grid.GridQuery -> Cmd
-mint_cmd_for = |query|
-    Cmd.MintFlightTicket({
-        dataset: Grid.dataset_to_str(query.dataset),
-        filter: build_filter_payload(query),
-    })
-
-init : {} -> (Model, List(Cmd))
-init = |{}| {
-    initial_query = {
-        dataset: AllEquities,
-        voting: AllVoting,
-        sort: [],
-        filter: "",
+# For unlimited datasets (limit == 0), sort order does NOT affect group-by totals,
+# so `#live-chart` strips sort clauses from its subscription identity. The Rust host
+# diffs subscriptions and skips redundant chart queries on pure table sorts.
+# When a row limit is active (e.g., Trades 250k top-K), sort order changes which rows
+# enter the top-K window, so the chart subscribes to the full sorted+limited slice.
+chart_query_spec : ActiveView, Str -> { dataset : Str, filter : Str }
+chart_query_spec = |active_view, grid_query_raw| match active_view {
+    EquitiesView(eq) => {
+        dataset: Equity.source_file,
+        filter: Query.encode_filter(Equity.to_predicates(eq), [], chart_grid_filter_only(grid_query_raw)),
     }
+    AccountsView(acc) => {
+        dataset: Account.source_file,
+        filter: Query.encode_filter(Account.to_predicates(acc), [], chart_grid_filter_only(grid_query_raw)),
+    }
+    TradesView(tr) => {
+        limit = Trade.row_limit_to_u64(tr.row_limit)
+        if limit == 0 {
+            {
+                dataset: Trade.source_file,
+                filter: Query.encode_filter(Trade.to_predicates(tr), [], chart_grid_filter_only(grid_query_raw)),
+            }
+        } else {
+            {
+                dataset: Trade.source_file,
+                filter: Query.encode_filter_with_opts(
+                    Trade.to_predicates(tr),
+                    Trade.default_sort,
+                    grid_query_raw,
+                    limit,
+                    Trade.chunk_size_to_u64(tr.chunk_size),
+                ),
+            }
+        }
+    }
+}
+
+grid_subscription : Model -> Sub
+grid_subscription = |model| {
+    { dataset, filter } = grid_query_spec(model.active_view, model.grid_query_raw)
+    (row_id_col, col_config) = match model.active_view {
+        EquitiesView(_) => (Equity.row_id_col, Equity.col_config_json)
+        AccountsView(_) => (Account.row_id_col, Account.col_config_json)
+        TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
+    }
+    Sub.island({
+        id: "live-grid",
+        selector: "#live-grid",
+        dataset,
+        filter,
+        render_key: "${row_id_col}|${col_config}",
+        html_template: view_grid_with_ticket(model, Sub.ticket_placeholder),
+    })
+}
+
+chart_subscription : Model -> Sub
+chart_subscription = |model| {
+    { dataset, filter } = chart_query_spec(model.active_view, model.grid_query_raw)
+    spec = match model.active_view {
+        EquitiesView(eq) => Equity.chart_spec(eq)
+        AccountsView(acc) => Account.chart_spec(acc)
+        TradesView(tr) => Trade.chart_spec(tr)
+    }
+    Sub.island({
+        id: "live-chart",
+        selector: "#live-chart",
+        dataset,
+        filter,
+        render_key: "${spec.group_by}|${spec.value_col}|${spec.active_value}|${spec.title}",
+        html_template: view_chart_with_ticket(model, Sub.ticket_placeholder),
+    })
+}
+
+# Any number of islands (1, 2, or N) subscribe purely as a function of `Model`.
+# The host diffs identities automatically on every transition.
+subscriptions : Model -> List(Sub)
+subscriptions = |model| [
+    grid_subscription(model),
+    chart_subscription(model),
+]
+
+patch_chrome : Model -> List(Cmd)
+patch_chrome = |model| [
+    Cmd.PatchElements({ selector: "#app-header", html: view_header(model) }),
+    Cmd.PatchElements({ selector: "#view-tabs", html: view_tabs(model) }),
+    Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(model) }),
+    Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(model) }),
+]
+
+# --- Boot Flags & URL Navigation Codec (inspired by Joy) ---
+
+is_safe_session_byte : U8 -> Bool
+is_safe_session_byte = |b|
+    (b >= 48 and b <= 57) # 0-9
+        or (b >= 65 and b <= 90) # A-Z
+        or (b >= 97 and b <= 122) # a-z
+        or b == 45 # '-'
+        or b == 95 # '_'
+
+sanitize_session_id : Str -> Str
+sanitize_session_id = |raw| {
+    trimmed = raw.trim()
+    bytes = trimmed.to_utf8()
+    if bytes.is_empty() or bytes.len() > 64 {
+        "default"
+    } else {
+        var $ok = True
+        for b in bytes {
+            if !is_safe_session_byte(b) {
+                $ok = False
+            }
+        }
+        if $ok { trimmed } else { "default" }
+    }
+}
+
+parse_query_pairs : Str -> List({ key : Str, val : Str })
+parse_query_pairs = |raw_query| {
+    stripped =
+        if raw_query.starts_with("?") {
+            raw_query.drop_prefix("?")
+        } else {
+            raw_query
+        }
+    if stripped.is_empty() {
+        []
+    } else {
+        var $pairs = []
+        for part in stripped.split_on("&") {
+            kv = part.split_on("=")
+            match (kv.get(0), kv.get(1)) {
+                (Ok(k), Ok(v)) => {
+                    if !k.is_empty() {
+                        $pairs = $pairs.append({ key: k, val: v })
+                    }
+                }
+                _ => {}
+            }
+        }
+        $pairs
+    }
+}
+
+hydrate_view_from_query : Str -> ActiveView
+hydrate_view_from_query = |raw_query| {
+    pairs = parse_query_pairs(raw_query)
+
+    # Pass 1: determine active dataset view
+    var $view = EquitiesView(Equity.default_state)
+    for { key, val } in pairs {
+        if key == "view" {
+            $view = match val.trim() {
+                "accounts" => AccountsView(Account.default_state)
+                "trades" => TradesView(Trade.default_state)
+                _ => EquitiesView(Equity.default_state)
+            }
+        }
+    }
+
+    # Pass 2: apply domain-validated filters via `apply_filter`
+    for { key, val } in pairs {
+        if key != "view" {
+            match apply_filter($view, key, val) {
+                Ok(next_v) => {
+                    $view = next_v
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    $view
+}
+
+model_to_url : ActiveView -> Str
+model_to_url = |active_view| {
+    params = match active_view {
+        EquitiesView(eq) => {
+            var $p = []
+            if eq.share_class != AllClasses {
+                $p = $p.append("share_class=${Equity.share_class_to_str(eq.share_class)}")
+            }
+            if eq.voting != AllVoting {
+                $p = $p.append("voting=${Equity.voting_to_str(eq.voting)}")
+            }
+            $p
+        }
+        AccountsView(acc) => {
+            var $p = ["view=accounts"]
+            if acc.account_type != AllTypes {
+                $p = $p.append("account_type=${Account.account_type_to_str(acc.account_type)}")
+            }
+            if acc.currency != AllCurrencies {
+                $p = $p.append("currency=${Account.currency_to_str(acc.currency)}")
+            }
+            if acc.status != AllStatuses {
+                $p = $p.append("status=${Account.status_to_str(acc.status)}")
+            }
+            $p
+        }
+        TradesView(tr) => {
+            var $p = ["view=trades"]
+            if tr.symbol != AllSymbols {
+                $p = $p.append("symbol=${Trade.symbol_to_str(tr.symbol)}")
+            }
+            if tr.side != AllSides {
+                $p = $p.append("side=${Trade.side_to_str(tr.side)}")
+            }
+            if tr.venue != AllVenues {
+                $p = $p.append("venue=${Trade.venue_to_str(tr.venue)}")
+            }
+            if tr.row_limit != Limit5k {
+                $p = $p.append("row_limit=${Trade.row_limit_to_str(tr.row_limit)}")
+            }
+            if tr.chunk_size != Chunk4k {
+                $p = $p.append("chunk_size=${Trade.chunk_size_to_str(tr.chunk_size)}")
+            }
+            $p
+        }
+    }
+    if params.is_empty() {
+        "/"
+    } else {
+        "/?${Str.join_with(params, "&")}"
+    }
+}
+
+init : Str -> (Model, List(Cmd))
+init = |flags| {
+    session_id = match WireJson.get_str(flags, "session_id") {
+        Ok(s) => sanitize_session_id(s)
+        Err(_) => "default"
+    }
+    boot_query = match WireJson.get_str(flags, "query") {
+        Ok(q) => q
+        Err(_) => ""
+    }
+    initial_view = hydrate_view_from_query(boot_query)
     model = {
-        query: initial_query,
+        session_id,
+        active_view: initial_view,
+        grid_query_raw: "",
         active_ticket: Err(NoTicket),
         selected_row: Err(NoneSelected),
         last_error: Ok({}),
     }
-    (model, [mint_cmd_for(initial_query)])
+    (model, patch_chrome(model))
 }
 
 update : Model, Event -> (Model, List(Cmd))
 update = |model, event| match event {
     Event.HttpAction({ path: "/init", signals_json: _ }) => (
         model,
-        [
-            Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(model) }),
-            Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(model) }),
-            mint_cmd_for(model.query),
-        ],
+        patch_chrome(model),
     )
 
-    Event.HttpAction({ path: "/select-dataset", signals_json }) => {
-        raw_ds = match WireJson.get_str(signals_json, "dataset") {
+    Event.HttpAction({ path: "/switch-view", signals_json }) => {
+        raw_view = match WireJson.get_str(signals_json, "view") {
             Ok(v) => v
             Err(_) => signals_json
         }
-        match Grid.parse_dataset(raw_ds) {
-            Ok(ds) => {
-                next_query = { ..model.query, dataset: ds }
+        match raw_view.trim() {
+            "equities" => {
+                next_view = EquitiesView(Equity.default_state)
                 next = {
                     ..model,
-                    query: next_query,
+                    active_view: next_view,
+                    grid_query_raw: "",
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (
-                    next,
-                    [
-                        Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
-                        Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                        mint_cmd_for(next_query),
-                    ],
-                )
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
             }
-            Err(err) => {
-                next = { ..model, last_error: Err(err) }
+            "accounts" => {
+                next_view = AccountsView(Account.default_state)
+                next = {
+                    ..model,
+                    active_view: next_view,
+                    grid_query_raw: "",
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
+            }
+            "trades" => {
+                next_view = TradesView(Trade.default_state)
+                next = {
+                    ..model,
+                    active_view: next_view,
+                    grid_query_raw: "",
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
+            }
+            other => {
+                next = { ..model, last_error: Err(UnknownView(other)) }
                 (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
             }
         }
     }
 
-    Event.HttpAction({ path: "/select-voting", signals_json }) => {
-        raw_voting = match WireJson.get_str(signals_json, "voting") {
-            Ok(v) => v
-            Err(_) => signals_json
+    Event.HttpAction({ path: "/set-filter", signals_json }) => {
+        key = match WireJson.get_str(signals_json, "filterKey") {
+            Ok(k) => k
+            Err(_) => ""
         }
-        match Grid.parse_voting_filter(raw_voting) {
-            Ok(vf) => {
-                next_query = { ..model.query, voting: vf }
+        val = match WireJson.get_str(signals_json, "filterVal") {
+            Ok(v) => v
+            Err(_) => ""
+        }
+        match apply_filter(model.active_view, key, val) {
+            Ok(next_view) => {
                 next = {
                     ..model,
-                    query: next_query,
+                    active_view: next_view,
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
@@ -119,7 +404,7 @@ update = |model, event| match event {
                     [
                         Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
                         Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                        mint_cmd_for(next_query),
+                        Cmd.ReplaceUrl(model_to_url(next_view)),
                     ],
                 )
             }
@@ -157,246 +442,431 @@ update = |model, event| match event {
             Ok(raw) => raw
             Err(_) => "{}"
         }
-        next_query = { ..model.query, filter: raw_query }
-        next = { ..model, query: next_query, last_error: Ok({}) }
+        next = { ..model, grid_query_raw: raw_query, last_error: Ok({}) }
         (
             next,
-            [
-                Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                mint_cmd_for(next_query),
-            ],
+            [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })],
         )
     }
 
     Event.TicketMinted({ ticket }) => {
         next = { ..model, active_ticket: Ok(Grid.FlightTicket.from_host(ticket)) }
-        (next, [Cmd.PatchElements({ selector: "#live-grid", html: view_grid(next) })])
+        (next, [])
     }
 
     _ => (model, [])
 }
 
-encode_model : Model -> Str
-encode_model = |model| {
-    ds = WireJson.encode_str(Grid.dataset_to_str(model.query.dataset))
-    vf = WireJson.encode_str(Grid.voting_filter_to_str(model.query.voting))
-    flt = WireJson.encode_str(model.query.filter)
-    tkt = match model.active_ticket {
-        Ok(t) => WireJson.encode_str(Grid.FlightTicket.to_str(t))
-        Err(_) => "\"\""
-    }
-    sel = match model.selected_row {
-        Ok(id) => WireJson.encode_str(Grid.RowId.to_str(id))
-        Err(_) => "\"\""
-    }
-    "{\"dataset\":${ds},\"voting\":${vf},\"filter\":${flt},\"ticket\":${tkt},\"selected\":${sel}}"
+apply_filter : ActiveView, Str, Str -> Try(ActiveView, [UnknownFilter(Str)])
+apply_filter = |active_view, key, val| match active_view {
+    EquitiesView(eq) =>
+        match key {
+            "share_class" => {
+                sc = Equity.parse_share_class(val)?
+                Ok(EquitiesView({ ..eq, share_class: sc }))
+            }
+            "voting" => {
+                vf = Equity.parse_voting(val)?
+                Ok(EquitiesView({ ..eq, voting: vf }))
+            }
+            other => Err(UnknownFilter(other))
+        }
+
+    AccountsView(acc) =>
+        match key {
+            "account_type" => {
+                t = Account.parse_account_type(val)?
+                Ok(AccountsView({ ..acc, account_type: t }))
+            }
+            "currency" => {
+                c = Account.parse_currency(val)?
+                Ok(AccountsView({ ..acc, currency: c }))
+            }
+            "status" => {
+                s = Account.parse_status(val)?
+                Ok(AccountsView({ ..acc, status: s }))
+            }
+            other => Err(UnknownFilter(other))
+        }
+
+    TradesView(tr) =>
+        match key {
+            "symbol" => {
+                s = Trade.parse_symbol(val)?
+                Ok(TradesView({ ..tr, symbol: s }))
+            }
+            "side" => {
+                s = Trade.parse_side(val)?
+                Ok(TradesView({ ..tr, side: s }))
+            }
+            "venue" => {
+                v = Trade.parse_venue(val)?
+                Ok(TradesView({ ..tr, venue: v }))
+            }
+            "row_limit" => {
+                l = Trade.parse_row_limit(val)?
+                Ok(TradesView({ ..tr, row_limit: l }))
+            }
+            "chunk_size" => {
+                c = Trade.parse_chunk_size(val)?
+                Ok(TradesView({ ..tr, chunk_size: c }))
+            }
+            other => Err(UnknownFilter(other))
+        }
 }
 
-decode_model : Str -> Try(Model, [InvalidState])
-decode_model = |raw| {
-    ds_str = match WireJson.get_str(raw, "dataset") {
-        Ok(s) => s
-        Err(_) => return Err(InvalidState)
-    }
-    ds = match Grid.parse_dataset(ds_str) {
-        Ok(d) => d
-        Err(_) => return Err(InvalidState)
-    }
-    vf_str = match WireJson.get_str(raw, "voting") {
-        Ok(s) => s
-        Err(_) => "all"
-    }
-    vf = match Grid.parse_voting_filter(vf_str) {
-        Ok(v) => v
-        Err(_) => AllVoting
-    }
-    flt = match WireJson.get_str(raw, "filter") {
-        Ok(s) => s
-        Err(_) => ""
-    }
-    active_ticket = match WireJson.get_str(raw, "ticket") {
-        Ok(s) =>
-            if s.is_empty() {
-                Err(NoTicket)
-            } else {
-                Ok(Grid.FlightTicket.from_host(s))
-            }
-        Err(_) => Err(NoTicket)
-    }
-    selected_row = match WireJson.get_str(raw, "selected") {
-        Ok(s) =>
-            match Grid.RowId.parse(s) {
-                Ok(id) => Ok(id)
-                Err(_) => Err(NoneSelected)
-            }
-        Err(_) => Err(NoneSelected)
-    }
-    Ok({
-        query: {
-            dataset: ds,
-            voting: vf,
-            sort: [],
-            filter: flt,
-        },
-        active_ticket,
-        selected_row,
-        last_error: Ok({}),
-    })
-}
+# Model stays opaque in RAM as `Box(Model)` on the Rust host (zero JSON state codec!).
 
-dataset_button : Grid.Dataset, Grid.Dataset -> Html
-dataset_button = |current, target| {
-    key = Grid.dataset_to_str(target)
-    is_active = current == target
-    cls = if is_active { "filter-btn active" } else { "filter-btn" }
-    pressed = if is_active { "true" } else { "false" }
-    Html.button(
+# --- Pure HTML Views (Typed Datastar Helpers) ---
+
+view_header_node : Model -> Html
+view_header_node = |model| {
+    (title, source_file) = match model.active_view {
+        EquitiesView(_) => ("Equity Explorer", Equity.source_file)
+        AccountsView(_) => ("Account Explorer", Account.source_file)
+        TradesView(_) => ("Trade Tape Explorer (10M Rows)", Trade.source_file)
+    }
+    Html.div(
+        [Html.id("app-header")],
         [
-            Html.attr("type", "button"),
-            Html.attr("class", cls),
-            Html.attr("aria-pressed", pressed),
-            Html.attr("data-on:click", "\$dataset = '${key}'; @post('/session/default/action/select-dataset')"),
+            Html.h1([], [Html.text(title)]),
+            Html.p([Html.class("subtitle")], [
+                Html.text("Roc 0.1.0 TEA control plane · Generic Rust/Axum Arrow IPC data plane · "),
+                Html.code([], [Html.text(source_file)]),
+            ]),
         ],
-        [Html.text(Grid.dataset_label(target))],
     )
 }
 
-voting_button : Grid.VotingFilter, Grid.VotingFilter -> Html
-voting_button = |current, target| {
-    key = Grid.voting_filter_to_str(target)
-    is_active = current == target
-    cls = if is_active { "filter-btn secondary active" } else { "filter-btn secondary" }
-    pressed = if is_active { "true" } else { "false" }
+view_header : Model -> Str
+view_header = |model| Html.render(view_header_node(model))
+
+tab_button : Str, Str, Str, Bool -> Html
+tab_button = |session_id, view_key, label, is_active| {
+    cls = if is_active { "tab-btn active" } else { "tab-btn" }
+    post_expr = Html.ds_post_action(session_id, "switch-view")
     Html.button(
         [
-            Html.attr("type", "button"),
-            Html.attr("class", cls),
-            Html.attr("aria-pressed", pressed),
-            Html.attr("data-on:click", "\$voting = '${key}'; @post('/session/default/action/select-voting')"),
+            Html.type_button,
+            Html.role("tab"),
+            Html.class(cls),
+            Html.aria_selected(is_active),
+            Html.ds_on("click", "\$view = '${view_key}'; ${post_expr}"),
         ],
-        [Html.text(Grid.voting_filter_label(target))],
+        [Html.text(label)],
+    )
+}
+
+view_tabs_node : Model -> Html
+view_tabs_node = |model| {
+    (is_eq, is_acc, is_tr) = match model.active_view {
+        EquitiesView(_) => (True, False, False)
+        AccountsView(_) => (False, True, False)
+        TradesView(_) => (False, False, True)
+    }
+    Html.nav(
+        [Html.id("view-tabs"), Html.class("view-tabs"), Html.role("tablist"), Html.aria_label("Datasets")],
+        [
+            tab_button(model.session_id, "equities", "Equities (equity-000.csv)", is_eq),
+            tab_button(model.session_id, "accounts", "Accounts (account-000.csv)", is_acc),
+            tab_button(model.session_id, "trades", "Trades (trades-10m.csv)", is_tr),
+        ],
+    )
+}
+
+view_tabs : Model -> Str
+view_tabs = |model| Html.render(view_tabs_node(model))
+
+filter_btn : Str, Str, Str, Str, Str, Bool -> Html
+filter_btn = |session_id, filter_key, filter_val, label, variant_cls, is_active| {
+    cls = if is_active { "filter-btn ${variant_cls} active" } else { "filter-btn ${variant_cls}" }
+    post_expr = Html.ds_post_action(session_id, "set-filter")
+    Html.button(
+        [
+            Html.type_button,
+            Html.class(cls),
+            Html.aria_pressed(is_active),
+            Html.ds_on("click", "\$filterKey = '${filter_key}'; \$filterVal = '${filter_val}'; ${post_expr}"),
+        ],
+        [Html.text(label)],
     )
 }
 
 view_toolbar_node : Model -> Html
-view_toolbar_node = |model|
-    Html.div(
-        [Html.attr("id", "toolbar"), Html.attr("class", "toolbar")],
-        [
+view_toolbar_node = |model| {
+    sid = model.session_id
+    groups = match model.active_view {
+        EquitiesView(eq) => [
             Html.div(
-                [Html.attr("class", "filter-group"), Html.attr("role", "group"), Html.attr("aria-label", "Share class filter")],
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Share class filter")],
                 [
-                    Html.span([Html.attr("class", "filter-label")], [Html.text("Share Class")]),
-                    dataset_button(model.query.dataset, AllEquities),
-                    dataset_button(model.query.dataset, Common),
-                    dataset_button(model.query.dataset, Preferred),
-                    dataset_button(model.query.dataset, ClassA),
-                    dataset_button(model.query.dataset, ClassB),
+                    Html.span([Html.class("filter-label")], [Html.text("Share Class")]),
+                    filter_btn(sid, "share_class", "all", "All Equities", "", eq.share_class == AllClasses),
+                    filter_btn(sid, "share_class", "common", "Common", "", eq.share_class == Common),
+                    filter_btn(sid, "share_class", "preferred", "Preferred", "", eq.share_class == Preferred),
+                    filter_btn(sid, "share_class", "class_a", "Class A", "", eq.share_class == ClassA),
+                    filter_btn(sid, "share_class", "class_b", "Class B", "", eq.share_class == ClassB),
                 ],
             ),
             Html.div(
-                [Html.attr("class", "filter-group"), Html.attr("role", "group"), Html.attr("aria-label", "Voting rights filter")],
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Voting rights filter")],
                 [
-                    Html.span([Html.attr("class", "filter-label")], [Html.text("Voting")]),
-                    voting_button(model.query.voting, AllVoting),
-                    voting_button(model.query.voting, VotingOnly),
-                    voting_button(model.query.voting, NonVoting),
+                    Html.span([Html.class("filter-label")], [Html.text("Voting")]),
+                    filter_btn(sid, "voting", "all", "All Voting", "secondary", eq.voting == AllVoting),
+                    filter_btn(sid, "voting", "voting", "Voting Only", "secondary", eq.voting == VotingOnly),
+                    filter_btn(sid, "voting", "non_voting", "Non-Voting", "secondary", eq.voting == NonVoting),
                 ],
             ),
-        ],
-    )
+        ]
+
+        AccountsView(acc) => [
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Account type filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Account Type")]),
+                    filter_btn(sid, "account_type", "all", "All Types", "", acc.account_type == AllTypes),
+                    filter_btn(sid, "account_type", "custody", "Custody", "", acc.account_type == Custody),
+                    filter_btn(sid, "account_type", "cash", "Cash", "", acc.account_type == Cash),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Currency filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Currency")]),
+                    filter_btn(sid, "currency", "all", "All CCY", "secondary", acc.currency == AllCurrencies),
+                    filter_btn(sid, "currency", "USD", "USD", "secondary", acc.currency == Usd),
+                    filter_btn(sid, "currency", "EUR", "EUR", "secondary", acc.currency == Eur),
+                    filter_btn(sid, "currency", "GBP", "GBP", "secondary", acc.currency == Gbp),
+                    filter_btn(sid, "currency", "JPY", "JPY", "secondary", acc.currency == Jpy),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Account status filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Status")]),
+                    filter_btn(sid, "status", "all", "All Statuses", "tertiary", acc.status == AllStatuses),
+                    filter_btn(sid, "status", "open", "Open Only", "tertiary", acc.status == OpenOnly),
+                    filter_btn(sid, "status", "closed", "Closed Only", "tertiary", acc.status == ClosedOnly),
+                ],
+            ),
+        ]
+
+        TradesView(tr) => [
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Symbol filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Symbol")]),
+                    filter_btn(sid, "symbol", "all", "All", "", tr.symbol == AllSymbols),
+                    filter_btn(sid, "symbol", "BRK", "BRK", "", tr.symbol == Brk),
+                    filter_btn(sid, "symbol", "TSLA", "TSLA", "", tr.symbol == Tsla),
+                    filter_btn(sid, "symbol", "AMZN", "AMZN", "", tr.symbol == Amzn),
+                    filter_btn(sid, "symbol", "MSFT", "MSFT", "", tr.symbol == Msft),
+                    filter_btn(sid, "symbol", "NVDA", "NVDA", "", tr.symbol == Nvda),
+                    filter_btn(sid, "symbol", "AAPL", "AAPL", "", tr.symbol == Aapl),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Side filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Side")]),
+                    filter_btn(sid, "side", "all", "All", "secondary", tr.side == AllSides),
+                    filter_btn(sid, "side", "BUY", "BUY", "secondary", tr.side == Buy),
+                    filter_btn(sid, "side", "SELL", "SELL", "secondary", tr.side == Sell),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Venue filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Venue")]),
+                    filter_btn(sid, "venue", "all", "All", "tertiary", tr.venue == AllVenues),
+                    filter_btn(sid, "venue", "NYSE", "NYSE", "tertiary", tr.venue == Nyse),
+                    filter_btn(sid, "venue", "NASDAQ", "NASDAQ", "tertiary", tr.venue == Nasdaq),
+                    filter_btn(sid, "venue", "IEX", "IEX", "tertiary", tr.venue == Iex),
+                    filter_btn(sid, "venue", "BATS", "BATS", "tertiary", tr.venue == Bats),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Row limit")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Limit")]),
+                    filter_btn(sid, "row_limit", "500", "500", "secondary", tr.row_limit == Limit500),
+                    filter_btn(sid, "row_limit", "5000", "5k", "secondary", tr.row_limit == Limit5k),
+                    filter_btn(sid, "row_limit", "50000", "50k", "secondary", tr.row_limit == Limit50k),
+                    filter_btn(sid, "row_limit", "250000", "250k", "secondary", tr.row_limit == Limit250k),
+                    filter_btn(sid, "row_limit", "all", "All (10M)", "secondary", tr.row_limit == Unlimited),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Chunk size")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Chunk")]),
+                    filter_btn(sid, "chunk_size", "512", "512", "", tr.chunk_size == Chunk512),
+                    filter_btn(sid, "chunk_size", "4096", "4k", "", tr.chunk_size == Chunk4k),
+                    filter_btn(sid, "chunk_size", "16384", "16k", "", tr.chunk_size == Chunk16k),
+                    filter_btn(sid, "chunk_size", "65536", "64k", "", tr.chunk_size == Chunk64k),
+                ],
+            ),
+        ]
+    }
+    Html.div([Html.id("toolbar"), Html.class("toolbar")], groups)
+}
 
 view_toolbar : Model -> Str
 view_toolbar = |model| Html.render(view_toolbar_node(model))
 
-view_grid_node : Model -> Html
-view_grid_node = |model| {
-    ticket_attr = match model.active_ticket {
-        Ok(t) => [Html.attr("ticket", Grid.FlightTicket.to_str(t))]
-        Err(_) => []
+view_grid_node_with_ticket : Model, Str -> Html
+view_grid_node_with_ticket = |model, ticket_str| {
+    (row_id_col, col_config) = match model.active_view {
+        EquitiesView(_) => (Equity.row_id_col, Equity.col_config_json)
+        AccountsView(_) => (Account.row_id_col, Account.col_config_json)
+        TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
     }
+
+    ticket_attr =
+        if ticket_str.is_empty() {
+            []
+        } else {
+            [Html.attr("ticket", ticket_str)]
+        }
+
+    select_post = Html.ds_post_action(model.session_id, "select-row")
+    query_post = Html.ds_post_action(model.session_id, "query-changed")
 
     Html.element(
         "arrow-grid",
         [
-            Html.attr("id", "live-grid"),
+            Html.id("live-grid"),
             Html.attr("ws-url", "/ws/flight"),
-            Html.attr("row-id", "instrument_id"),
-            Html.attr("data-on:grid-row-selected", "\$selectedRow = evt.detail.rowId; @post('/session/default/action/select-row')"),
-            Html.attr("data-on:grid-query-changed", "\$gridQuery = evt.detail; @post('/session/default/action/query-changed')"),
+            Html.attr("row-id", row_id_col),
+            Html.attr("col-config", col_config),
+            Html.ds_on("grid-row-selected", "\$selectedRow = evt.detail.rowId; ${select_post}"),
+            Html.ds_on("grid-query-changed", "\$gridQuery = evt.detail; ${query_post}"),
         ]
         .concat(ticket_attr),
         [
-            Html.div(
-                [
-                    Html.attr("class", "ag-theme-quartz grid-mount"),
-                    Html.attr("data-ignore-morph", ""),
-                ],
-                [],
-            ),
+            Html.div([Html.class("ag-theme-quartz grid-mount")].concat(Html.ds_ignore_island), []),
         ],
     )
 }
 
-view_grid : Model -> Str
-view_grid = |model| Html.render(view_grid_node(model))
+view_grid_with_ticket : Model, Str -> Str
+view_grid_with_ticket = |model, ticket_str| Html.render(view_grid_node_with_ticket(model, ticket_str))
+
+view_grid_node : Model -> Html
+view_grid_node = |model| {
+    t = match model.active_ticket {
+        Ok(tkt) => Grid.FlightTicket.to_str(tkt)
+        Err(_) => ""
+    }
+    view_grid_node_with_ticket(model, t)
+}
+
+view_chart_node_with_ticket : Model, Str -> Html
+view_chart_node_with_ticket = |model, ticket_str| {
+    spec = match model.active_view {
+        EquitiesView(eq) => Equity.chart_spec(eq)
+        AccountsView(acc) => Account.chart_spec(acc)
+        TradesView(tr) => Trade.chart_spec(tr)
+    }
+
+    ticket_attr =
+        if ticket_str.is_empty() {
+            []
+        } else {
+            [Html.attr("ticket", ticket_str)]
+        }
+
+    filter_post = Html.ds_post_action(model.session_id, "set-filter")
+
+    Html.element(
+        "arrow-chart",
+        [
+            Html.id("live-chart"),
+            Html.attr("ws-url", "/ws/flight"),
+            Html.attr("chart-title", spec.title),
+            Html.attr("group-by", spec.group_by),
+            Html.attr("value-col", spec.value_col),
+            Html.attr("value-label", spec.value_label),
+            Html.attr("filter-key", spec.filter_key),
+            Html.attr("active-value", spec.active_value),
+            Html.ds_on("chart-slice-selected", "\$filterKey = evt.detail.filterKey; \$filterVal = evt.detail.filterVal; ${filter_post}"),
+        ]
+        .concat(ticket_attr),
+        [
+            Html.div([Html.class("chart-mount")].concat(Html.ds_ignore_island), []),
+        ],
+    )
+}
+
+view_chart_with_ticket : Model, Str -> Str
+view_chart_with_ticket = |model, ticket_str| Html.render(view_chart_node_with_ticket(model, ticket_str))
+
+view_chart_node : Model -> Html
+view_chart_node = |model| {
+    t = match model.active_ticket {
+        Ok(tkt) => Grid.FlightTicket.to_str(tkt)
+        Err(_) => ""
+    }
+    view_chart_node_with_ticket(model, t)
+}
 
 view_inspector_node : Model -> Html
 view_inspector_node = |model| {
+    (entity_label, slice_summary) = match model.active_view {
+        EquitiesView(eq) => ("Instrument", Equity.summary(eq))
+        AccountsView(acc) => ("Account", Account.summary(acc))
+        TradesView(tr) => ("Trade", Trade.summary(tr))
+    }
+
+    clear_post = Html.ds_post_action(model.session_id, "clear-selection")
+
     selection_nodes = match model.selected_row {
         Ok(id) => [
-            Html.span([Html.attr("class", "inspector-pill")], [
-                Html.text("Selected Instrument: "),
+            Html.span([Html.class("inspector-pill")], [
+                Html.text("Selected ${entity_label}: "),
                 Html.strong([], [Html.code([], [Html.text(Grid.RowId.to_str(id))])]),
             ]),
             Html.button(
                 [
-                    Html.attr("type", "button"),
-                    Html.attr("class", "clear-btn"),
-                    Html.attr("data-on:click", "@post('/session/default/action/clear-selection')"),
+                    Html.type_button,
+                    Html.class("clear-btn"),
+                    Html.ds_on("click", clear_post),
                 ],
                 [Html.text("Clear")],
             ),
         ]
         Err(_) => [
-            Html.span([Html.attr("class", "inspector-muted")], [
-                Html.text("Click any equity row to inspect its instrument ID."),
+            Html.span([Html.class("inspector-muted")], [
+                Html.text("Click any row to inspect its ${entity_label} ID."),
             ]),
         ]
     }
 
     error_nodes = match model.last_error {
         Ok({}) => []
-        Err(UnknownDataset(bad)) => [
-            Html.span([Html.attr("class", "inspector-error")], [Html.text("Unknown share class: ${bad}")]),
+        Err(UnknownView(bad)) => [
+            Html.span([Html.class("inspector-error")], [Html.text("Unknown view: ${bad}")]),
         ]
-        Err(UnknownVotingFilter(bad)) => [
-            Html.span([Html.attr("class", "inspector-error")], [Html.text("Unknown voting filter: ${bad}")]),
+        Err(UnknownFilter(bad)) => [
+            Html.span([Html.class("inspector-error")], [Html.text("Unknown filter: ${bad}")]),
         ]
         Err(EmptyRowId) => [
-            Html.span([Html.attr("class", "inspector-error")], [Html.text("Instrument ID cannot be empty.")]),
+            Html.span([Html.class("inspector-error")], [Html.text("Row ID cannot be empty.")]),
         ]
         Err(InvalidRowId(bad)) => [
-            Html.span([Html.attr("class", "inspector-error")], [Html.text("Invalid instrument ID: ${bad}")]),
+            Html.span([Html.class("inspector-error")], [Html.text("Invalid row ID: ${bad}")]),
         ]
     }
 
-    summary_node = Html.span(
-        [Html.attr("class", "inspector-meta")],
-        [
-            Html.text("Slice: ${Grid.dataset_label(model.query.dataset)} · ${Grid.voting_filter_label(model.query.voting)}"),
-        ],
-    )
-
     Html.section(
         [
-            Html.attr("id", "inspector-panel"),
-            Html.attr("class", "inspector-panel"),
-            Html.attr("aria-live", "polite"),
+            Html.id("inspector-panel"),
+            Html.class("inspector-panel"),
+            Html.aria_live("polite"),
         ],
         [
-            Html.div([Html.attr("class", "inspector-left")], selection_nodes.concat(error_nodes)),
-            summary_node,
+            Html.div([Html.class("inspector-left")], selection_nodes.concat(error_nodes)),
+            Html.span([Html.class("inspector-meta")], [Html.text("Slice: ${slice_summary}")]),
         ],
     )
 }
@@ -408,9 +878,11 @@ view : Model -> Str
 view = |model|
     Html.render(
         Html.div(
-            [Html.attr("id", "app-root")],
+            [Html.id("app-root")],
             [
+                view_tabs_node(model),
                 view_toolbar_node(model),
+                view_chart_node(model),
                 view_grid_node(model),
                 view_inspector_node(model),
             ],
@@ -420,60 +892,122 @@ view = |model|
 # --- Unit Tests (`roc test`) ---
 
 expect {
-    (m0, cmds0) = init({})
-    m0.query.dataset == AllEquities and m0.query.voting == AllVoting and cmds0.len() == 1
+    (m0, cmds0) = init("")
+    subs0 = subscriptions(m0)
+    m0.session_id == "default"
+        and m0.active_view == EquitiesView(Equity.default_state)
+        and cmds0.len() == 4
+        and subs0.len() == 2
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/select-dataset", signals_json: "{\"dataset\":\"preferred\"}" }))
-    m1.query.dataset == Preferred and cmds1.len() == 3
+    # Pure sort on unlimited dataset (Equities or Trades All 10M) changes #live-grid
+    # subscription identity while keeping #live-chart subscription identity unchanged!
+    (m0, _) = init("{\"session_id\":\"s1\",\"query\":\"view=trades&row_limit=all\"}")
+    (m1, _) = update(
+        m0,
+        Event.HttpAction({
+            path: "/query-changed",
+            signals_json: "{\"gridQuery\":{\"sort\":[{\"col\":\"price\",\"dir\":\"desc\"}],\"filter\":{}}}",
+        }),
+    )
+    g0 = grid_query_spec(m0.active_view, m0.grid_query_raw).filter
+    g1 = grid_query_spec(m1.active_view, m1.grid_query_raw).filter
+    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    g0 != g1 and c0 == c1
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, _) = update(m0, Event.HttpAction({ path: "/select-voting", signals_json: "{\"voting\":\"non_voting\"}" }))
-    m1.query.voting == NonVoting
+    # Column filter inside AG Grid changes BOTH #live-grid and #live-chart subscription identities!
+    (m0, _) = init("")
+    (m1, _) = update(
+        m0,
+        Event.HttpAction({
+            path: "/query-changed",
+            signals_json: "{\"gridQuery\":{\"sort\":[],\"filter\":{\"share_class\":{\"filterType\":\"text\",\"type\":\"contains\",\"filter\":\"PREF\"}}}}",
+        }),
+    )
+    g0 = grid_query_spec(m0.active_view, m0.grid_query_raw).filter
+    g1 = grid_query_spec(m1.active_view, m1.grid_query_raw).filter
+    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    g0 != g1 and c0 != c1
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/select-row", signals_json: "{\"selectedRow\":\"1000004\"}" }))
-    selected_ok = match m1.selected_row {
-        Ok(id) => Grid.RowId.to_str(id) == "1000004"
-        Err(_) => False
-    }
-    selected_ok and cmds1.len() == 1
+    # Sort on a LIMITED slice (Trades 250k top-K) DOES update #live-chart because
+    # sorting changes which top-K rows enter the chart!
+    (m0, _) = init("{\"session_id\":\"s1\",\"query\":\"view=trades&row_limit=250000\"}")
+    (m1, _) = update(
+        m0,
+        Event.HttpAction({
+            path: "/query-changed",
+            signals_json: "{\"gridQuery\":{\"sort\":[{\"col\":\"price\",\"dir\":\"desc\"}],\"filter\":{}}}",
+        }),
+    )
+    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    c0 != c1
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, _) = update(m0, Event.HttpAction({ path: "/select-row", signals_json: "{\"selectedRow\":\"bad-id\"}" }))
-    m1.selected_row == Err(NoneSelected) and m1.last_error == Err(InvalidRowId("bad-id"))
+    (m0, _) = init("{\"session_id\":\"s_abc123\",\"query\":\"view=trades&side=BUY&venue=IEX&row_limit=50000\"}")
+    m0.session_id == "s_abc123"
+        and m0.active_view == TradesView({ symbol: AllSymbols, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk4k })
+        and model_to_url(m0.active_view) == "/?view=trades&side=BUY&venue=IEX&row_limit=50000"
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, cmds1) = update(m0, Event.TicketMinted({ ticket: "abc.def" }))
-    ticket_ok = match m1.active_ticket {
-        Ok(t) => Grid.FlightTicket.to_str(t) == "abc.def"
-        Err(_) => False
-    }
-    ticket_ok and cmds1.len() == 1
+    sanitize_session_id("s_deadbeef_01") == "s_deadbeef_01"
+        and sanitize_session_id("bad'quote") == "default"
+        and sanitize_session_id("") == "default"
 }
 
 expect {
-    (m0, _) = init({})
-    (m1, _) = update(m0, Event.HttpAction({ path: "/select-dataset", signals_json: "{\"dataset\":\"class_a\"}" }))
-    (m2, _) = update(m1, Event.HttpAction({ path: "/select-row", signals_json: "{\"selectedRow\":\"1000042\"}" }))
-    encoded = encode_model(m2)
-    match decode_model(encoded) {
-        Ok(roundtrip) =>
-            roundtrip.query.dataset == ClassA
-                and match roundtrip.selected_row {
-                    Ok(id) => Grid.RowId.to_str(id) == "1000042"
-                    Err(_) => False
-                }
-        Err(_) => False
-    }
+    (m0, _) = init("")
+    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/switch-view", signals_json: "{\"view\":\"accounts\"}" }))
+    m1.active_view == AccountsView(Account.default_state) and cmds1.len() == 5
+}
+
+expect {
+    (m0, _) = init("")
+    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/switch-view", signals_json: "{\"view\":\"trades\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"symbol\",\"filterVal\":\"BRK\"}" }))
+    (m3, _) = update(m2, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"side\",\"filterVal\":\"BUY\"}" }))
+    (m4, _) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"venue\",\"filterVal\":\"IEX\"}" }))
+    (m5, _) = update(m4, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"row_limit\",\"filterVal\":\"50000\"}" }))
+    (m6, _) = update(m5, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"chunk_size\",\"filterVal\":\"16384\"}" }))
+    cmds1.len() == 5 and m6.active_view == TradesView({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk16k })
+}
+
+expect {
+    (m0, _) = init("")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/switch-view", signals_json: "{\"view\":\"accounts\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"account_type\",\"filterVal\":\"cash\"}" }))
+    (m3, _) = update(m2, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"currency\",\"filterVal\":\"EUR\"}" }))
+    (m4, cmds4) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"status\",\"filterVal\":\"open\"}" }))
+    m4.active_view == AccountsView({ account_type: Cash, currency: Eur, status: OpenOnly })
+        and cmds4.len() == 3
+        and model_to_url(m4.active_view) == "/?view=accounts&account_type=cash&currency=EUR&status=open"
+}
+
+expect {
+    (m0, _) = init("")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"share_class\",\"filterVal\":\"preferred\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"voting\",\"filterVal\":\"non_voting\"}" }))
+    m2.active_view == EquitiesView({ share_class: Preferred, voting: NonVoting })
+        and model_to_url(m2.active_view) == "/?share_class=preferred&voting=non_voting"
+}
+
+expect {
+    (m0, _) = init("")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/switch-view", signals_json: "{\"view\":\"accounts\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"currency\",\"filterVal\":\"JPY\"}" }))
+    (m3, _) = update(m2, Event.HttpAction({ path: "/select-row", signals_json: "{\"selectedRow\":\"104\"}" }))
+    m3.active_view == AccountsView({ account_type: AllTypes, currency: Jpy, status: AllStatuses })
+        and match m3.selected_row {
+            Ok(id) => Grid.RowId.to_str(id) == "104"
+            Err(_) => False
+        }
 }

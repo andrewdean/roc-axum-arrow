@@ -1,22 +1,34 @@
-use serde::{Deserialize, Serialize};
+use crate::wire::{WireReader, WireWriter};
+use anyhow::bail;
 use std::{
     alloc::{Layout, alloc, dealloc, realloc},
     ffi::c_void,
+    mem::{align_of, offset_of, size_of},
     ptr, slice,
     sync::atomic::{AtomicIsize, Ordering},
 };
 
-const HEADER_SIZE: usize = std::mem::size_of::<usize>();
+const HEADER_SIZE: usize = size_of::<usize>();
 const REFCOUNT_STATIC_DATA: isize = 0;
 const REFCOUNT_FRAME: isize = isize::MIN;
 const SEAMLESS_SLICE_TAG: usize = 1;
+
+// Wire discriminants matching `platform/main.roc`
+const EVENT_HTTP_ACTION: u8 = 1;
+const EVENT_TICKET_MINTED: u8 = 2;
+
+const CMD_MINT_FLIGHT_TICKET: u8 = 1;
+const CMD_PATCH_ELEMENTS: u8 = 2;
+const CMD_REPLACE_URL: u8 = 3;
+
+const SUB_ISLAND: u8 = 1;
 
 // --- Roc 0.1.0 C-ABI runtime symbols (matches src/builtins/host_abi.zig ExternHostFns) ---
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roc_alloc(length: usize, alignment: usize) -> *mut c_void {
     unsafe {
-        let align = alignment.max(std::mem::align_of::<usize>()).next_power_of_two();
+        let align = alignment.max(align_of::<usize>()).next_power_of_two();
         let total = length.checked_add(align).expect("roc_alloc size overflow");
         let layout = Layout::from_size_align(total, align).expect("valid roc_alloc layout");
         let raw = alloc(layout);
@@ -36,7 +48,7 @@ pub unsafe extern "C" fn roc_dealloc(ptr: *mut c_void, alignment: usize) {
         if ptr.is_null() {
             return;
         }
-        let align = alignment.max(std::mem::align_of::<usize>()).next_power_of_two();
+        let align = alignment.max(align_of::<usize>()).next_power_of_two();
         let data_ptr = ptr as *mut u8;
         let total = *(data_ptr.sub(HEADER_SIZE) as *const usize);
         let raw = data_ptr.sub(align);
@@ -55,7 +67,7 @@ pub unsafe extern "C" fn roc_realloc(
         if ptr.is_null() {
             return roc_alloc(new_length, alignment);
         }
-        let align = alignment.max(std::mem::align_of::<usize>()).next_power_of_two();
+        let align = alignment.max(align_of::<usize>()).next_power_of_two();
         let old_data = ptr as *mut u8;
         let old_total = *(old_data.sub(HEADER_SIZE) as *const usize);
         let old_raw = old_data.sub(align);
@@ -110,6 +122,9 @@ pub unsafe extern "C" fn roc_crashed(bytes: *const u8, len: usize) {
     }
 }
 
+/// Runtime representation of an opaque Roc `Box(Model)` pointer.
+pub type RocBox = *mut c_void;
+
 /// C-ABI layout for Roc 0.1.0 `List(U8)` (matches `src/builtins/list.zig` `RocList`).
 #[repr(C)]
 pub struct RocList {
@@ -117,6 +132,39 @@ pub struct RocList {
     length: usize,
     capacity_or_alloc_ptr: usize,
 }
+
+/// C-ABI layout for Roc 0.1.0 tuple `(Box(Model), List(U8))`.
+/// Both fields have alignment == `align_of::<usize>()`, preserving tuple index order (`_0`, `_1`).
+#[repr(C)]
+pub struct RocStepResult {
+    pub model: RocBox,
+    pub wire_out: RocList,
+}
+
+// Compile-time ABI layout guards (inspired by Joy's `roc_platform_abi.rs`).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<RocBox>() == 8);
+    assert!(align_of::<RocBox>() == 8);
+    assert!(size_of::<RocList>() == 24);
+    assert!(align_of::<RocList>() == 8);
+    assert!(offset_of!(RocList, bytes) == 0);
+    assert!(offset_of!(RocList, length) == 8);
+    assert!(offset_of!(RocList, capacity_or_alloc_ptr) == 16);
+    assert!(size_of::<RocStepResult>() == 32);
+    assert!(align_of::<RocStepResult>() == 8);
+    assert!(offset_of!(RocStepResult, model) == 0);
+    assert!(offset_of!(RocStepResult, wire_out) == 8);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<RocBox>() == 4);
+    assert!(size_of::<RocList>() == 12);
+    assert!(size_of::<RocStepResult>() == 16);
+    assert!(offset_of!(RocStepResult, model) == 0);
+    assert!(offset_of!(RocStepResult, wire_out) == 4);
+};
 
 impl RocList {
     pub fn empty() -> Self {
@@ -132,7 +180,7 @@ impl RocList {
         if src.is_empty() {
             return Self::empty();
         }
-        let ptr_width = std::mem::size_of::<usize>();
+        let ptr_width = size_of::<usize>();
         let alloc_len = src.len().checked_add(ptr_width).expect("RocList overflow");
         unsafe {
             let raw = roc_alloc(alloc_len, ptr_width) as *mut u8;
@@ -169,7 +217,7 @@ impl RocList {
         if alloc_data_ptr.is_null() {
             return;
         }
-        let ptr_width = std::mem::size_of::<usize>();
+        let ptr_width = size_of::<usize>();
         unsafe {
             let rc_ptr = alloc_data_ptr.sub(ptr_width) as *mut AtomicIsize;
             let rc = (*rc_ptr).load(Ordering::Relaxed);
@@ -178,7 +226,7 @@ impl RocList {
             }
             let prev = (*rc_ptr).fetch_sub(1, Ordering::AcqRel);
             if prev == 1 {
-                roc_dealloc(rc_ptr as *mut c_void, std::mem::align_of::<usize>());
+                roc_dealloc(rc_ptr as *mut c_void, align_of::<usize>());
             }
         }
     }
@@ -186,54 +234,208 @@ impl RocList {
 
 #[cfg(not(test))]
 unsafe extern "C" {
-    fn roc_step(req: RocList) -> RocList;
+    fn roc_init(flags: RocList) -> RocStepResult;
+    fn roc_update(model: RocBox, event: RocList) -> RocStepResult;
+    fn roc_drop_model(model: RocBox);
 }
 
 #[cfg(test)]
-unsafe extern "C" fn roc_step(req: RocList) -> RocList {
-    req.free_owned();
-    RocList::from_bytes(br#"{"next_state_b64":"{}","cmds":[]}"#)
+mod test_stubs {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(super) static DROPPED_MODELS: AtomicUsize = AtomicUsize::new(0);
+
+    fn empty_step_wire() -> RocList {
+        let mut w = WireWriter::new();
+        w.u32(0).u32(0);
+        RocList::from_bytes(&w.finish())
+    }
+
+    pub(super) unsafe extern "C" fn roc_init(flags: RocList) -> RocStepResult {
+        flags.free_owned();
+        let boxed = Box::into_raw(Box::new(1usize)) as RocBox;
+        RocStepResult {
+            model: boxed,
+            wire_out: empty_step_wire(),
+        }
+    }
+
+    pub(super) unsafe extern "C" fn roc_update(model: RocBox, event: RocList) -> RocStepResult {
+        event.free_owned();
+        let prev = unsafe { *Box::from_raw(model as *mut usize) };
+        let next = Box::into_raw(Box::new(prev + 1)) as RocBox;
+        RocStepResult {
+            model: next,
+            wire_out: empty_step_wire(),
+        }
+    }
+
+    pub(super) unsafe extern "C" fn roc_drop_model(model: RocBox) {
+        if !model.is_null() {
+            unsafe {
+                drop(Box::from_raw(model as *mut usize));
+            }
+            DROPPED_MODELS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
-#[derive(Serialize)]
-struct StepRequest<'a> {
-    state_b64: String,
-    event: HostEvent<'a>,
+#[cfg(test)]
+use test_stubs::{roc_drop_model, roc_init, roc_update};
+
+/// RAII wrapper around an owned opaque Roc `Box(Model)`.
+/// Dropping it invokes Roc's compiler-generated `roc_drop_model` to recursively decref
+/// the entire `Model` graph without the Rust host ever knowing its layout.
+pub struct OwnedRocModel(RocBox);
+
+// Safety: Roc values are immutable, refcounts in Roc 0.1.0 use atomic ops, and each
+// `OwnedRocModel` is exclusively owned by a single session's async Mutex.
+unsafe impl Send for OwnedRocModel {}
+
+impl OwnedRocModel {
+    fn from_raw(ptr: RocBox) -> Self {
+        Self(ptr)
+    }
+
+    fn into_raw(self) -> RocBox {
+        let ptr = self.0;
+        std::mem::forget(self);
+        ptr
+    }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type")]
+impl Drop for OwnedRocModel {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { roc_drop_model(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
 pub enum HostEvent<'a> {
     HttpAction { path: &'a str, signals_json: &'a str },
     TicketMinted { ticket: &'a str },
 }
 
-#[derive(Debug, Deserialize)]
-pub struct StepResponse {
-    pub next_state_b64: String,
-    pub cmds: Vec<HostCmd>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, PartialEq, Eq)]
 pub enum HostCmd {
     MintFlightTicket { dataset: String, filter: String },
     PatchElements { selector: String, html: String },
+    ReplaceUrl { url: String },
 }
 
-pub fn step_tea(state_b64: &str, event: HostEvent<'_>) -> anyhow::Result<StepResponse> {
-    let req_bytes = serde_json::to_vec(&StepRequest {
-        state_b64: state_b64.to_owned(),
-        event,
-    })?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSub {
+    Island {
+        id: String,
+        selector: String,
+        dataset: String,
+        filter: String,
+        render_key: String,
+        html_template: String,
+    },
+}
 
-    // Ownership of `req_list` transfers to `roc_step`; Roc decrefs it.
-    let req_list = RocList::from_bytes(&req_bytes);
-    let resp_list = unsafe { roc_step(req_list) };
+pub struct TeaStepOutput {
+    pub model: OwnedRocModel,
+    pub cmds: Vec<HostCmd>,
+    pub subs: Vec<HostSub>,
+}
 
-    let parsed = serde_json::from_slice::<StepResponse>(resp_list.as_slice());
-    resp_list.free_owned();
-    Ok(parsed?)
+fn encode_event_wire(event: HostEvent<'_>) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    match event {
+        HostEvent::HttpAction { path, signals_json } => {
+            w.u8(EVENT_HTTP_ACTION).str(path).str(signals_json);
+        }
+        HostEvent::TicketMinted { ticket } => {
+            w.u8(EVENT_TICKET_MINTED).str(ticket);
+        }
+    }
+    w.finish()
+}
+
+fn decode_step_wire(bytes: &[u8]) -> anyhow::Result<(Vec<HostCmd>, Vec<HostSub>)> {
+    let mut r = WireReader::new(bytes);
+
+    let cmd_count = r.u32()? as usize;
+    let mut cmds = Vec::with_capacity(cmd_count);
+    for _ in 0..cmd_count {
+        match r.u8()? {
+            CMD_MINT_FLIGHT_TICKET => {
+                let dataset = r.str()?;
+                let filter = r.str()?;
+                cmds.push(HostCmd::MintFlightTicket { dataset, filter });
+            }
+            CMD_PATCH_ELEMENTS => {
+                let selector = r.str()?;
+                let html = r.str()?;
+                cmds.push(HostCmd::PatchElements { selector, html });
+            }
+            CMD_REPLACE_URL => {
+                let url = r.str()?;
+                cmds.push(HostCmd::ReplaceUrl { url });
+            }
+            other => bail!("unknown Wire HostCmd tag: {other}"),
+        }
+    }
+
+    let sub_count = r.u32()? as usize;
+    let mut subs = Vec::with_capacity(sub_count);
+    for _ in 0..sub_count {
+        match r.u8()? {
+            SUB_ISLAND => {
+                let id = r.str()?;
+                let selector = r.str()?;
+                let dataset = r.str()?;
+                let filter = r.str()?;
+                let render_key = r.str()?;
+                let html_template = r.str()?;
+                subs.push(HostSub::Island {
+                    id,
+                    selector,
+                    dataset,
+                    filter,
+                    render_key,
+                    html_template,
+                });
+            }
+            other => bail!("unknown Wire HostSub tag: {other}"),
+        }
+    }
+
+    Ok((cmds, subs))
+}
+
+pub fn init_tea(flags_json: &str) -> anyhow::Result<TeaStepOutput> {
+    let mut w = WireWriter::new();
+    w.str(flags_json);
+    let flags_list = RocList::from_bytes(&w.finish());
+    let out = unsafe { roc_init(flags_list) };
+    let model = OwnedRocModel::from_raw(out.model);
+    let decoded = decode_step_wire(out.wire_out.as_slice());
+    out.wire_out.free_owned();
+    let (cmds, subs) = decoded?;
+    Ok(TeaStepOutput { model, cmds, subs })
+}
+
+pub fn update_tea(model: OwnedRocModel, event: HostEvent<'_>) -> anyhow::Result<TeaStepOutput> {
+    let event_bytes = encode_event_wire(event);
+    let event_list = RocList::from_bytes(&event_bytes);
+    // Ownership of both `raw_model` and `event_list` transfers to Roc.
+    let raw_model = model.into_raw();
+    let out = unsafe { roc_update(raw_model, event_list) };
+    let next_model = OwnedRocModel::from_raw(out.model);
+    let decoded = decode_step_wire(out.wire_out.as_slice());
+    out.wire_out.free_owned();
+    let (cmds, subs) = decoded?;
+    Ok(TeaStepOutput {
+        model: next_model,
+        cmds,
+        subs,
+    })
 }
 
 #[cfg(test)]
@@ -262,16 +464,61 @@ mod tests {
     }
 
     #[test]
-    fn step_tea_stub_parses_response() {
-        let res = step_tea(
-            "",
+    fn owned_roc_model_init_update_and_drop() {
+        let before = test_stubs::DROPPED_MODELS.load(Ordering::SeqCst);
+        let step0 = init_tea("{}").expect("init_tea should succeed");
+        assert!(step0.cmds.is_empty());
+        assert!(step0.subs.is_empty());
+
+        let step1 = update_tea(
+            step0.model,
             HostEvent::HttpAction {
                 path: "/init",
                 signals_json: "{}",
             },
         )
-        .expect("step_tea should succeed");
-        assert_eq!(res.next_state_b64, "{}");
-        assert!(res.cmds.is_empty());
+        .expect("update_tea should succeed");
+        assert!(step1.cmds.is_empty());
+        assert!(step1.subs.is_empty());
+
+        drop(step1.model);
+        assert_eq!(
+            test_stubs::DROPPED_MODELS.load(Ordering::SeqCst),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn step_wire_codec_roundtrips_cmds_and_subs() {
+        let mut w = WireWriter::new();
+        w.u32(2)
+            .u8(CMD_PATCH_ELEMENTS)
+            .str("#toolbar")
+            .str("<div id=\"toolbar\">hi</div>")
+            .u8(CMD_REPLACE_URL)
+            .str("/?view=trades&side=BUY")
+            .u32(1)
+            .u8(SUB_ISLAND)
+            .str("live-grid")
+            .str("#live-grid")
+            .str("trades-10m.csv")
+            .str("{\"predicates\":[]}")
+            .str("trade_id")
+            .str("<arrow-grid ticket=\"__FLIGHT_TICKET__\"></arrow-grid>");
+
+        let (cmds, subs) = decode_step_wire(&w.finish()).expect("decode wire");
+        assert_eq!(
+            cmds,
+            vec![
+                HostCmd::PatchElements {
+                    selector: "#toolbar".into(),
+                    html: "<div id=\"toolbar\">hi</div>".into(),
+                },
+                HostCmd::ReplaceUrl {
+                    url: "/?view=trades&side=BUY".into(),
+                },
+            ]
+        );
+        assert_eq!(subs.len(), 1);
     }
 }

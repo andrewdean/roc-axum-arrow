@@ -7,4 +7,5 @@ Cmd := [
         selector : Str,
         html : Str,
     }),
+    ReplaceUrl(Str),
 ]

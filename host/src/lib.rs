@@ -1,37 +1,178 @@
 #![cfg_attr(test, allow(dead_code))]
 
-mod equity_csv;
+mod catalog;
 mod ffi;
 mod flight_ws;
+mod replay;
 mod tickets;
+mod wire;
 
 use crate::{
-    equity_csv::EquityDataset,
-    ffi::{HostCmd, HostEvent},
+    catalog::DataCatalog,
+    ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
+    replay::ReplayLog,
     tickets::TicketSigner,
 };
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
-    response::sse::{Event as SseEvent, KeepAlive, Sse},
+    response::{
+        Html as AxumHtml, IntoResponse,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::{any, get},
 };
-use datastar::{axum::ReadSignals, prelude::PatchElements};
+use datastar::{
+    axum::ReadSignals,
+    prelude::{ExecuteScript, PatchElements},
+};
 use futures_util::Stream;
-use std::{collections::HashMap, convert::Infallible, sync::Arc};
-use tokio::sync::{RwLock, broadcast};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use tonic::transport::Channel;
 use tower_http::services::ServeDir;
 
+type HmacSha256 = Hmac<Sha256>;
+
+const SSE_CHANNEL_CAPACITY: usize = 16;
+const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 300;
+const TICKET_PLACEHOLDER: &str = "__FLIGHT_TICKET__";
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ActiveIslandSub {
+    fingerprint: String,
+    #[cfg(test)]
+    ticket: String,
+}
+
+pub(crate) struct SessionTeaState {
+    model: Option<OwnedRocModel>,
+    active_subs: HashMap<String, ActiveIslandSub>,
+    last_active: Instant,
+}
+
+pub(crate) struct SessionHandle {
+    sse_tx: broadcast::Sender<SseEvent>,
+    tea: Mutex<SessionTeaState>,
+}
+
+impl SessionHandle {
+    fn new() -> Self {
+        let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+        Self {
+            sse_tx,
+            tea: Mutex::new(SessionTeaState {
+                model: None,
+                active_subs: HashMap::new(),
+                last_active: Instant::now(),
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) sse_channels: Arc<RwLock<HashMap<String, broadcast::Sender<SseEvent>>>>,
-    pub(crate) tea_states: Arc<RwLock<HashMap<String, String>>>,
+    pub(crate) sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
     pub(crate) signer: TicketSigner,
+    pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
-    pub(crate) equity_data: EquityDataset,
+    pub(crate) catalog: DataCatalog,
+    pub(crate) replay: Option<Arc<ReplayLog>>,
+}
+
+impl AppState {
+    fn mint_session_id(&self) -> String {
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let mut mac =
+            HmacSha256::new_from_slice(&self.session_secret).expect("HMAC key length valid");
+        mac.update(&seq.to_le_bytes());
+        mac.update(&nanos.to_le_bytes());
+        mac.update(&pid.to_le_bytes());
+        let tag = mac.finalize().into_bytes();
+        // 16 bytes -> 32 lowercase hex chars, safe for URL path & JS single-quoted literals.
+        let mut out = String::with_capacity(34);
+        out.push_str("s_");
+        for b in &tag[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    async fn get_or_create_session(&self, session_id: &str) -> Arc<SessionHandle> {
+        if let Some(existing) = self.sessions.read().await.get(session_id) {
+            return existing.clone();
+        }
+        let mut map = self.sessions.write().await;
+        map.entry(session_id.to_owned())
+            .or_insert_with(|| Arc::new(SessionHandle::new()))
+            .clone()
+    }
+
+    async fn evict_idle_sessions(&self, idle_ttl: Duration) -> usize {
+        // Snapshot candidates without holding the map write lock across try_lock checks.
+        let candidates: Vec<(String, Arc<SessionHandle>)> = {
+            let map = self.sessions.read().await;
+            map.iter()
+                .filter(|(_, h)| h.sse_tx.receiver_count() == 0)
+                .map(|(k, h)| (k.clone(), h.clone()))
+                .collect()
+        };
+
+        let mut to_remove = Vec::new();
+        for (id, handle) in candidates {
+            if let Ok(guard) = handle.tea.try_lock()
+                && guard.last_active.elapsed() >= idle_ttl
+                && handle.sse_tx.receiver_count() == 0
+            {
+                to_remove.push(id);
+            }
+        }
+
+        if to_remove.is_empty() {
+            return 0;
+        }
+
+        let mut map = self.sessions.write().await;
+        let mut removed = 0;
+        for id in to_remove {
+            let should_remove = map.get(&id).is_some_and(|h| {
+                h.sse_tx.receiver_count() == 0
+                    && h.tea
+                        .try_lock()
+                        .is_ok_and(|g| g.last_active.elapsed() >= idle_ttl)
+            });
+            if should_remove && map.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[cfg(not(test))]
@@ -47,11 +188,15 @@ pub extern "C" fn main() -> i32 {
 
 async fn serve() -> anyhow::Result<()> {
     let secret = std::env::var("TICKET_SECRET").unwrap_or_else(|_| "dev-only-secret".into());
-    let csv_path = std::env::var("EQUITY_CSV_PATH").unwrap_or_else(|_| "equity-000.csv".into());
+    let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into());
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let idle_ttl_secs: u64 = std::env::var("SESSION_IDLE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_SESSION_IDLE_TTL_SECS);
+    let idle_ttl = Duration::from_secs(idle_ttl_secs.max(1));
 
-    let equity_data = EquityDataset::load_from_path(&csv_path)?;
-    println!("Loaded {} equity rows from {csv_path}", equity_data.len());
+    let catalog = DataCatalog::new(&data_dir);
 
     let flight_channel = match std::env::var("FLIGHT_ADDR") {
         Ok(addr) if !addr.trim().is_empty() => {
@@ -59,20 +204,47 @@ async fn serve() -> anyhow::Result<()> {
             Some(Channel::from_shared(addr)?.connect().await?)
         }
         _ => {
-            println!("FLIGHT_ADDR not set; streaming Arrow IPC directly from {csv_path}");
+            println!(
+                "FLIGHT_ADDR not set; streaming generic Arrow IPC from DATA_DIR={}",
+                catalog.data_dir().display()
+            );
             None
         }
     };
 
+    let replay = std::env::var("DEV_REPLAY_FILE")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(|path| {
+            println!("[dev-replay] recording & replaying sessions via {path}");
+            Arc::new(ReplayLog::open(path))
+        });
+
     let state = AppState {
-        sse_channels: Arc::new(RwLock::new(HashMap::new())),
-        tea_states: Arc::new(RwLock::new(HashMap::new())),
-        signer: TicketSigner::new(secret),
+        sessions: Arc::new(RwLock::new(HashMap::new())),
+        signer: TicketSigner::new(secret.clone()),
+        session_secret: Arc::new(secret.into_bytes()),
         flight_channel,
-        equity_data,
+        catalog,
+        replay,
     };
 
+    // Background sweeper to evict disconnected, idle sessions and reclaim SSE ring buffers
+    // + drop opaque Roc Box(Model) allocations via `roc_drop_model`.
+    let sweeper_state = state.clone();
+    let sweep_interval = Duration::from_secs((idle_ttl_secs / 2).clamp(1, 30));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sweep_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let _ = sweeper_state.evict_idle_sessions(idle_ttl).await;
+        }
+    });
+
     let app = Router::new()
+        .route("/", get(serve_index))
+        .route("/index.html", get(serve_index))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
         .route("/ws/flight", get(flight_ws::ws_flight_handler))
@@ -85,27 +257,42 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Serves `static/index.html` with a freshly minted per-tab session ID injected into
+/// `__SESSION_ID__` so every open browser tab gets an isolated TEA session.
+async fn serve_index(State(app): State<AppState>) -> impl IntoResponse {
+    let template = match tokio::fs::read_to_string("static/index.html").await {
+        Ok(html) => html,
+        Err(err) => {
+            eprintln!("failed to read static/index.html: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Missing static/index.html").into_response();
+        }
+    };
+    let session_id = app.mint_session_id();
+    let rendered = template.replace("__SESSION_ID__", &session_id);
+    AxumHtml(rendered).into_response()
+}
+
 async fn sse_stream(
     State(app): State<AppState>,
     Path(session_id): Path<String>,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let rx = {
-        let mut map = app.sse_channels.write().await;
-        map.entry(session_id.clone())
-            .or_insert_with(|| broadcast::channel(64).0)
-            .subscribe()
-    };
+    RawQuery(raw_query): RawQuery,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, StatusCode> {
+    if !is_valid_session_id(&session_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let session = app.get_or_create_session(&session_id).await;
+    let rx = session.sse_tx.subscribe();
 
-    // Trigger initial Roc `/init` step right after subscribing so the client immediately
-    // receives the toolbar, inspector, and a freshly minted HMAC FlightTicket.
     let app_clone = app.clone();
     let sid_clone = session_id.clone();
+    let query_clone = raw_query.unwrap_or_default();
     tokio::spawn(async move {
-        let _ = run_http_action(&app_clone, &sid_clone, "/init", "{}").await;
+        let _ = run_http_action_with_query(&app_clone, &sid_clone, "/init", "{}", &query_clone)
+            .await;
     });
 
     let stream = BroadcastStream::new(rx).filter_map(|res| res.ok().map(Ok));
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn handle_action(
@@ -113,9 +300,12 @@ async fn handle_action(
     Path((session_id, path)): Path<(String, String)>,
     ReadSignals(signals): ReadSignals<serde_json::Value>,
 ) -> StatusCode {
+    if !is_valid_session_id(&session_id) {
+        return StatusCode::BAD_REQUEST;
+    }
     let signals_json = signals.to_string();
     let path_owned = format!("/{path}");
-    match run_http_action(&app, &session_id, &path_owned, &signals_json).await {
+    match run_http_action_with_query(&app, &session_id, &path_owned, &signals_json, "").await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(err) => {
             eprintln!("action {path_owned} error: {err:#}");
@@ -124,47 +314,203 @@ async fn handle_action(
     }
 }
 
-async fn run_http_action(
+/// Runs a single TEA transition + follow-up commands + declarative subscription diffing
+/// while holding the per-session mutex.
+/// Different sessions run completely in parallel; same-session requests serialize cleanly
+/// with zero lost updates. The Roc `Model` stays opaque in RAM (`OwnedRocModel`) with zero
+/// per-request JSON serialization.
+async fn run_http_action_with_query(
     app: &AppState,
     session_id: &str,
     path: &str,
     signals_json: &str,
+    boot_query: &str,
 ) -> anyhow::Result<()> {
-    let current = app
-        .tea_states
-        .read()
-        .await
-        .get(session_id)
-        .cloned()
-        .unwrap_or_default();
+    let session = app.get_or_create_session(session_id).await;
+    let mut tea = session.tea.lock().await;
+    tea.last_active = Instant::now();
 
-    let path_owned = path.to_owned();
-    let signals_owned = signals_json.to_owned();
+    let force_resync = path == "/init";
 
-    let step = tokio::task::spawn_blocking(move || {
-        ffi::step_tea(
-            &current,
-            HostEvent::HttpAction {
-                path: &path_owned,
-                signals_json: &signals_owned,
-            },
-        )
-    })
-    .await??;
+    let (cmds, subs) = if let Some(current_model) = tea.model.take() {
+        let path_owned = path.to_owned();
+        let signals_owned = signals_json.to_owned();
+        let out = tokio::task::spawn_blocking(move || {
+            ffi::update_tea(
+                current_model,
+                HostEvent::HttpAction {
+                    path: &path_owned,
+                    signals_json: &signals_owned,
+                },
+            )
+        })
+        .await??;
+        if let Some(replay) = &app.replay {
+            replay.record_action(session_id, path, signals_json);
+        }
+        tea.model = Some(out.model);
+        (out.cmds, out.subs)
+    } else {
+        // Brand-new session (or reconnecting tab after a dev server restart).
+        let recorded = if path == "/init" {
+            app.replay.as_ref().and_then(|r| r.snapshot(session_id))
+        } else {
+            None
+        };
 
-    app.tea_states
-        .write()
-        .await
-        .insert(session_id.to_owned(), step.next_state_b64.clone());
+        if let Some(rec) = recorded {
+            let sid_owned = session_id.to_owned();
+            let replay_count = rec.actions.len();
+            let out = tokio::task::spawn_blocking(move || -> anyhow::Result<ffi::TeaStepOutput> {
+                let flags = serde_json::json!({
+                    "session_id": sid_owned,
+                    "query": rec.boot_query,
+                })
+                .to_string();
+                let mut step = ffi::init_tea(&flags)?;
+                for act in &rec.actions {
+                    step = ffi::update_tea(
+                        step.model,
+                        HostEvent::HttpAction {
+                            path: &act.path,
+                            signals_json: &act.signals_json,
+                        },
+                    )?;
+                }
+                ffi::update_tea(
+                    step.model,
+                    HostEvent::HttpAction {
+                        path: "/init",
+                        signals_json: "{}",
+                    },
+                )
+            })
+            .await??;
+            println!("[dev-replay] restored session {session_id} ({replay_count} actions)");
+            tea.model = Some(out.model);
+            (out.cmds, out.subs)
+        } else {
+            let flags_owned = serde_json::json!({
+                "session_id": session_id,
+                "query": boot_query,
+            })
+            .to_string();
+            let init_out =
+                tokio::task::spawn_blocking(move || ffi::init_tea(&flags_owned)).await??;
+            if let Some(replay) = &app.replay {
+                replay.record_boot(session_id, boot_query);
+            }
 
-    execute_cmds(app, session_id, step.next_state_b64, step.cmds).await;
+            if path == "/init" {
+                tea.model = Some(init_out.model);
+                (init_out.cmds, init_out.subs)
+            } else {
+                let path_owned = path.to_owned();
+                let signals_owned = signals_json.to_owned();
+                let out = tokio::task::spawn_blocking(move || {
+                    ffi::update_tea(
+                        init_out.model,
+                        HostEvent::HttpAction {
+                            path: &path_owned,
+                            signals_json: &signals_owned,
+                        },
+                    )
+                })
+                .await??;
+                if let Some(replay) = &app.replay {
+                    replay.record_action(session_id, path, signals_json);
+                }
+                tea.model = Some(out.model);
+                (out.cmds, out.subs)
+            }
+        }
+    };
+
+    execute_cmds(app, session_id, &session, &mut tea, cmds).await;
+    reconcile_subscriptions(app, session_id, &session, &mut tea, subs, force_resync);
+    tea.last_active = Instant::now();
     Ok(())
+}
+
+/// Diffs the declarative `List(Sub)` returned by Roc against the session's active
+/// subscriptions (inspired by Joy's `subscriptions` diffing):
+/// - Unchanged `(dataset, filter, render_key)` -> no-op (no ticket minted, no SSE patch, no WS reconnect).
+/// - Changed or added -> mints a ticket (reusing one ticket per unique `(dataset, filter)` in this step)
+///   and patches only that island's DOM element.
+/// - Omitted -> prunes the stale subscription from `active_subs`.
+fn reconcile_subscriptions(
+    app: &AppState,
+    session_id: &str,
+    session: &SessionHandle,
+    tea: &mut SessionTeaState,
+    subs: Vec<HostSub>,
+    force_resync: bool,
+) -> usize {
+    use std::collections::HashSet;
+
+    let mut seen_ids = HashSet::with_capacity(subs.len());
+    let mut step_tickets: HashMap<(String, String), String> = HashMap::new();
+    let mut patched = 0usize;
+
+    for sub in subs {
+        let HostSub::Island {
+            id,
+            selector,
+            dataset,
+            filter,
+            render_key,
+            html_template,
+        } = sub;
+
+        seen_ids.insert(id.clone());
+        let fingerprint = format!("{dataset}\0{filter}\0{render_key}");
+
+        let unchanged = tea
+            .active_subs
+            .get(&id)
+            .is_some_and(|prev| prev.fingerprint == fingerprint);
+
+        if unchanged && !force_resync {
+            continue;
+        }
+
+        let ticket_key = (dataset.clone(), filter.clone());
+        let ticket = if let Some(cached) = step_tickets.get(&ticket_key) {
+            cached.clone()
+        } else {
+            let Ok(minted) = app
+                .signer
+                .mint(session_id.to_owned(), dataset, filter, 300)
+            else {
+                continue;
+            };
+            step_tickets.insert(ticket_key, minted.clone());
+            minted
+        };
+
+        let html = html_template.replace(TICKET_PLACEHOLDER, &ticket);
+        publish_patch(session, selector, html);
+        patched += 1;
+
+        tea.active_subs.insert(
+            id,
+            ActiveIslandSub {
+                fingerprint,
+                #[cfg(test)]
+                ticket,
+            },
+        );
+    }
+
+    tea.active_subs.retain(|id, _| seen_ids.contains(id));
+    patched
 }
 
 async fn execute_cmds(
     app: &AppState,
     session_id: &str,
-    mut state_b64: String,
+    session: &SessionHandle,
+    tea: &mut SessionTeaState,
     cmds: Vec<HostCmd>,
 ) {
     for cmd in cmds {
@@ -177,37 +523,181 @@ async fn execute_cmds(
                     continue;
                 };
 
-                let prev_state = state_b64.clone();
-                if let Ok(Ok(follow_up)) = tokio::task::spawn_blocking(move || {
-                    ffi::step_tea(&prev_state, HostEvent::TicketMinted { ticket: &signed })
+                let Some(prev_model) = tea.model.take() else {
+                    continue;
+                };
+                if let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
+                    ffi::update_tea(prev_model, HostEvent::TicketMinted { ticket: &signed })
                 })
                 .await
                 {
-                    state_b64 = follow_up.next_state_b64.clone();
-                    app.tea_states
-                        .write()
-                        .await
-                        .insert(session_id.to_owned(), state_b64.clone());
+                    tea.model = Some(out.model);
 
-                    for next_cmd in follow_up.cmds {
-                        if let HostCmd::PatchElements { selector, html } = next_cmd {
-                            publish_patch(app, session_id, selector, html).await;
+                    for next_cmd in out.cmds {
+                        match next_cmd {
+                            HostCmd::PatchElements { selector, html } => {
+                                publish_patch(session, selector, html);
+                            }
+                            HostCmd::ReplaceUrl { url } => {
+                                publish_replace_url(session, &url);
+                            }
+                            HostCmd::MintFlightTicket { .. } => {}
                         }
                     }
                 }
             }
             HostCmd::PatchElements { selector, html } => {
-                publish_patch(app, session_id, selector, html).await;
+                publish_patch(session, selector, html);
+            }
+            HostCmd::ReplaceUrl { url } => {
+                publish_replace_url(session, &url);
             }
         }
     }
 }
 
-async fn publish_patch(app: &AppState, session_id: &str, selector: String, html: String) {
+fn publish_patch(session: &SessionHandle, selector: String, html: String) {
     let ev = PatchElements::new(html)
         .selector(selector)
         .write_as_axum_sse_event();
-    if let Some(tx) = app.sse_channels.read().await.get(session_id) {
-        let _ = tx.send(ev);
+    let _ = session.sse_tx.send(ev);
+}
+
+fn publish_replace_url(session: &SessionHandle, url: &str) {
+    // Only allow relative same-origin paths (no protocol-relative `//evil.com`).
+    if !url.starts_with('/') || url.starts_with("//") {
+        return;
+    }
+    let Ok(url_json) = serde_json::to_string(url) else {
+        return;
+    };
+    let script = format!("window.history.replaceState(null, '', {url_json});");
+    let ev = ExecuteScript::new(script)
+        .auto_remove(true)
+        .write_as_axum_sse_event();
+    let _ = session.sse_tx.send(ev);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        AppState {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            signer: TicketSigner::new("test-secret"),
+            session_secret: Arc::new(b"test-secret".to_vec()),
+            flight_channel: None,
+            catalog: DataCatalog::new("."),
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn minted_session_ids_are_unique_and_valid() {
+        let state = test_state();
+        let a = state.mint_session_id();
+        let b = state.mint_session_id();
+        assert_ne!(a, b);
+        assert!(is_valid_session_id(&a));
+        assert!(is_valid_session_id(&b));
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("bad'quote"));
+        assert!(!is_valid_session_id("../etc"));
+    }
+
+    #[tokio::test]
+    async fn subscription_diffing_skips_unchanged_and_reuses_shared_tickets() {
+        let state = test_state();
+        let session = SessionHandle::new();
+        let mut rx = session.sse_tx.subscribe();
+        let mut tea = session.tea.lock().await;
+
+        let mk_sub = |id: &str, filter: &str| HostSub::Island {
+            id: id.into(),
+            selector: format!("#{id}"),
+            dataset: "trades-10m.csv".into(),
+            filter: filter.into(),
+            render_key: "v1".into(),
+            html_template: format!("<island id=\"{id}\" ticket=\"__FLIGHT_TICKET__\"></island>"),
+        };
+
+        // Initial mount: both islands share identical filter -> both patched with the SAME ticket.
+        let p1 = reconcile_subscriptions(
+            &state,
+            "s1",
+            &session,
+            &mut tea,
+            vec![mk_sub("live-grid", "f1"), mk_sub("live-chart", "f1")],
+            false,
+        );
+        assert_eq!(p1, 2);
+        assert_eq!(
+            tea.active_subs["live-grid"].ticket,
+            tea.active_subs["live-chart"].ticket
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+
+        // Sort-only change on unlimited dataset: grid filter changes, chart filter stays "f1".
+        // Only #live-grid should be patched; #live-chart must be a complete no-op.
+        let p2 = reconcile_subscriptions(
+            &state,
+            "s1",
+            &session,
+            &mut tea,
+            vec![mk_sub("live-grid", "f1-sorted"), mk_sub("live-chart", "f1")],
+            false,
+        );
+        assert_eq!(p2, 1);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        // Force resync (SSE reconnect): both active islands re-patched.
+        let p3 = reconcile_subscriptions(
+            &state,
+            "s1",
+            &session,
+            &mut tea,
+            vec![mk_sub("live-grid", "f1-sorted"), mk_sub("live-chart", "f1")],
+            true,
+        );
+        assert_eq!(p3, 2);
+
+        // Omitting #live-chart automatically removes it from active_subs.
+        let p4 = reconcile_subscriptions(
+            &state,
+            "s1",
+            &session,
+            &mut tea,
+            vec![mk_sub("live-grid", "f1-sorted")],
+            false,
+        );
+        assert_eq!(p4, 0);
+        assert!(tea.active_subs.contains_key("live-grid"));
+        assert!(!tea.active_subs.contains_key("live-chart"));
+    }
+
+    #[tokio::test]
+    async fn evicts_disconnected_idle_sessions_only() {
+        let state = test_state();
+
+        let idle_disconnected = state.get_or_create_session("idle-disc").await;
+        let idle_connected = state.get_or_create_session("idle-conn").await;
+        let _rx = idle_connected.sse_tx.subscribe();
+        let active_disconnected = state.get_or_create_session("active-disc").await;
+
+        let stale = Instant::now() - Duration::from_secs(60);
+        idle_disconnected.tea.lock().await.last_active = stale;
+        idle_connected.tea.lock().await.last_active = stale;
+        active_disconnected.tea.lock().await.last_active = Instant::now();
+
+        let evicted = state.evict_idle_sessions(Duration::from_secs(10)).await;
+        assert_eq!(evicted, 1);
+
+        let map = state.sessions.read().await;
+        assert!(!map.contains_key("idle-disc"));
+        assert!(map.contains_key("idle-conn"));
+        assert!(map.contains_key("active-disc"));
     }
 }
