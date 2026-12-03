@@ -218,20 +218,24 @@ fn elapsed_ms(since: Instant) -> f64 {
 struct RawUpgrade {
     headers: HeaderMap,
     query: TicketQuery,
+    request_id: Option<String>,
 }
 
 struct OriginChecked {
     query: TicketQuery,
+    request_id: Option<String>,
 }
 
 struct TicketChecked {
     ticket: VerifiedTicket,
     mode: WsQueryMode,
+    request_id: Option<String>,
 }
 
 struct AuthorizedUpgrade {
     ticket: AuthorizedTicket,
     mode: WsQueryMode,
+    request_id: Option<String>,
 }
 
 /// Compile-time security state machine guaranteeing that `Origin`, HMAC ticket
@@ -243,10 +247,19 @@ struct FlightUpgrade<S> {
 }
 
 impl FlightUpgrade<RawUpgrade> {
-    fn new(ws: WebSocketUpgrade, headers: HeaderMap, query: TicketQuery) -> Self {
+    fn new(
+        ws: WebSocketUpgrade,
+        headers: HeaderMap,
+        query: TicketQuery,
+        request_id: Option<String>,
+    ) -> Self {
         Self {
             ws,
-            state: RawUpgrade { headers, query },
+            state: RawUpgrade {
+                headers,
+                query,
+                request_id,
+            },
         }
     }
 
@@ -261,6 +274,7 @@ impl FlightUpgrade<RawUpgrade> {
             ws: self.ws,
             state: OriginChecked {
                 query: self.state.query,
+                request_id: self.state.request_id,
             },
         })
     }
@@ -277,7 +291,11 @@ impl FlightUpgrade<OriginChecked> {
         let mode = WsQueryMode::from_query(&self.state.query);
         Ok(FlightUpgrade {
             ws: self.ws,
-            state: TicketChecked { ticket, mode },
+            state: TicketChecked {
+                ticket,
+                mode,
+                request_id: self.state.request_id,
+            },
         })
     }
 }
@@ -305,6 +323,7 @@ impl FlightUpgrade<TicketChecked> {
             state: AuthorizedUpgrade {
                 ticket: authorized,
                 mode: self.state.mode,
+                request_id: self.state.request_id,
             },
         })
     }
@@ -325,16 +344,32 @@ impl FlightUpgrade<AuthorizedUpgrade> {
             app.flight_transport.channel()
         };
         let http_metrics = app.security.http_metrics.clone();
+        let req_id = self
+            .state
+            .request_id
+            .clone();
+        let ws_span = tracing::info_span!(
+            "ws_flight",
+            request_id = req_id.as_deref().unwrap_or(""),
+            dataset = %claims.dataset,
+            role = %claims.role,
+        );
 
-        self.ws.on_upgrade(move |socket| async move {
-            let _ws_guard = http_metrics.track_ws();
-            let res = match flight_channel {
-                Some(ch) => bridge_flight_to_ws(socket, ch, ticket, mode, &app).await,
-                None => serve_local_ws(socket, ticket, mode, &app).await,
-            };
-            if let Err(err) = res {
-                eprintln!("flight->ws bridge ended: {err:#}");
+        self.ws.on_upgrade(move |socket| {
+            use tracing::Instrument as _;
+            async move {
+                let _ws_guard = http_metrics.track_ws();
+                let res = match flight_channel {
+                    Some(ch) => {
+                        bridge_flight_to_ws(socket, ch, ticket, mode, &app, req_id.as_deref()).await
+                    }
+                    None => serve_local_ws(socket, ticket, mode, &app).await,
+                };
+                if let Err(err) = res {
+                    tracing::warn!(error = %format!("{err:#}"), "flight->ws bridge ended");
+                }
             }
+            .instrument(ws_span)
         })
     }
 }
@@ -343,10 +378,12 @@ impl FlightUpgrade<AuthorizedUpgrade> {
 pub async fn ws_flight_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
+    request_id: Option<axum::Extension<crate::security::RequestId>>,
     Query(q): Query<TicketQuery>,
     State(app): State<AppState>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    Ok(FlightUpgrade::new(ws, headers, q)
+    let req_id_str = request_id.map(|axum::Extension(r)| r.as_str().to_owned());
+    Ok(FlightUpgrade::new(ws, headers, q, req_id_str)
         .check_origin(&app.allowed_origins)?
         .verify_ticket(&app.signer)?
         .authorize_cedar(&app.authz)?
@@ -646,6 +683,13 @@ impl LiveAggBuckets {
     }
 }
 
+/// Builds an Arrow Flight client stamped with the active W3C `traceparent` and optional `x-request-id`.
+pub(crate) fn traced_flight_client(channel: Channel, request_id: Option<&str>) -> FlightClient {
+    let mut client = FlightClient::new(channel);
+    query_core::telemetry::inject_grpc_trace_context(client.metadata_mut(), request_id);
+    client
+}
+
 /// Drains an Arrow Flight `do_get` stream into `(schema, non_empty_batches)`.
 pub(crate) async fn collect_flight_batches(
     client: &mut FlightClient,
@@ -714,11 +758,12 @@ async fn bridge_flight_to_ws(
     ticket: AuthorizedTicket,
     mode: WsQueryMode,
     app: &AppState,
+    request_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let sql_scopes = build_sql_scopes_if_needed(&ticket, &app.catalog, &app.authz);
     match mode {
         WsQueryMode::Paged { live } => {
-            bridge_flight_paged(ws, channel, ticket, sql_scopes, &app.authz, live).await
+            bridge_flight_paged(ws, channel, ticket, sql_scopes, &app.authz, live, request_id).await
         }
         WsQueryMode::Aggregate {
             group_by,
@@ -734,6 +779,7 @@ async fn bridge_flight_to_ws(
                 group_by,
                 value_col,
                 live,
+                request_id,
             )
             .await
         }
@@ -749,11 +795,12 @@ async fn bridge_flight_to_ws(
                 &app.df_engine,
                 price_col,
                 value_col,
+                request_id,
             )
             .await
         }
         WsQueryMode::Stream => {
-            bridge_flight_stream(ws, channel, ticket, sql_scopes, &app.authz).await
+            bridge_flight_stream(ws, channel, ticket, sql_scopes, &app.authz, request_id).await
         }
     }
 }
@@ -765,9 +812,10 @@ async fn bridge_flight_paged(
     sql_scopes: Option<HashMap<String, SqlTableScope>>,
     authz: &CedarAuthorizer,
     live: bool,
+    request_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let mut client = FlightClient::new(channel.clone());
+    let mut client = traced_flight_client(channel.clone(), request_id);
     let session = ArrowWsSession::new(ws);
     let claims = ticket.claims();
 
@@ -836,7 +884,7 @@ async fn bridge_flight_paged(
                 denied_cols.clone(),
                 sql_scopes.clone(),
             )?;
-            let mut live_client = FlightClient::new(channel.clone());
+            let mut live_client = traced_flight_client(channel.clone(), request_id);
             live_client.do_get(Ticket::new(cdc_bytes)).await.ok()
         } else {
             None
@@ -996,9 +1044,10 @@ async fn bridge_flight_aggregate(
     group_by: String,
     value_col: Option<String>,
     live: bool,
+    request_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let mut client = FlightClient::new(channel.clone());
+    let mut client = traced_flight_client(channel.clone(), request_id);
     let claims = ticket.claims();
 
     let agg_bytes = ticket.encode_for_flight(
@@ -1048,7 +1097,7 @@ async fn bridge_flight_aggregate(
         }
 
         let cdc_bytes = ticket.encode_for_flight(Some(FlightRpc::LiveCdc), Vec::new(), sql_scopes)?;
-        let mut live_client = FlightClient::new(channel);
+        let mut live_client = traced_flight_client(channel, request_id);
         let mut live_stream = live_client.do_get(Ticket::new(cdc_bytes)).await.ok();
         let live_active = live_stream.is_some();
 
@@ -1112,6 +1161,7 @@ async fn bridge_flight_aggregate(
     send_aggregate_batch(ws, agg_schema, batch_opt.as_ref(), total_rows, query_ms).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bridge_flight_summary(
     ws: WebSocket,
     channel: Channel,
@@ -1120,9 +1170,10 @@ async fn bridge_flight_summary(
     df_engine: &DataFusionEngine,
     price_col: Option<String>,
     value_col: Option<String>,
+    request_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let mut client = FlightClient::new(channel);
+    let mut client = traced_flight_client(channel, request_id);
     let claims = ticket.claims();
 
     let sum_bytes = ticket.encode_for_flight(
@@ -1178,8 +1229,9 @@ async fn bridge_flight_stream(
     ticket: AuthorizedTicket,
     sql_scopes: Option<HashMap<String, SqlTableScope>>,
     authz: &CedarAuthorizer,
+    request_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut client = FlightClient::new(channel);
+    let mut client = traced_flight_client(channel, request_id);
     let claims = ticket.claims();
     let stream_bytes = ticket.encode_for_flight(None, Vec::new(), sql_scopes)?;
     let mut stream = client.do_get(Ticket::new(stream_bytes)).await?;

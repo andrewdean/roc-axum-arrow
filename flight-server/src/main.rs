@@ -960,6 +960,10 @@ impl FlightService for DataFusionFlightService {
         &self,
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
+        use query_core::telemetry::{OpenTelemetrySpanExt as _, extract_grpc_parent_context};
+        use tracing::Instrument as _;
+
+        let (parent_cx, req_id) = extract_grpc_parent_context(request.metadata());
         let raw_bytes = request.into_inner().ticket;
         let claims: FlightTicketClaims = serde_json::from_slice(&raw_bytes).map_err(|e| {
             Status::invalid_argument(format!("invalid FlightTicketClaims JSON: {e}"))
@@ -967,94 +971,108 @@ impl FlightService for DataFusionFlightService {
 
         let t0 = Instant::now();
         let op_label = rpc_label(claims.rpc.as_ref());
+        let span = tracing::info_span!(
+            "flight_do_get",
+            request_id = req_id.as_deref().unwrap_or(""),
+            dataset = %claims.dataset,
+            role = %claims.role,
+            op = %op_label,
+        );
+        span.set_parent(parent_cx);
 
-        if matches!(claims.rpc, Some(FlightRpc::LiveCdc)) {
-            let (base_schema, sample_opt) = self
-                .sample_for_live_cdc(&claims)
-                .await
-                .map_err(query_error_to_status)?;
-            let cdc_schema = make_cdc_schema(&base_schema);
-            let (mut tx, rx) =
-                futures::channel::mpsc::channel::<Result<RecordBatch, FlightError>>(16);
-            println!(
-                "[flight-server] do_get op=live_cdc dataset={} sample_rows={} elapsed={:.1}ms",
-                claims.dataset,
-                sample_opt.as_ref().map_or(0, RecordBatch::num_rows),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
+        async move {
+            if matches!(claims.rpc, Some(FlightRpc::LiveCdc)) {
+                let (base_schema, sample_opt) = self
+                    .sample_for_live_cdc(&claims)
+                    .await
+                    .map_err(query_error_to_status)?;
+                let cdc_schema = make_cdc_schema(&base_schema);
+                let (mut tx, rx) =
+                    futures::channel::mpsc::channel::<Result<RecordBatch, FlightError>>(16);
+                tracing::info!(
+                    op = "live_cdc",
+                    dataset = %claims.dataset,
+                    sample_rows = sample_opt.as_ref().map_or(0, RecordBatch::num_rows),
+                    elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+                    "flight do_get started"
+                );
 
-            let cdc_schema_task = cdc_schema.clone();
-            tokio::spawn(async move {
-                let Some(sample) = sample_opt.filter(|s| s.num_rows() > 0) else {
-                    return;
-                };
-                let mut ticker = tokio::time::interval(Duration::from_millis(400));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut next_id: i64 = 10_000_001;
-                let mut rng = XorShift64::from_clock();
-                let mut recent: VecDeque<RecordBatch> = VecDeque::with_capacity(24);
-                let mut tick_num: u64 = 0;
-
-                loop {
-                    ticker.tick().await;
-                    tick_num += 1;
-                    let Ok(upsert_raw) =
-                        synthesize_cdc_batch(&base_schema, &sample, 8, &mut next_id, &mut rng)
-                    else {
-                        continue;
+                let cdc_schema_task = cdc_schema.clone();
+                tokio::spawn(async move {
+                    let Some(sample) = sample_opt.filter(|s| s.num_rows() > 0) else {
+                        return;
                     };
-                    if let Ok(upsert_tagged) =
-                        attach_cdc_op(&cdc_schema_task, &upsert_raw, CdcOp::Upsert)
-                        && tx.send(Ok(upsert_tagged)).await.is_err()
-                    {
-                        break;
-                    }
-                    if tick_num.is_multiple_of(3)
-                        && let Some(old_raw) = recent.pop_front()
-                    {
-                        let rem_raw = old_raw.slice(0, 1);
-                        if let Ok(rem_tagged) =
-                            attach_cdc_op(&cdc_schema_task, &rem_raw, CdcOp::Remove)
-                            && tx.send(Ok(rem_tagged)).await.is_err()
+                    let mut ticker = tokio::time::interval(Duration::from_millis(400));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut next_id: i64 = 10_000_001;
+                    let mut rng = XorShift64::from_clock();
+                    let mut recent: VecDeque<RecordBatch> = VecDeque::with_capacity(24);
+                    let mut tick_num: u64 = 0;
+
+                    loop {
+                        ticker.tick().await;
+                        tick_num += 1;
+                        let Ok(upsert_raw) =
+                            synthesize_cdc_batch(&base_schema, &sample, 8, &mut next_id, &mut rng)
+                        else {
+                            continue;
+                        };
+                        if let Ok(upsert_tagged) =
+                            attach_cdc_op(&cdc_schema_task, &upsert_raw, CdcOp::Upsert)
+                            && tx.send(Ok(upsert_tagged)).await.is_err()
                         {
                             break;
                         }
+                        if tick_num.is_multiple_of(3)
+                            && let Some(old_raw) = recent.pop_front()
+                        {
+                            let rem_raw = old_raw.slice(0, 1);
+                            if let Ok(rem_tagged) =
+                                attach_cdc_op(&cdc_schema_task, &rem_raw, CdcOp::Remove)
+                                && tx.send(Ok(rem_tagged)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if recent.len() >= 24 {
+                            recent.pop_front();
+                        }
+                        recent.push_back(upsert_raw);
                     }
-                    if recent.len() >= 24 {
-                        recent.pop_front();
-                    }
-                    recent.push_back(upsert_raw);
-                }
-            });
+                });
 
+                let flight_data_stream = FlightDataEncoderBuilder::new()
+                    .with_schema(cdc_schema)
+                    .build(rx)
+                    .map_err(|e| Status::internal(e.to_string()));
+                return Ok(Response::new(Box::pin(flight_data_stream) as Self::DoGetStream));
+            }
+
+            let (schema, batches) = self
+                .execute_ticket(&claims)
+                .await
+                .map_err(query_error_to_status)?;
+
+            let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            tracing::info!(
+                op = %op_label,
+                dataset = %claims.dataset,
+                wire_rows = total_rows,
+                elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+                "flight do_get completed"
+            );
+
+            let batch_stream =
+                futures::stream::iter(batches.into_iter().map(Ok::<RecordBatch, FlightError>));
             let flight_data_stream = FlightDataEncoderBuilder::new()
-                .with_schema(cdc_schema)
-                .build(rx)
+                .with_schema(schema)
+                .build(batch_stream)
                 .map_err(|e| Status::internal(e.to_string()));
-            return Ok(Response::new(Box::pin(flight_data_stream)));
+
+            Ok(Response::new(Box::pin(flight_data_stream) as Self::DoGetStream))
         }
-
-        let (schema, batches) = self
-            .execute_ticket(&claims)
-            .await
-            .map_err(query_error_to_status)?;
-
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        println!(
-            "[flight-server] do_get op={op_label} dataset={} wire_rows={} elapsed={:.1}ms",
-            claims.dataset,
-            total_rows,
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let batch_stream =
-            futures::stream::iter(batches.into_iter().map(Ok::<RecordBatch, FlightError>));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(batch_stream)
-            .map_err(|e| Status::internal(e.to_string()));
-
-        Ok(Response::new(Box::pin(flight_data_stream)))
+        .instrument(span)
+        .await
     }
 
     async fn do_put(
@@ -1264,6 +1282,7 @@ async fn main() -> Result<()> {
         }
         CliCommand::ConvertParquet { input, output } => convert_csv_to_parquet(&input, &output),
         CliCommand::Serve(cfg) => {
+            let _telemetry = query_core::telemetry::init_telemetry("roc-arrow-flight-server");
             let svc = DataFusionFlightService::new(&cfg.data_dir);
             let mut builder = match &cfg.tls {
                 TlsConfig::Tls {
@@ -1286,18 +1305,20 @@ async fn main() -> Result<()> {
                         }
                         None => (tls, "TLS"),
                     };
-                    println!(
-                        "[flight-server] Apache DataFusion Arrow Flight gRPC listening on grpcs://{} ({mode}, DATA_DIR={})",
-                        cfg.bind_addr,
-                        cfg.data_dir.display()
+                    tracing::info!(
+                        bind_addr = %cfg.bind_addr,
+                        tls = %mode,
+                        data_dir = %cfg.data_dir.display(),
+                        "Apache DataFusion Arrow Flight gRPC server listening"
                     );
                     Server::builder().tls_config(tls)?
                 }
                 TlsConfig::Plaintext => {
-                    println!(
-                        "[flight-server] Apache DataFusion Arrow Flight gRPC listening on grpc://{} (DATA_DIR={})",
-                        cfg.bind_addr,
-                        cfg.data_dir.display()
+                    tracing::info!(
+                        bind_addr = %cfg.bind_addr,
+                        tls = "plaintext",
+                        data_dir = %cfg.data_dir.display(),
+                        "Apache DataFusion Arrow Flight gRPC server listening"
                     );
                     Server::builder()
                 }
@@ -1307,7 +1328,7 @@ async fn main() -> Result<()> {
                 .add_service(FlightServiceServer::new(svc))
                 .serve_with_shutdown(cfg.bind_addr, shutdown_signal())
                 .await?;
-            println!("[flight-server] shut down cleanly");
+            tracing::info!("flight-server shut down cleanly");
             Ok(())
         }
     }
@@ -1333,8 +1354,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        () = ctrl_c => println!("[flight-server] received SIGINT, shutting down..."),
-        () = terminate => println!("[flight-server] received SIGTERM, shutting down..."),
+        () = ctrl_c => tracing::info!(signal = "SIGINT", "flight-server shutting down"),
+        () = terminate => tracing::info!(signal = "SIGTERM", "flight-server shutting down"),
     }
 }
 

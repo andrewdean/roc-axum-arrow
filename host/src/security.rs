@@ -11,6 +11,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use query_core::telemetry::{OpenTelemetrySpanExt as _, extract_http_parent_context};
 use std::{
     collections::HashMap,
     sync::{
@@ -19,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tracing::Instrument as _;
 
 const MAX_TRACKED_KEYS: usize = 4096;
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(300);
@@ -465,16 +467,30 @@ pub fn cache_control_for_path(path: &str) -> Option<&'static str> {
 }
 
 /// Axum middleware that enforces optional global rate limiting (`RATE_LIMIT_RPS`), propagates
-/// `X-Request-Id`, and injects defense-in-depth HTTP security headers (CSP, XFO, XCTO, HSTS).
+/// `X-Request-Id` and W3C `traceparent` into a structured `http_request` tracing span, and
+/// injects defense-in-depth HTTP security headers (CSP, XFO, XCTO, HSTS).
 pub async fn security_headers_middleware(
     State(sec): State<SecurityConfig>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let t0 = Instant::now();
     let req_id = RequestId::from_headers_or_mint(req.headers());
+    let parent_cx = extract_http_parent_context(req.headers());
+    req.extensions_mut().insert(req_id.clone());
+
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
+    let span = tracing::info_span!(
+        "http_request",
+        request_id = %req_id.as_str(),
+        http.method = %method,
+        http.route = %path,
+        http.status_code = tracing::field::Empty,
+        latency_ms = tracing::field::Empty,
+    );
+    span.set_parent(parent_cx);
+
     let skip_rate_limit = matches!(
         path.as_str(),
         "/healthz" | "/readyz" | "/metrics" | "/metrics/prometheus"
@@ -483,11 +499,11 @@ pub async fn security_headers_middleware(
     let mut resp = if !skip_rate_limit && sec.global_limiter.is_enabled() {
         let key = ClientKey::from_headers(req.headers());
         match sec.global_limiter.check(key.as_str()) {
-            RateLimitOutcome::Allowed => next.run(req).await,
+            RateLimitOutcome::Allowed => next.run(req).instrument(span.clone()).await,
             RateLimitOutcome::Throttled { retry_after } => too_many_requests_response(retry_after),
         }
     } else {
-        next.run(req).await
+        next.run(req).instrument(span.clone()).await
     };
 
     let h = resp.headers_mut();
@@ -526,22 +542,21 @@ pub async fn security_headers_middleware(
     {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
+    let status_u16 = resp.status().as_u16();
+    let latency_ms = (t0.elapsed().as_secs_f64() * 1_000.0 * 100.0).round() / 100.0;
+    span.record("http.status_code", status_u16);
+    span.record("latency_ms", latency_ms);
     sec.http_metrics.record_status(resp.status());
     if sec.access_log == AccessLogMode::Json {
-        let ts_unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let latency_ms = (t0.elapsed().as_secs_f64() * 1_000.0 * 100.0).round() / 100.0;
-        let line = serde_json::json!({
-            "ts_unix_ms": ts_unix_ms,
-            "request_id": req_id.as_str(),
-            "method": method,
-            "path": path,
-            "status": resp.status().as_u16(),
-            "latency_ms": latency_ms,
-        });
-        eprintln!("{line}");
+        let _entered = span.enter();
+        tracing::info!(
+            request_id = %req_id.as_str(),
+            method = %method,
+            path = %path,
+            status = status_u16,
+            latency_ms = latency_ms,
+            "http_access"
+        );
     }
     resp
 }

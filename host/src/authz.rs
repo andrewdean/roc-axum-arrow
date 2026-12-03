@@ -485,16 +485,20 @@ impl CedarAuthorizer {
                 } = &mut g.source
                 {
                     *reload_count += 1;
-                    println!(
-                        "[cedar] hot-reloaded {count} policies from {label} (reload #{reload_count})"
+                    tracing::info!(
+                        policy_count = count,
+                        source = %label,
+                        reload_count = *reload_count,
+                        "hot-reloaded AWS Cedar policies"
                     );
                 }
                 true
             }
             Err(err) => {
-                eprintln!(
-                    "[cedar] hot-reload failed for {} ({err}); keeping previous valid policy set",
-                    g.source.label()
+                tracing::warn!(
+                    source = %g.source.label(),
+                    error = %err,
+                    "AWS Cedar policy hot-reload failed; keeping previous valid policy set"
                 );
                 false
             }

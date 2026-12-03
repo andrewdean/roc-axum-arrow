@@ -6,15 +6,33 @@ edition = "2024"
 [features]
 default = []
 datafusion = ["dep:datafusion", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-csv"]
+telemetry = [
+    "dep:http",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:tonic",
+    "dep:tracing",
+    "dep:tracing-opentelemetry",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
 arrow-array = { version = "54", optional = true }
 arrow-csv = { version = "54", optional = true }
 arrow-schema = { version = "54", optional = true }
 datafusion = { version = "46", default-features = false, features = ["parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"], optional = true }
+http = { version = "1", optional = true }
+opentelemetry = { version = "0.28", optional = true }
+opentelemetry-otlp = { version = "0.28", default-features = false, features = ["trace", "grpc-tonic", "tls", "tls-webpki-roots"], optional = true }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tonic = { version = "0.12", default-features = false, optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-opentelemetry = { version = "0.29", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -4,6 +4,8 @@
 pub mod error;
 #[cfg(feature = "datafusion")]
 pub mod sql;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 pub mod types;
 
 pub use error::{QueryError, SqlValidationError};

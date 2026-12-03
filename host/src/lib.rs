@@ -689,6 +689,8 @@ pub extern "C" fn main() -> i32 {
 }
 
 async fn serve() -> anyhow::Result<()> {
+    let _telemetry = query_core::telemetry::init_telemetry("roc-axum-host");
+
     let deploy_env = if std::env::var("APP_ENV").is_ok_and(|v| v.eq_ignore_ascii_case("production"))
     {
         DeployEnv::Production
@@ -725,40 +727,40 @@ async fn serve() -> anyhow::Result<()> {
     let flight_transport = match env_non_empty("FLIGHT_ADDR") {
         Some(addr) => FlightTransport::Remote(connect_flight_channel(&addr, query_timeout)?),
         None => {
-            println!(
-                "FLIGHT_ADDR not set; streaming generic Arrow IPC from DATA_DIR={}",
-                catalog.data_dir().display()
+            tracing::info!(
+                data_dir = %catalog.data_dir().display(),
+                "FLIGHT_ADDR not set; streaming generic Arrow IPC from embedded DataFusion"
             );
             FlightTransport::Embedded
         }
     };
 
     let replay = env_non_empty("DEV_REPLAY_FILE").map(|path| {
-        println!("[dev-replay] recording & replaying sessions via {path}");
+        tracing::info!(path = %path, "recording & replaying sessions");
         Arc::new(ReplayLog::open(path))
     });
 
     let audit_path = std::env::var("AUDIT_LOG_FILE").ok();
     let audit = AuditLogger::open(audit_path.as_deref())?;
     if let Some(p) = audit.path_label() {
-        println!("[audit] writing structured Cedar JSONL audit trail to {p}");
+        tracing::info!(audit_log = %p, "writing structured Cedar JSONL audit trail");
     }
 
     let cedar_path = std::env::var("CEDAR_POLICY_FILE").ok();
     let authz = CedarAuthorizer::load_with_audit(cedar_path.as_deref(), audit)?;
-    println!(
-        "[cedar] loaded {} policies from {} (partial-eval RLS enabled)",
-        authz.policy_count(),
-        authz.source_label()
+    tracing::info!(
+        policy_count = authz.policy_count(),
+        source = %authz.source_label(),
+        "loaded AWS Cedar policies (strict schema + partial-eval RLS enabled)"
     );
 
     let session_secret = HmacSecret::try_new(secret.as_bytes().to_vec())?;
     let authn = JwtAuthenticator::from_env()?;
     let oidc = OidcClient::from_env(session_secret.clone(), CookieSecurity::from(deploy_env))?;
-    println!(
-        "[authn] mode={} oidc_pkce={}",
-        authn.mode_label(),
-        oidc.is_some()
+    tracing::info!(
+        mode = %authn.mode_label(),
+        oidc_pkce = oidc.is_some(),
+        "authentication configured"
     );
 
     let security = SecurityConfig::from_env(deploy_env);
@@ -853,7 +855,7 @@ async fn serve() -> anyhow::Result<()> {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    println!("Listening on http://{bind_addr}");
+    tracing::info!(bind_addr = %bind_addr, "Listening on http://{bind_addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -864,7 +866,10 @@ async fn serve() -> anyhow::Result<()> {
         map.clear();
         n
     };
-    println!("[shutdown] drained server cleanly ({dropped} Roc TEA sessions released)");
+    tracing::info!(
+        sessions_released = dropped,
+        "drained server cleanly (Roc TEA sessions released)"
+    );
     Ok(())
 }
 
@@ -895,7 +900,11 @@ fn connect_flight_channel(addr: &str, query_timeout: Duration) -> anyhow::Result
 
     let ep = match FlightTls::from_env(addr)? {
         FlightTls::Plaintext => {
-            println!("Connecting to Arrow Flight server at {addr} (auto-reconnect enabled)");
+            tracing::info!(
+                flight_addr = %addr,
+                tls = "plaintext",
+                "connecting to Arrow Flight server (auto-reconnect enabled)"
+            );
             base_ep
         }
         FlightTls::Tls {
@@ -930,8 +939,10 @@ fn connect_flight_channel(addr: &str, query_timeout: Duration) -> anyhow::Result
                 }
                 None => (tls, "TLS"),
             };
-            println!(
-                "Connecting to Arrow Flight server at {addr} ({mode_label}, auto-reconnect enabled)"
+            tracing::info!(
+                flight_addr = %addr,
+                tls = %mode_label,
+                "connecting to Arrow Flight server (auto-reconnect enabled)"
             );
             base_ep.tls_config(tls)?
         }
@@ -959,8 +970,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        () = ctrl_c => println!("[shutdown] received SIGINT, draining connections..."),
-        () = terminate => println!("[shutdown] received SIGTERM, draining connections..."),
+        () = ctrl_c => tracing::info!(signal = "SIGINT", "received shutdown signal, draining connections"),
+        () = terminate => tracing::info!(signal = "SIGTERM", "received shutdown signal, draining connections"),
     }
 }
 
@@ -986,7 +997,7 @@ async fn serve_index(
     let template = match tokio::fs::read_to_string("static/index.html").await {
         Ok(html) => html,
         Err(err) => {
-            eprintln!("failed to read static/index.html: {err}");
+            tracing::error!(error = %err, "failed to read static/index.html");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Missing static/index.html",
@@ -1020,7 +1031,7 @@ async fn oidc_login(
         .start_login(q.next.as_deref())
         .await
         .map_err(|err| {
-            eprintln!("[oidc] login start failed: {err:#}");
+            tracing::warn!(error = %format!("{err:#}"), "OIDC login start failed");
             ApiError::BadGateway
         })?;
     let headers = cookie_headers([redirect.tx_set_cookie]);
@@ -1044,9 +1055,10 @@ async fn oidc_callback(
     let cb = oidc
         .finish_callback(&headers, &q.code, &q.state, &app.authn)
         .await?;
-    println!(
-        "[oidc] signed in principal={} role={}",
-        cb.principal.subject, cb.principal.role
+    tracing::info!(
+        principal = %cb.principal.subject,
+        role = %cb.principal.role,
+        "OIDC user signed in"
     );
     let out_headers = cookie_headers([cb.auth_set_cookie, cb.clear_tx_cookie]);
     Ok((out_headers, Redirect::temporary(cb.return_to.as_str())))
@@ -1184,7 +1196,7 @@ async fn readyz(State(app): State<AppState>) -> impl IntoResponse {
     }
     if let Some(ch) = app.flight_transport.channel() {
         let probe = tokio::time::timeout(Duration::from_secs(2), async move {
-            let mut client = arrow_flight::FlightClient::new(ch);
+            let mut client = flight_ws::traced_flight_client(ch, None);
             let mut stream = client.list_flights(Vec::<u8>::new()).await?;
             futures_util::TryStreamExt::try_next(&mut stream).await?;
             Ok::<(), anyhow::Error>(())
@@ -1591,10 +1603,12 @@ async fn api_query(
     State(app): State<AppState>,
     _origin: SameOrigin,
     AuthenticatedUser(principal): AuthenticatedUser,
+    request_id: Option<axum::Extension<security::RequestId>>,
     headers: HeaderMap,
     Query(q): Query<ApiQueryParams>,
     Json(body): Json<ApiQueryBody>,
 ) -> Result<Response, ApiError> {
+    let req_id_str = request_id.map(|axum::Extension(r)| r.as_str().to_owned());
     let client_key = ClientKey::from_headers(&headers);
     if let RateLimitOutcome::Throttled { retry_after } =
         app.security.export_limiter.check(client_key.as_str())
@@ -1653,7 +1667,7 @@ async fn api_query(
         });
         let ticket_bytes = serde_json::to_vec(&ticket_payload).map_err(|_| ApiError::Internal)?;
         let (schema_opt, batches) = tokio::time::timeout(app.query_timeout, async move {
-            let mut client = arrow_flight::FlightClient::new(ch);
+            let mut client = flight_ws::traced_flight_client(ch, req_id_str.as_deref());
             flight_ws::collect_flight_batches(&mut client, ticket_bytes).await
         })
         .await
@@ -1967,9 +1981,11 @@ struct ExportQuery {
 /// Ticket-authenticated + Cedar-authorized filtered export (`GET /export?ticket=...&format=csv|parquet|arrow`).
 async fn export_filtered(
     State(app): State<AppState>,
+    request_id: Option<axum::Extension<security::RequestId>>,
     headers: HeaderMap,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    let req_id_str = request_id.map(|axum::Extension(r)| r.as_str().to_owned());
     let t0 = Instant::now();
     let client_key = ClientKey::from_headers(&headers);
     if let RateLimitOutcome::Throttled { retry_after } =
@@ -2030,7 +2046,7 @@ async fn export_filtered(
             let flight_ticket_bytes = authorized
                 .encode_for_flight(None, Vec::new(), sql_scopes)
                 .map_err(|_| ApiError::Internal)?;
-            let mut client = arrow_flight::FlightClient::new(ch);
+            let mut client = flight_ws::traced_flight_client(ch, req_id_str.as_deref());
             let (schema_opt, batches) =
                 flight_ws::collect_flight_batches(&mut client, flight_ticket_bytes)
                     .await
@@ -2163,7 +2179,7 @@ async fn handle_action(
     run_http_action_with_boot(&app, &session_id, action, &signals_json, "", auth_principal)
         .await
         .map_err(|err| {
-            eprintln!("action {path_owned} error: {err:#}");
+            tracing::error!(action = %path_owned, error = %format!("{err:#}"), "TEA action error");
             ApiError::Internal
         })?;
     Ok(StatusCode::NO_CONTENT)
@@ -2280,7 +2296,11 @@ async fn run_http_action_with_boot(
                         )
                     })
                     .await??;
-                println!("[dev-replay] restored session {session_id} ({replay_count} actions)");
+                tracing::info!(
+                    session_id = %session_id,
+                    replay_count,
+                    "restored dev-replay session"
+                );
                 (out.model, HashMap::new(), out.cmds, out.subs)
             } else {
                 let flags_owned = serde_json::json!({
