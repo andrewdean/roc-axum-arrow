@@ -621,6 +621,37 @@
 
     .sql-run-btn:hover { background: #156d2e; }
 
+    .sql-btn-col {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+
+    .sql-explain-btn {
+      appearance: none;
+      border: 1px solid #0969da;
+      background: #ffffff;
+      color: #0969da;
+      border-radius: 6px;
+      padding: 0.4rem 0.9rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .sql-explain-btn:hover { background: #ddf4ff; }
+
+    .sql-explain-btn.active {
+      background: #0969da;
+      color: #ffffff;
+    }
+
+    .filter-btn.history-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.75rem;
+    }
+
     .sql-denied-banner {
       display: flex;
       align-items: center;
@@ -660,7 +691,7 @@
     }
   </style>
 </head>
-<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', sqlText: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
+<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', sqlText: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
   <main class="shell">
     <header class="page-header">
       <div id="app-header">

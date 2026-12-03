@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.1.0`)
+# roc-axum-arrow (`v1.2.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -21,7 +21,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
 3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
 4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
-5. **SQL Workbench (DataFusion Read-Only SQL, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Explain Plan` + `Recent` query history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
 
 ---
 
@@ -84,7 +84,7 @@ Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar
 ## Testing & Benchmarking
 
 ```bash
-# Run all 106 unit & integration tests (72 Roc + 33 Rust host incl. OIDC PKCE + 1 Arrow Flight gRPC)
+# Run all 110 unit & integration tests (76 Roc + 33 Rust host incl. OIDC PKCE + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -111,7 +111,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | `AUDIT_LOG_FILE` | *(unset)* | Optional path for structured JSONL Cedar authorization audit logs |
 | `AUTH_JWT_SECRET` | *(unset)* | Optional HS256/384/512 JWT signing secret (enables fail-closed AuthN & role lock) |
 | `AUTH_JWKS_URL` | *(unset)* | Optional OIDC JWKS URL for RS256/ES256 JWT verification (`AUTH_JWT_ISSUER`, `AUTH_JWT_AUDIENCE`) |
-| `OIDC_ISSUER_URL` | *(unset)* | Enables OIDC Authorization Code + PKCE (`S256`) login (`/login`, `/auth/callback`, `/logout`) via discovery |
+| `OIDC_ISSUER_URL` | *(unset)* | Enables OIDC Authorization Code + PKCE (`S256`) login (`/login`, `/auth/callback`, `/logout`) and auto-discovers `jwks_uri` when `AUTH_JWKS_URL` is unset |
 | `OIDC_CLIENT_ID` | *(unset)* | OIDC client ID (required with `OIDC_ISSUER_URL` & `OIDC_REDIRECT_URI`; optional `OIDC_CLIENT_SECRET`, `OIDC_SCOPES`) |
 | `OIDC_REDIRECT_URI` | *(unset)* | OIDC callback URL (e.g. `https://app.example.com/auth/callback`) |
 | `SESSION_IDLE_TTL_SECS` | `300` | Idle disconnected TEA session eviction timeout |
@@ -124,7 +124,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 106 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 110 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |

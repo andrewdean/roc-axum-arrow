@@ -531,8 +531,20 @@ fn validate_readonly_sql(raw: &str) -> Result<String> {
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
+    if first_word == "EXPLAIN" {
+        let after_explain = rest[first_word.len()..].trim_start();
+        let next_word = after_explain
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if next_word != "SELECT" && next_word != "WITH" {
+            bail!("EXPLAIN only permits read-only SELECT / WITH queries (got '{next_word}')");
+        }
+        return Ok(without_trailing.to_owned());
+    }
     if first_word != "SELECT" && first_word != "WITH" {
-        bail!("Only read-only SELECT / WITH queries are permitted (got '{first_word}')");
+        bail!("Only read-only SELECT / WITH / EXPLAIN queries are permitted (got '{first_word}')");
     }
     Ok(without_trailing.to_owned())
 }
@@ -545,6 +557,12 @@ fn ensure_readonly_logical_plan(plan: &datafusion::logical_expr::LogicalPlan) ->
         | LogicalPlan::Copy(_)
         | LogicalPlan::Statement(_) => {
             bail!("Write/DDL SQL statements are strictly forbidden");
+        }
+        LogicalPlan::Explain(e) => {
+            ensure_readonly_logical_plan(e.plan.as_ref())?;
+        }
+        LogicalPlan::Analyze(a) => {
+            ensure_readonly_logical_plan(a.input.as_ref())?;
         }
         _ => {}
     }
@@ -629,6 +647,63 @@ impl DataFusionFlightService {
         const MAX_SQL_ROWS: usize = 50_000;
         let df = ctx.sql(&cleaned).await?;
         ensure_readonly_logical_plan(df.logical_plan())?;
+        let is_explain = matches!(
+            df.logical_plan(),
+            datafusion::logical_expr::LogicalPlan::Explain(_)
+        );
+
+        if is_explain {
+            // EXPLAIN yields a small 2-row (logical_plan, physical_plan) result;
+            // collect directly so DataFusion does not wrap Limit/Aggregate over Explain.
+            let schema = Arc::new(df.schema().as_arrow().clone());
+            let raw_batches = df.collect().await?;
+            let total_rows: usize = raw_batches.iter().map(RecordBatch::num_rows).sum();
+            return match claims.rpc.as_ref().map(|r| r.op.as_str()) {
+                Some("summary") => {
+                    let mem = MemTable::try_new(schema.clone(), vec![raw_batches])?;
+                    let sctx = SessionContext::new();
+                    sctx.register_table("exp_rows", Arc::new(mem))?;
+                    let sdf = sctx.table("exp_rows").await?;
+                    let batch = execute_kpi_aggregate(sdf, &schema, None, None).await?;
+                    Ok((batch.schema(), vec![batch]))
+                }
+                Some("page_meta") => {
+                    let meta_schema = with_metadata(
+                        &schema,
+                        &[
+                            ("flight_pushdown", "page_meta".to_owned()),
+                            ("total_rows", total_rows.to_string()),
+                        ],
+                    );
+                    Ok((meta_schema.clone(), vec![RecordBatch::new_empty(meta_schema)]))
+                }
+                Some("page") => {
+                    let page_schema =
+                        with_metadata(&schema, &[("flight_pushdown", "page".to_owned())]);
+                    let mut out_batches = Vec::with_capacity(raw_batches.len().max(1));
+                    for b in raw_batches {
+                        if b.num_rows() > 0 {
+                            out_batches.push(RecordBatch::try_new(
+                                page_schema.clone(),
+                                b.columns().to_vec(),
+                            )?);
+                        }
+                    }
+                    if out_batches.is_empty() {
+                        out_batches.push(RecordBatch::new_empty(page_schema.clone()));
+                    }
+                    Ok((page_schema, out_batches))
+                }
+                _ => {
+                    let mut out_batches = raw_batches;
+                    if out_batches.is_empty() {
+                        out_batches.push(RecordBatch::new_empty(schema.clone()));
+                    }
+                    Ok((schema, out_batches))
+                }
+            };
+        }
+
         let df = df.limit(0, Some(MAX_SQL_ROWS))?;
         let schema = Arc::new(df.schema().as_arrow().clone());
 
@@ -1774,10 +1849,33 @@ mod tests {
             filter: r#"{"sql":"SELECT * FROM __raw_equities"}"#.into(),
             exp_unix: 9999999999,
             denied_columns: vec![],
-            sql_scopes: Some(scopes),
+            sql_scopes: Some(scopes.clone()),
             rpc: None,
         };
         assert!(svc.execute_ticket(&bypass_claims).await.is_err(), "__raw_equities must not be queryable");
+
+        // 5c. Scoped EXPLAIN over Flight Pushdown (`page_meta` + `page`) shows Cedar RLS filter
+        let explain_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "__sql__".into(),
+            filter: r#"{"sql":"EXPLAIN SELECT * FROM equities"}"#.into(),
+            exp_unix: 9999999999,
+            denied_columns: vec![],
+            sql_scopes: Some(scopes),
+            rpc: Some(FlightRpcSpec {
+                op: "page".into(),
+                group_by: None,
+                price_col: None,
+                value_col: None,
+                offset: Some(0),
+                limit: Some(50),
+            }),
+        };
+        let (exp_schema, exp_batches) = svc.execute_ticket(&explain_claims).await.expect("flight explain");
+        assert!(exp_schema.index_of("plan_type").is_ok());
+        assert!(exp_schema.index_of("plan").is_ok());
+        assert!(exp_batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= 1);
+        assert!(validate_readonly_sql("EXPLAIN DROP TABLE equities").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

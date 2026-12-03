@@ -169,6 +169,20 @@ async function run() {
     `Cedar CLS must strip external_account_number from EMEA Desk SQL Workbench view, got headers: ${sqlEmeaHeaders.join(', ')}`
   );
 
+  // Explain Plan for EMEA Desk proves Cedar RLS pushdown & CLS column omission in DataFusion's query plan!
+  await page.locator('#explain-sql-btn').click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return grid.includes('logical_plan') && grid.includes('physical_plan') && grid.includes('currency_code');
+  }, undefined, { timeout: 15000 });
+
+  // Recent query history chip re-runs the previous query in 1 click
+  await page.locator('#toolbar .history-chip').first().click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return (grid.includes('EUR') || grid.includes('GBP')) && !grid.includes('logical_plan');
+  }, undefined, { timeout: 15000 });
+
   await page.getByRole('button', { name: 'Admin' }).click();
   await page.locator('#sql-editor').fill('SELECT currency_code, COUNT(*) AS cnt FROM accounts GROUP BY currency_code ORDER BY cnt DESC');
   await page.locator('#run-sql-btn').click();

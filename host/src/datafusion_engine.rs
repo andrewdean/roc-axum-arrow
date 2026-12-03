@@ -265,8 +265,9 @@ impl DataFusionEngine {
 pub const SQL_WORKBENCH_DATASET: &str = "__sql__";
 const MAX_SQL_ROWS: usize = 50_000;
 
-/// Strict read-only SQL validation guard: accepts a single `SELECT` or `WITH` statement
-/// (stripping a single optional trailing semicolon) and rejects empty/multi-statement/DDL/DML text.
+/// Strict read-only SQL validation guard: accepts a single `SELECT`, `WITH`, or
+/// `EXPLAIN SELECT` / `EXPLAIN WITH` statement (stripping a single optional trailing semicolon)
+/// and rejects empty/multi-statement/DDL/DML text.
 pub fn validate_readonly_sql(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -295,8 +296,24 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String> {
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
+    if first_word == "EXPLAIN" {
+        let after_explain = rest[first_word.len()..].trim_start();
+        let next_word = after_explain
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if next_word != "SELECT" && next_word != "WITH" {
+            anyhow::bail!(
+                "EXPLAIN only permits read-only SELECT / WITH queries (got '{next_word}')"
+            );
+        }
+        return Ok(without_trailing.to_owned());
+    }
     if first_word != "SELECT" && first_word != "WITH" {
-        anyhow::bail!("Only read-only SELECT / WITH queries are permitted (got '{first_word}')");
+        anyhow::bail!(
+            "Only read-only SELECT / WITH / EXPLAIN queries are permitted (got '{first_word}')"
+        );
     }
     Ok(without_trailing.to_owned())
 }
@@ -309,6 +326,12 @@ fn ensure_readonly_logical_plan(plan: &datafusion::logical_expr::LogicalPlan) ->
         | LogicalPlan::Copy(_)
         | LogicalPlan::Statement(_) => {
             anyhow::bail!("Write/DDL SQL statements are strictly forbidden");
+        }
+        LogicalPlan::Explain(e) => {
+            ensure_readonly_logical_plan(e.plan.as_ref())?;
+        }
+        LogicalPlan::Analyze(a) => {
+            ensure_readonly_logical_plan(a.input.as_ref())?;
         }
         _ => {}
     }
@@ -406,7 +429,15 @@ impl DataFusionEngine {
             .await?;
         let df = ctx.sql(&cleaned).await?;
         ensure_readonly_logical_plan(df.logical_plan())?;
-        let df = df.limit(0, Some(MAX_SQL_ROWS))?;
+        let is_explain = matches!(
+            df.logical_plan(),
+            datafusion::logical_expr::LogicalPlan::Explain(_)
+        );
+        let df = if is_explain {
+            df
+        } else {
+            df.limit(0, Some(MAX_SQL_ROWS))?
+        };
         let out_schema = Arc::new(df.schema().as_arrow().clone());
         let batches = df.collect().await?;
         Ok((out_schema, batches))
@@ -947,6 +978,36 @@ mod tests {
                 .execute_readonly_sql(&catalog, "SELECT * FROM __raw_accounts", &emea_scopes)
                 .await
                 .is_err()
+        );
+
+        // 3. Read-only EXPLAIN reveals pushed-down Cedar RLS filter & omits CLS column;
+        //    EXPLAIN of write/DDL statements is rejected!
+        assert!(validate_readonly_sql("EXPLAIN DROP TABLE equities").is_err());
+        let (exp_schema, exp_batches) = engine
+            .execute_readonly_sql(&catalog, "EXPLAIN SELECT * FROM accounts", &emea_scopes)
+            .await
+            .expect("readonly explain");
+        assert!(exp_schema.index_of("plan_type").is_ok());
+        assert!(exp_schema.index_of("plan").is_ok());
+        let mut plan_text = String::new();
+        for b in &exp_batches {
+            let col = b
+                .column(exp_schema.index_of("plan").unwrap())
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..b.num_rows() {
+                plan_text.push_str(col.value(i));
+                plan_text.push('\n');
+            }
+        }
+        assert!(
+            plan_text.contains("currency_code"),
+            "EXPLAIN plan must show pushed-down Cedar RLS currency_code filter, got:\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("external_account_number"),
+            "EXPLAIN projection must omit CLS-denied external_account_number"
         );
     }
 }

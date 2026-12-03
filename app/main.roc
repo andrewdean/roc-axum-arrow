@@ -122,7 +122,7 @@ grid_query_spec = |role, active_view, grid_query_raw| {
         }
         SqlWorkbenchView(sw) => {
             dataset: SqlWorkbench.source_file,
-            filter: SqlWorkbench.encode_sql_filter(sw.sql),
+            filter: SqlWorkbench.encode_sql_filter(SqlWorkbench.effective_sql(sw)),
         }
     }
 }
@@ -192,7 +192,7 @@ chart_query_spec = |role, active_view, grid_query_raw| {
         }
         SqlWorkbenchView(sw) => {
             dataset: SqlWorkbench.source_file,
-            filter: SqlWorkbench.encode_sql_filter(sw.sql),
+            filter: SqlWorkbench.encode_sql_filter(SqlWorkbench.effective_sql(sw)),
         }
     }
 }
@@ -768,10 +768,24 @@ update = |model, event| match event {
                 Ok(s) => s.trim()
                 Err(_) => ""
             }
+            want_explain = match WireJson.get_str(signals_json, "explainMode") {
+                Ok("true") => True
+                _ => False
+            }
+            prev_history = match model.active_view {
+                SqlWorkbenchView(sw) => sw.history
+                _ => []
+            }
             if raw_sql.is_empty() {
                 (model, [])
             } else {
-                next_view = SqlWorkbenchView({ preset: Custom, sql: raw_sql })
+                next_history = SqlWorkbench.push_history(prev_history, raw_sql)
+                next_view = SqlWorkbenchView({
+                    preset: Custom,
+                    sql: raw_sql,
+                    explain: want_explain,
+                    history: next_history,
+                })
                 next = {
                     ..model,
                     active_view: next_view,
@@ -916,11 +930,25 @@ apply_filter = |active_view, key, val| match active_view {
             other => Err(UnknownFilter(other))
         }
 
-    SqlWorkbenchView(_) =>
+    SqlWorkbenchView(sw) =>
         match key {
             "sql_preset" => {
                 p = SqlWorkbench.parse_preset(val)?
-                Ok(SqlWorkbenchView({ preset: p, sql: SqlWorkbench.preset_sql(p) }))
+                Ok(SqlWorkbenchView({ ..sw, preset: p, sql: SqlWorkbench.preset_sql(p), explain: False }))
+            }
+            "sql_history" => {
+                idx = match val.trim() {
+                    "0" => 0.U64
+                    "1" => 1.U64
+                    "2" => 2.U64
+                    "3" => 3.U64
+                    "4" => 4.U64
+                    other => return Err(UnknownFilter(other))
+                }
+                match sw.history.get(idx) {
+                    Ok(prev_sql) => Ok(SqlWorkbenchView({ ..sw, preset: Custom, sql: prev_sql, explain: False }))
+                    Err(_) => Err(UnknownFilter(val))
+                }
             }
             other => Err(UnknownFilter(other))
         }
@@ -1236,6 +1264,28 @@ view_toolbar_node = |model| {
                 ]
             } else {
                 run_post = Html.ds_post_action(sid, "run-sql")
+                history_nodes =
+                    if sw.history.is_empty() {
+                        []
+                    } else {
+                        var $chips = [Html.span([Html.class("filter-label")], [Html.text("Recent")])]
+                        var $idx = 0.U64
+                        for h_sql in sw.history {
+                            $chips = $chips.append(
+                                filter_btn(
+                                    sid,
+                                    "sql_history",
+                                    $idx.to_str(),
+                                    SqlWorkbench.history_label(h_sql),
+                                    "history-chip",
+                                    h_sql == sw.sql and !sw.explain,
+                                ),
+                            )
+                            $idx = $idx + 1
+                        }
+                        [Html.div([Html.class("filter-group"), Html.role("group"), Html.aria_label("Recent SQL queries")], $chips)]
+                    }
+                explain_cls = if sw.explain { "sql-explain-btn active" } else { "sql-explain-btn" }
                 [
                     Html.div(
                         [Html.class("sql-workbench-wrap")],
@@ -1244,11 +1294,11 @@ view_toolbar_node = |model| {
                                 [Html.class("filter-group"), Html.role("group"), Html.aria_label("SQL query presets")],
                                 [
                                     Html.span([Html.class("filter-label")], [Html.text("Presets")]),
-                                    filter_btn(sid, "sql_preset", "venue_vwap", "Venue VWAP Join", "", sw.preset == VenueVwap),
-                                    filter_btn(sid, "sql_preset", "top_symbols", "Top Symbols", "", sw.preset == TopSymbols),
-                                    filter_btn(sid, "sql_preset", "account_currencies", "Accounts by Currency", "", sw.preset == AccountCurrencies),
-                                    filter_btn(sid, "sql_preset", "preferred_equities", "Preferred Equities", "", sw.preset == PreferredEquities),
-                                    Html.span([Html.class("sql-tables-hint")], [Html.text("Tables: equities, accounts, trades, venues (read-only SELECT/WITH, max 50k rows)")]),
+                                    filter_btn(sid, "sql_preset", "venue_vwap", "Venue VWAP Join", "", sw.preset == VenueVwap and !sw.explain),
+                                    filter_btn(sid, "sql_preset", "top_symbols", "Top Symbols", "", sw.preset == TopSymbols and !sw.explain),
+                                    filter_btn(sid, "sql_preset", "account_currencies", "Accounts by Currency", "", sw.preset == AccountCurrencies and !sw.explain),
+                                    filter_btn(sid, "sql_preset", "preferred_equities", "Preferred Equities", "", sw.preset == PreferredEquities and !sw.explain),
+                                    Html.span([Html.class("sql-tables-hint")], [Html.text("Tables: equities, accounts, trades, venues (read-only SELECT/WITH/EXPLAIN, Cedar RLS+CLS scoped, ⌘/Ctrl+Enter)")]),
                                 ],
                             ),
                             Html.div(
@@ -1261,21 +1311,37 @@ view_toolbar_node = |model| {
                                             Html.class("sql-editor"),
                                             Html.aria_label("Read-only DataFusion SQL query"),
                                             Html.attr("spellcheck", "false"),
+                                            Html.ds_on("keydown", "if ((evt.metaKey || evt.ctrlKey) && evt.key === 'Enter') { evt.preventDefault(); \$sqlText = evt.target.value; \$explainMode = 'false'; ${run_post} }"),
                                         ],
                                         [Html.text(sw.sql)],
                                     ),
-                                    Html.button(
+                                    Html.div(
+                                        [Html.class("sql-btn-col")],
                                         [
-                                            Html.type_button,
-                                            Html.id("run-sql-btn"),
-                                            Html.class("sql-run-btn"),
-                                            Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; ${run_post}"),
+                                            Html.button(
+                                                [
+                                                    Html.type_button,
+                                                    Html.id("run-sql-btn"),
+                                                    Html.class("sql-run-btn"),
+                                                    Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'false'; ${run_post}"),
+                                                ],
+                                                [Html.text("Run SQL")],
+                                            ),
+                                            Html.button(
+                                                [
+                                                    Html.type_button,
+                                                    Html.id("explain-sql-btn"),
+                                                    Html.class(explain_cls),
+                                                    Html.aria_pressed(sw.explain),
+                                                    Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'true'; ${run_post}"),
+                                                ],
+                                                [Html.text("Explain Plan")],
+                                            ),
                                         ],
-                                        [Html.text("Run SQL")],
                                     ),
                                 ],
                             ),
-                        ],
+                        ].concat(history_nodes),
                     ),
                 ]
             }
@@ -1740,13 +1806,21 @@ expect {
 }
 
 expect {
-    # Cedar-gated SQL Workbench: Admin gets 2 subscriptions (grid + kpi) and Run SQL;
-    # when can_sql_query is False, subscriptions drop to [] and Cedar denial banner renders.
+    # Cedar-gated SQL Workbench: Admin gets 2 subscriptions (grid + kpi), Run SQL, Explain Plan,
+    # and session query history; when can_sql_query is False, subscriptions drop to [].
     (m0, _) = init("{\"session_id\":\"s_sql1\",\"query\":\"view=sql\",\"can_sql_query\":\"true\"}")
-    (m1, _) = update(m0, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT COUNT(*) AS n FROM equities\"}" }))
-    (m2, _) = update(m1, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
+    (m1, _) = update(m0, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT COUNT(*) AS n FROM equities\",\"explainMode\":\"false\"}" }))
+    (m1e, _) = update(m1, Event.HttpAction({ path: "/run-sql", signals_json: "{\"sqlText\":\"SELECT * FROM accounts\",\"explainMode\":\"true\"}" }))
+    (m1h, _) = update(m1e, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"sql_history\",\"filterVal\":\"1\"}" }))
+    (m2, _) = update(m1h, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
+    exp_spec = grid_query_spec(m1e.role, m1e.active_view, m1e.grid_query_raw)
+    hist_spec = grid_query_spec(m1h.role, m1h.active_view, m1h.grid_query_raw)
     subscriptions(m1).len() == 2
         and subscriptions(m2).is_empty()
         and view_toolbar(m1).contains("Run SQL")
+        and view_toolbar(m1).contains("Explain Plan")
+        and view_toolbar(m1).contains("Recent")
+        and exp_spec.filter.contains("EXPLAIN SELECT * FROM accounts")
+        and hist_spec.filter.contains("SELECT COUNT(*) AS n FROM equities")
         and view_toolbar(m2).contains("SQL Workbench Denied by AWS Cedar")
 }

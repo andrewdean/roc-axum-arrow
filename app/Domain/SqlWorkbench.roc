@@ -14,6 +14,8 @@ SqlWorkbench :: {}.{
     State : {
         preset : Preset,
         sql : Str,
+        explain : Bool,
+        history : List(Str),
     }
 
     source_file : Str
@@ -48,6 +50,52 @@ SqlWorkbench :: {}.{
     default_state = {
         preset: VenueVwap,
         sql: preset_sql(VenueVwap),
+        explain: False,
+        history: [],
+    }
+
+    effective_sql : State -> Str
+    effective_sql = |st|
+        if st.explain {
+            trimmed = st.sql.trim()
+            if trimmed.starts_with("EXPLAIN ") or trimmed.starts_with("explain ") {
+                trimmed
+            } else {
+                "EXPLAIN ${trimmed}"
+            }
+        } else {
+            st.sql
+        }
+
+    push_history : List(Str), Str -> List(Str)
+    push_history = |prev, query| {
+        cleaned = query.trim()
+        if cleaned.is_empty() {
+            prev
+        } else {
+            var $next = [cleaned]
+            for item in prev {
+                if item != cleaned and $next.len() < 5 {
+                    $next = $next.append(item)
+                }
+            }
+            $next
+        }
+    }
+
+    history_label : Str -> Str
+    history_label = |sql| {
+        single = sql.trim().replace_each("\n", " ").replace_each("\r", " ")
+        bytes = single.to_utf8()
+        if bytes.len() <= 38 {
+            single
+        } else {
+            prefix = bytes.sublist({ start: 0, len: 35 })
+            match Str.from_utf8(prefix) {
+                Ok(s) => "${s}…"
+                Err(_) => "SQL query"
+            }
+        }
     }
 
     parse_preset : Str -> Try(Preset, [UnknownFilter(Str)])
@@ -111,7 +159,12 @@ SqlWorkbench :: {}.{
     encode_sql_filter = |sql| "{\"sql\":\"${json_escape(sql)}\"}"
 
     summary : State -> Str
-    summary = |st| "SQL Workbench · ${preset_label(st.preset)}"
+    summary = |st|
+        if st.explain {
+            "SQL Workbench · EXPLAIN (${preset_label(st.preset)})"
+        } else {
+            "SQL Workbench · ${preset_label(st.preset)}"
+        }
 }
 
 expect SqlWorkbench.parse_preset("venue_vwap") == Ok(VenueVwap)
@@ -119,3 +172,7 @@ expect SqlWorkbench.parse_preset("top_symbols") == Ok(TopSymbols)
 expect SqlWorkbench.parse_preset("bad") == Err(UnknownFilter("bad"))
 expect SqlWorkbench.encode_sql_filter("SELECT \"a\"\nFROM equities") == "{\"sql\":\"SELECT \\\"a\\\"\\nFROM equities\"}"
 expect SqlWorkbench.default_state.preset == VenueVwap
+expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "SELECT 1", explain: True }) == "EXPLAIN SELECT 1"
+expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "EXPLAIN SELECT 1", explain: True }) == "EXPLAIN SELECT 1"
+expect SqlWorkbench.push_history(["SELECT 1", "SELECT 2"], "SELECT 2") == ["SELECT 2", "SELECT 1"]
+expect SqlWorkbench.push_history(["q1", "q2", "q3", "q4", "q5"], "q6").len() == 5

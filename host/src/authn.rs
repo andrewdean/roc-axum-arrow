@@ -62,7 +62,9 @@ enum AuthMode {
         cookie_name: String,
     },
     Jwks {
-        jwks_url: String,
+        jwks_url: Option<String>,
+        oidc_issuer: Option<String>,
+        discovered_jwks: Arc<RwLock<Option<(Instant, String)>>>,
         http: reqwest::Client,
         cache: Arc<RwLock<Option<(Instant, JwkSet)>>>,
         issuer: Option<String>,
@@ -125,7 +127,9 @@ impl JwtAuthenticator {
                 .context("failed to build HTTP client for AUTH_JWKS_URL")?;
             return Ok(Self {
                 mode: Arc::new(AuthMode::Jwks {
-                    jwks_url: jwks_url.trim().to_owned(),
+                    jwks_url: Some(jwks_url.trim().to_owned()),
+                    oidc_issuer: None,
+                    discovered_jwks: Arc::new(RwLock::new(None)),
                     http,
                     cache: Arc::new(RwLock::new(None)),
                     issuer,
@@ -146,11 +150,59 @@ impl JwtAuthenticator {
             ));
         }
 
+        // Zero-boilerplate OIDC JWKS auto-discovery: if OIDC_ISSUER_URL is set without an
+        // explicit AUTH_JWKS_URL or AUTH_JWT_SECRET, discover `jwks_uri` automatically!
+        if let Ok(oidc_issuer) = std::env::var("OIDC_ISSUER_URL")
+            && !oidc_issuer.trim().is_empty()
+        {
+            let norm_issuer = oidc_issuer.trim().trim_end_matches('/').to_owned();
+            let eff_audience = audience.or_else(|| {
+                std::env::var("OIDC_CLIENT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+            return Self::from_oidc_discovery(
+                norm_issuer.clone(),
+                issuer.or(Some(norm_issuer)),
+                eff_audience,
+                Some(cookie_name),
+            );
+        }
+
         let lock_header_role = std::env::var("AUTH_LOCK_ROLE")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
         Ok(Self {
             mode: Arc::new(AuthMode::Disabled { lock_header_role }),
+        })
+    }
+
+    /// Creates a JWKS authenticator that discovers `jwks_uri` lazily from
+    /// `{oidc_issuer}/.well-known/openid-configuration`.
+    pub fn from_oidc_discovery(
+        oidc_issuer: String,
+        issuer: Option<String>,
+        audience: Option<String>,
+        cookie_name: Option<String>,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .context("failed to build HTTP client for OIDC JWKS discovery")?;
+        Ok(Self {
+            mode: Arc::new(AuthMode::Jwks {
+                jwks_url: None,
+                oidc_issuer: Some(oidc_issuer.trim().trim_end_matches('/').to_owned()),
+                discovered_jwks: Arc::new(RwLock::new(None)),
+                http,
+                cache: Arc::new(RwLock::new(None)),
+                issuer: issuer.filter(|s| !s.trim().is_empty()),
+                audience: audience.filter(|s| !s.trim().is_empty()),
+                cookie_name: cookie_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "auth_token".to_owned()),
+            }),
         })
     }
 
@@ -201,6 +253,8 @@ impl JwtAuthenticator {
             }
             AuthMode::Jwks {
                 jwks_url,
+                oidc_issuer,
+                discovered_jwks,
                 http,
                 cache,
                 issuer,
@@ -216,8 +270,16 @@ impl JwtAuthenticator {
                     | Algorithm::ES384 => header.alg,
                     _ => return Err(StatusCode::UNAUTHORIZED),
                 };
+                let resolved_jwks = resolve_jwks_url(
+                    jwks_url.as_deref(),
+                    oidc_issuer.as_deref(),
+                    http,
+                    discovered_jwks,
+                )
+                .await
+                .ok_or(StatusCode::UNAUTHORIZED)?;
                 let kid = header.kid.as_deref();
-                let jwk = fetch_jwk(jwks_url, http, cache, kid)
+                let jwk = fetch_jwk(&resolved_jwks, http, cache, kid)
                     .await
                     .ok_or(StatusCode::UNAUTHORIZED)?;
                 let decoding_key =
@@ -371,6 +433,36 @@ fn extract_query_role(boot_query: &str) -> String {
     "admin".to_owned()
 }
 
+async fn resolve_jwks_url(
+    explicit_jwks: Option<&str>,
+    oidc_issuer: Option<&str>,
+    http: &reqwest::Client,
+    discovered: &Arc<RwLock<Option<(Instant, String)>>>,
+) -> Option<String> {
+    if let Some(url) = explicit_jwks {
+        return Some(url.to_owned());
+    }
+    let issuer = oidc_issuer?;
+    {
+        let guard = discovered.read().await;
+        if let Some((fetched_at, url)) = guard.as_ref()
+            && fetched_at.elapsed() < JWKS_CACHE_TTL
+        {
+            return Some(url.clone());
+        }
+    }
+    let well_known = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+    let resp = http.get(&well_known).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let doc: OidcEndpoints = resp.json().await.ok()?;
+    let jwks = doc.jwks_uri.filter(|s| !s.trim().is_empty())?;
+    let mut guard = discovered.write().await;
+    *guard = Some((Instant::now(), jwks.clone()));
+    Some(jwks)
+}
+
 async fn fetch_jwk(
     jwks_url: &str,
     http: &reqwest::Client,
@@ -412,7 +504,6 @@ pub struct OidcEndpoints {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub jwks_uri: Option<String>,
     #[serde(default)]
     pub end_session_endpoint: Option<String>,
@@ -1130,6 +1221,33 @@ mod tests {
         assert_eq!(logout_target, format!("{base_url}/endsession"));
         assert!(clear_auth.contains("auth_token=;"));
         assert!(clear_auth.contains("Max-Age=0"));
+
+        // 6. Auto-discovery resolves `jwks_uri` cleanly when advertised
+        let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_addr = jwks_listener.local_addr().unwrap();
+        let jwks_base = format!("http://{jwks_addr}");
+        let jwks_base_c = jwks_base.clone();
+        let jwks_app = Router::new().route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let b = jwks_base_c.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "authorization_endpoint": format!("{b}/authorize"),
+                        "token_endpoint": format!("{b}/token"),
+                        "jwks_uri": format!("{b}/keys"),
+                    }))
+                }
+            }),
+        );
+        let jwks_task = tokio::spawn(async move {
+            let _ = axum::serve(jwks_listener, jwks_app).await;
+        });
+        let http = reqwest::Client::new();
+        let disc_cache = Arc::new(RwLock::new(None));
+        let discovered = resolve_jwks_url(None, Some(&jwks_base), &http, &disc_cache).await;
+        assert_eq!(discovered.as_deref(), Some(format!("{jwks_base}/keys").as_str()));
+        jwks_task.abort();
 
         idp_task.abort();
     }
