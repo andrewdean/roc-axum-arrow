@@ -148,6 +148,7 @@ pub async fn ws_flight_handler(
                     raw_ticket_bytes,
                     claims,
                     authz,
+                    catalog,
                     df_engine,
                     mode.as_deref(),
                     group_by,
@@ -409,6 +410,7 @@ pub async fn bridge_flight_to_ws(
     mut ticket_bytes: Vec<u8>,
     claims: FlightTicketClaims,
     authz: CedarAuthorizer,
+    catalog: DataCatalog,
     df_engine: DataFusionEngine,
     mode: Option<&str>,
     group_by: Option<String>,
@@ -418,7 +420,8 @@ pub async fn bridge_flight_to_ws(
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
     if claims.dataset == SQL_WORKBENCH_DATASET {
-        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        let tables = catalog.sql_logical_tables();
+        let scopes = authz.sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
         ticket_bytes = inject_flight_sql_scopes(&ticket_bytes, &scopes);
     }
     let mut client = FlightClient::new(channel.clone());
@@ -933,7 +936,8 @@ pub async fn serve_datafusion_summary(
     let t0 = Instant::now();
     if claims.dataset == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&claims.filter).unwrap_or_default();
-        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        let tables = catalog.sql_logical_tables();
+        let scopes = authz.sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
         let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
             authz.audit_record_batch().ok()
         } else {
@@ -1049,7 +1053,8 @@ pub async fn serve_catalog_paged(
 
     let paged: Arc<PagedQuery> = if ds == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&flt).unwrap_or_default();
-        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        let tables = catalog.sql_logical_tables();
+        let scopes = authz.sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
         let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
             authz.audit_record_batch().ok()
         } else {
@@ -1275,7 +1280,8 @@ pub async fn serve_catalog_aggregate(
 
     if ds == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&flt).unwrap_or_default();
-        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        let tables = catalog.sql_logical_tables();
+        let scopes = authz.sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
         let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
             authz.audit_record_batch().ok()
         } else {

@@ -386,6 +386,11 @@ async function run() {
 
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
+  const ver = await page.request.get(`${BASE_URL}/api/version`);
+  assert.equal(ver.status(), 200);
+  const verJson = await ver.json();
+  assert.equal(verJson.name, 'roc-axum-arrow');
+  assert.equal(verJson.version, '2.1.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

@@ -358,13 +358,22 @@ impl DataFusionEngine {
         catalog: &DataCatalog,
         scopes: &HashMap<String, SqlTableScope>,
     ) -> Result<()> {
-        for &(alias, source) in SQL_LOGICAL_TABLES {
-            let Some(scope) = scopes.get(alias) else {
-                continue;
-            };
+        let mut entries: Vec<(&String, &SqlTableScope)> = scopes.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        for (alias, scope) in entries {
             if !scope.allowed {
                 continue;
             }
+            let source: &str = if !scope.source.is_empty() {
+                scope.source.as_str()
+            } else if let Some(&(_, default_src)) =
+                SQL_LOGICAL_TABLES.iter().find(|&&(a, _)| a == alias.as_str())
+            {
+                default_src
+            } else {
+                continue;
+            };
             if scope.predicates.is_empty() && scope.denied_columns.is_empty() {
                 let _ = self.register_named_source(ctx, catalog, alias, source).await;
                 continue;
@@ -411,7 +420,7 @@ impl DataFusionEngine {
             }
             let view = ViewTable::try_new(df.into_unoptimized_plan(), None)?;
             let _ = ctx.deregister_table(&raw_name);
-            ctx.register_table(alias, Arc::new(view))?;
+            ctx.register_table(alias.as_str(), Arc::new(view))?;
         }
         Ok(())
     }
@@ -1186,5 +1195,54 @@ mod tests {
             .await
             .expect("introspect emea schema");
         assert!(emea_meta.iter().all(|t| t["name"] != "audit_events"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_dropped_csv_is_queryable_by_admin_and_denied_by_cedar_for_emea() {
+        let dir = std::env::temp_dir().join(format!(
+            "roc-arrow-dyn-sql-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("positions.csv"),
+            "symbol,qty\nAAPL,500\nNVDA,1200\n",
+        )
+        .unwrap();
+
+        let catalog = DataCatalog::new(&dir);
+        let engine = DataFusionEngine::new(&dir);
+        let authz = crate::authz::CedarAuthorizer::load(None).unwrap();
+        let tables = catalog.sql_logical_tables();
+        assert!(tables.iter().any(|(a, s)| a == "positions" && s == "positions.csv"));
+
+        // Admin can immediately query the newly dropped table with zero Rust changes!
+        let admin_scopes = authz.sql_table_scopes_for_tables("admin", "admin", &tables);
+        let (_, batches) = engine
+            .execute_readonly_sql(
+                &catalog,
+                "SELECT symbol, qty FROM positions ORDER BY qty DESC",
+                &admin_scopes,
+                None,
+            )
+            .await
+            .expect("admin dynamic table query");
+        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 2);
+
+        // EMEA Desk fails closed on unknown datasets not explicitly permitted by Cedar!
+        let emea_scopes = authz.sql_table_scopes_for_tables("alice", "emea_desk", &tables);
+        assert!(
+            engine
+                .execute_readonly_sql(&catalog, "SELECT * FROM positions", &emea_scopes, None)
+                .await
+                .is_err(),
+            "EMEA Desk must fail closed on unpermitted dropped CSV"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

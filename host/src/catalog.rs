@@ -669,6 +669,21 @@ impl DataCatalog {
         Ok(out)
     }
 
+    /// Returns `(sql_alias, dataset_source)` pairs for every safe `.parquet` / `.csv` file in
+    /// `data_dir` so DataFusion SQL Workbench & Arrow Flight dynamically discover dropped files.
+    pub fn sql_logical_tables(&self) -> Vec<(String, String)> {
+        match self.list_datasets() {
+            Ok(list) if !list.is_empty() => list
+                .into_iter()
+                .map(|d| (d.alias, d.dataset))
+                .collect(),
+            _ => crate::authz::SQL_LOGICAL_TABLES
+                .iter()
+                .map(|&(a, s)| (a.to_owned(), s.to_owned()))
+                .collect(),
+        }
+    }
+
     pub fn cached_dataset_count(&self) -> usize {
         self.cache.read().map(|g| g.len()).unwrap_or(0)
     }

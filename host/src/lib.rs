@@ -120,6 +120,7 @@ pub(crate) struct AppState {
     pub(crate) use_datafusion_paged: bool,
     pub(crate) live_feed: LiveFeed,
     pub(crate) replay: Option<Arc<ReplayLog>>,
+    pub(crate) started_at: Instant,
 }
 
 impl AppState {
@@ -339,6 +340,7 @@ async fn serve() -> anyhow::Result<()> {
         use_datafusion_paged,
         live_feed: LiveFeed::new(),
         replay,
+        started_at: Instant::now(),
     };
 
     // Background sweeper to evict disconnected, idle sessions and reclaim SSE ring buffers
@@ -403,6 +405,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/audit/recent", get(audit_recent))
+        .route("/api/version", get(api_version))
         .route("/api/datasets", get(api_datasets))
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
@@ -674,12 +677,13 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
             "/healthz": { "get": { "summary": "Kubernetes liveness probe", "responses": { "200": { "description": "Process alive" } } } },
             "/readyz": { "get": { "summary": "Kubernetes readiness probe (Cedar + Arrow Flight gRPC connectivity)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Upstream Arrow Flight unreachable" } } } },
+            "/api/version": { "get": { "summary": "Runtime build version, uptime, and engine metadata", "responses": { "200": { "description": "Version metadata JSON" } } } },
             "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache/latency metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/datasets": { "get": { "summary": "Cedar-authorized dynamic DATA_DIR dataset catalog discovery (Parquet/CSV format, byte size, SQL alias, RLS/CLS metadata)", "responses": { "200": { "description": "Authorized dataset list" }, "401": { "description": "Unauthenticated" } } } },
@@ -707,6 +711,20 @@ async fn openapi_spec() -> impl IntoResponse {
 
 async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// Runtime build version, uptime, and engine metadata (`GET /api/version`).
+async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "name": "roc-axum-arrow",
+        "version": "2.1.0",
+        "uptime_secs": app.started_at.elapsed().as_secs(),
+        "flight_enabled": app.flight_channel.is_some(),
+        "authn_mode": app.authn.mode_label(),
+        "authz_engine": "cedar-4.15",
+        "cedar_policies": app.authz.policy_count(),
+        "query_engine": if app.use_datafusion_paged { "datafusion" } else { "hybrid_datafusion_fast" },
+    }))
 }
 
 /// Kubernetes readiness probe (`GET /readyz`):
@@ -1012,9 +1030,10 @@ async fn api_schema(
     if matches!(decision, crate::authz::AuthzDecision::Deny) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let tables = app.catalog.sql_logical_tables();
     let scopes = app
         .authz
-        .sql_table_scopes(&principal.subject, &principal.role);
+        .sql_table_scopes_for_tables(&principal.subject, &principal.role, &tables);
     let audit_tbl = if app.authz.can_view_audit(&principal.subject, &principal.role) {
         app.authz.audit_record_batch().ok()
     } else {
@@ -1089,9 +1108,10 @@ async fn api_query(
     };
 
     let t0 = Instant::now();
+    let tables = app.catalog.sql_logical_tables();
     let scopes = app
         .authz
-        .sql_table_scopes(&principal.subject, &principal.role);
+        .sql_table_scopes_for_tables(&principal.subject, &principal.role, &tables);
     let sql_lower = cleaned_sql.to_ascii_lowercase();
     let uses_host_virtual =
         sql_lower.contains("audit_events") || sql_lower.contains("information_schema");
@@ -1571,7 +1591,10 @@ async fn export_filtered(
         && filter.to_ascii_lowercase().contains("audit_events");
     let (raw_schema, raw_batches) = if let Some(ch) = (!uses_host_audit_table).then(|| app.flight_channel.clone()).flatten() {
         let flight_ticket_bytes = if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
-            let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
+            let tables = app.catalog.sql_logical_tables();
+        let scopes = app
+            .authz
+            .sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
             flight_ws::inject_flight_sql_scopes(&raw_ticket_bytes, &scopes)
         } else {
             raw_ticket_bytes
@@ -1602,7 +1625,10 @@ async fn export_filtered(
     } else if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
         let sql = datafusion_engine::extract_sql_from_filter(&filter)
             .ok_or(StatusCode::BAD_REQUEST)?;
-        let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
+        let tables = app.catalog.sql_logical_tables();
+        let scopes = app
+            .authz
+            .sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
         let audit_tbl = if app.authz.can_view_audit(&claims.principal, &claims.role) {
             app.authz.audit_record_batch().ok()
         } else {
@@ -2185,6 +2211,7 @@ mod tests {
             use_datafusion_paged: false,
             live_feed: LiveFeed::new(),
             replay: None,
+            started_at: Instant::now(),
         }
     }
 
@@ -2323,8 +2350,9 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.0.0");
+        assert_eq!(spec["info"]["version"], "2.1.0");
         assert!(spec["paths"]["/readyz"].is_object());
+        assert!(spec["paths"]["/api/version"].is_object());
         assert!(spec["paths"]["/api/datasets"].is_object());
         assert!(spec["paths"]["/api/schema"].is_object());
         assert!(spec["paths"]["/api/query"].is_object());

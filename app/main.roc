@@ -512,6 +512,9 @@ model_to_url = |role, active_view| {
             if sw.preset != VenueVwap and sw.preset != Custom {
                 $p = $p.append("sql_preset=${SqlWorkbench.preset_to_str(sw.preset)}")
             }
+            if sw.explain {
+                $p = $p.append("explain=on")
+            }
             $p
         }
     }
@@ -1009,6 +1012,12 @@ apply_filter = |active_view, key, val| match active_view {
                 p = SqlWorkbench.parse_preset(val)?
                 Ok(SqlWorkbenchView({ ..sw, preset: p, sql: SqlWorkbench.preset_sql(p), explain: False }))
             }
+            "explain" =>
+                match val.trim() {
+                    "on" | "true" => Ok(SqlWorkbenchView({ ..sw, explain: True }))
+                    "off" | "false" => Ok(SqlWorkbenchView({ ..sw, explain: False }))
+                    other => Err(UnknownFilter(other))
+                }
             "sql_history" => {
                 idx = match val.trim() {
                     "0" => 0.U64
@@ -2061,4 +2070,12 @@ expect {
         and !html2.contains("row-detail-grid")
         and view_header(m0).contains("commandfor=\"api-guide-popover\"")
         and view_header(m0).contains("popover=\"auto\"")
+}
+
+expect {
+    # SQL Workbench URL deep-link preserves preset & explain=on across hydration and model_to_url
+    (m0, _) = init("{\"session_id\":\"s_sql_url\",\"query\":\"view=sql&sql_preset=top_symbols&explain=on\",\"can_sql_query\":\"true\"}")
+    url = model_to_url(m0.role, m0.active_view)
+    url == "/?view=sql&sql_preset=top_symbols&explain=on"
+        and subscriptions(m0).len() == 2
 }

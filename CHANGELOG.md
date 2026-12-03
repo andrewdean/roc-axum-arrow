@@ -2,6 +2,11 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.1.0] — Zero-Config Dynamic SQL Table Discovery, SQL Explain URL Sync & `/api/version`
+- **Zero-Config Dynamic `DATA_DIR` SQL Table Registration (Embedded + Arrow Flight)**: Dropping any new `.parquet` or `.csv` file into `DATA_DIR` automatically registers it as a Cedar-scoped DataFusion `ViewTable` across Embedded DataFusion, `flight-server`, SQL Workbench, `POST /api/query`, `GET /api/schema`, and `information_schema` — failing closed by default for non-admin roles until permitted by `.cedar` policies, with zero Rust changes and zero restarts.
+- **SQL `Explain Plan` URL Deep-Link Preservation**: `/?view=sql&sql_preset=...&explain=on` hydrates and roundtrips cleanly via pure-Roc `model_to_url` + `Copy Link`.
+- **Runtime Build Info Endpoint (`GET /api/version`)**: Exposes `{ name, version, uptime_secs, flight_enabled, authn_mode, authz_engine, cedar_policies, query_engine }` and bumps OpenAPI to `2.1.0`.
+
 ## [v2.0.0] — Full 3-Island SQL Workbench, Dynamic Catalog Discovery & Production Maturity
 - **Full 3-Island Synchronization across ALL 5 Views**: SQL Workbench now renders `<arrow-kpi>`, `<arrow-chart>` (React 19 with preset specs + `__auto__` column auto-detection for custom SQL), and `<arrow-grid>` over shared HMAC tickets in both Embedded DataFusion and Arrow Flight Pushdown modes (hiding the chart cleanly on `EXPLAIN` or Cedar denial).
 - **Dynamic `DATA_DIR` Catalog Discovery (`GET /api/datasets`)**: Scans `DATA_DIR` for safe `.parquet` / `.csv` files (deduplicating companion Parquet files), maps canonical SQL aliases, and filters strictly by Cedar `Action::"Query"`, exposing RLS predicates, CLS hidden columns, format, and byte size.

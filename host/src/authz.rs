@@ -82,6 +82,8 @@ pub const SQL_LOGICAL_TABLES: &[(&str, &str)] = &[
 /// un-bypassable scoped view for the authenticated principal/role.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SqlTableScope {
+    #[serde(default)]
+    pub source: String,
     pub allowed: bool,
     #[serde(default)]
     pub predicates: Vec<RlsPredicate>,
@@ -600,37 +602,64 @@ impl CedarAuthorizer {
 
     /// Compiles per-table Cedar RLS (`Action::"Query"`) + CLS (`Action::"ViewColumn"`) scopes
     /// for all logical SQL Workbench tables (`equities`, `accounts`, `trades`, `venues`).
+    #[cfg(test)]
     pub fn sql_table_scopes(
         &self,
         principal: &str,
         role: &str,
     ) -> HashMap<String, SqlTableScope> {
-        let mut scopes = HashMap::with_capacity(SQL_LOGICAL_TABLES.len());
-        for &(alias, source) in SQL_LOGICAL_TABLES {
+        let default_tables: Vec<(String, String)> = SQL_LOGICAL_TABLES
+            .iter()
+            .map(|&(a, s)| (a.to_owned(), s.to_owned()))
+            .collect();
+        self.sql_table_scopes_for_tables(principal, role, &default_tables)
+    }
+
+    /// Compiles per-table Cedar RLS + CLS scopes for any dynamically discovered `(alias, source)`
+    /// tables in `DATA_DIR`, failing closed on any table not explicitly permitted by Cedar.
+    pub fn sql_table_scopes_for_tables(
+        &self,
+        principal: &str,
+        role: &str,
+        tables: &[(String, String)],
+    ) -> HashMap<String, SqlTableScope> {
+        let mut scopes = HashMap::with_capacity(tables.len());
+        for (alias, source) in tables {
             let decision =
                 self.authorize_principal(principal, role, AuthzAction::Query, source, false);
             let scope = match decision {
-                AuthzDecision::Deny => SqlTableScope::default(),
+                AuthzDecision::Deny => SqlTableScope {
+                    source: source.clone(),
+                    ..SqlTableScope::default()
+                },
                 AuthzDecision::AllowUnrestricted => match self.denied_columns_partial(principal, role, source) {
                     Some(denied_columns) => SqlTableScope {
+                        source: source.clone(),
                         allowed: true,
                         predicates: Vec::new(),
                         denied_columns,
                     },
-                    None => SqlTableScope::default(),
+                    None => SqlTableScope {
+                        source: source.clone(),
+                        ..SqlTableScope::default()
+                    },
                 },
                 AuthzDecision::AllowWithRls(predicates) => {
                     match self.denied_columns_partial(principal, role, source) {
                         Some(denied_columns) => SqlTableScope {
+                            source: source.clone(),
                             allowed: true,
                             predicates,
                             denied_columns,
                         },
-                        None => SqlTableScope::default(),
+                        None => SqlTableScope {
+                            source: source.clone(),
+                            ..SqlTableScope::default()
+                        },
                     }
                 }
             };
-            scopes.insert(alias.to_owned(), scope);
+            scopes.insert(alias.clone(), scope);
         }
         scopes
     }

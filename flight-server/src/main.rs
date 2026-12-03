@@ -66,6 +66,8 @@ struct FlightRpcSpec {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SqlTableScope {
+    #[serde(default)]
+    source: String,
     allowed: bool,
     #[serde(default)]
     predicates: Vec<Predicate>,
@@ -591,19 +593,28 @@ impl DataFusionFlightService {
             .context("missing 'sql' string in __sql__ filter")?;
         let cleaned = validate_readonly_sql(raw_sql)?;
 
-        for (alias, source) in [
+        let default_tables = [
             ("equities", "equity-000.csv"),
             ("accounts", "account-000.csv"),
             ("trades", "trades-10m.csv"),
             ("venues", "venues-000.csv"),
-        ] {
-            if let Some(scopes) = &claims.sql_scopes {
-                let Some(scope) = scopes.get(alias) else {
-                    continue;
-                };
+        ];
+        if let Some(scopes) = &claims.sql_scopes {
+            let mut entries: Vec<(&String, &SqlTableScope)> = scopes.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (alias, scope) in entries {
                 if !scope.allowed {
                     continue;
                 }
+                let source: &str = if !scope.source.is_empty() {
+                    scope.source.as_str()
+                } else if let Some(&(_, default_src)) =
+                    default_tables.iter().find(|&&(a, _)| a == alias.as_str())
+                {
+                    default_src
+                } else {
+                    continue;
+                };
                 if scope.predicates.is_empty() && scope.denied_columns.is_empty() {
                     let _ = self.register_source(ctx, alias, source).await;
                     continue;
@@ -643,8 +654,10 @@ impl DataFusionFlightService {
                 }
                 let view = ViewTable::try_new(df.into_unoptimized_plan(), None)?;
                 let _ = ctx.deregister_table(&raw_name);
-                ctx.register_table(alias, Arc::new(view))?;
-            } else {
+                ctx.register_table(alias.as_str(), Arc::new(view))?;
+            }
+        } else {
+            for (alias, source) in default_tables {
                 let _ = self.register_source(ctx, alias, source).await;
             }
         }
@@ -1862,6 +1875,7 @@ mod tests {
         scopes.insert(
             "equities".to_owned(),
             SqlTableScope {
+                source: "equity-000.csv".into(),
                 allowed: true,
                 predicates: vec![Predicate {
                     col: "share_class".into(),
