@@ -9,8 +9,7 @@
 /data-explorer
 /app/main
 
-# Generated large datasets
-/trades-10m.csv
+# Generated large datasets (trades-10m.csv tracked with Git LFS)
 /trades-10m.parquet
 
 # Dev hot-reload replay log
