@@ -45,6 +45,7 @@ pub enum AuthzAction {
     Export,
     LiveTape,
     SqlQuery,
+    ViewAudit,
 }
 
 impl AuthzAction {
@@ -54,6 +55,7 @@ impl AuthzAction {
             AuthzAction::Export => "Export",
             AuthzAction::LiveTape => "LiveTape",
             AuthzAction::SqlQuery => "SqlQuery",
+            AuthzAction::ViewAudit => "ViewAudit",
         }
     }
 }
@@ -178,6 +180,21 @@ impl CedarAuthorizer {
 
     pub fn audit_log_path(&self) -> Option<&str> {
         self.audit.path_label()
+    }
+
+    pub fn recent_audit_events(&self, limit: usize) -> Vec<crate::audit::AuditEvent> {
+        self.audit.recent(limit)
+    }
+
+    pub fn audit_record_batch(&self) -> Result<(Arc<Schema>, RecordBatch)> {
+        self.audit.to_record_batch()
+    }
+
+    pub fn can_view_audit(&self, principal: &str, role: &str) -> bool {
+        !matches!(
+            self.authorize_principal(principal, role, AuthzAction::ViewAudit, "__audit__", false),
+            AuthzDecision::Deny
+        )
     }
 
     pub fn policy_count(&self) -> usize {

@@ -1298,8 +1298,17 @@ view_toolbar_node = |model| {
                                     filter_btn(sid, "sql_preset", "top_symbols", "Top Symbols", "", sw.preset == TopSymbols and !sw.explain),
                                     filter_btn(sid, "sql_preset", "account_currencies", "Accounts by Currency", "", sw.preset == AccountCurrencies and !sw.explain),
                                     filter_btn(sid, "sql_preset", "preferred_equities", "Preferred Equities", "", sw.preset == PreferredEquities and !sw.explain),
-                                    Html.span([Html.class("sql-tables-hint")], [Html.text("Tables: equities, accounts, trades, venues (read-only SELECT/WITH/EXPLAIN, Cedar RLS+CLS scoped, ⌘/Ctrl+Enter)")]),
-                                ],
+                                ]
+                                    .concat(
+                                        if model.role == Admin {
+                                            [filter_btn(sid, "sql_preset", "audit_summary", "Cedar Audit Log", "secondary", sw.preset == AuditSummary and !sw.explain)]
+                                        } else {
+                                            []
+                                        },
+                                    )
+                                    .append(
+                                        Html.span([Html.class("sql-tables-hint")], [Html.text("Tables: equities, accounts, trades, venues, audit_events (Admin) · Cedar RLS+CLS scoped · ⌘/Ctrl+Enter")]),
+                                    ),
                             ),
                             Html.div(
                                 [Html.class("sql-editor-row")],

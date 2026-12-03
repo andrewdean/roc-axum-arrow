@@ -120,7 +120,13 @@ pub async fn ws_flight_handler(
         }
     }
 
-    let flight_channel = app.flight_channel.clone();
+    let uses_host_audit_table = claims.dataset == SQL_WORKBENCH_DATASET
+        && claims.filter.to_ascii_lowercase().contains("audit_events");
+    let flight_channel = if uses_host_audit_table {
+        None
+    } else {
+        app.flight_channel.clone()
+    };
     let catalog = app.catalog.clone();
     let df_engine = app.df_engine.clone();
     let authz = app.authz.clone();
@@ -913,7 +919,15 @@ pub async fn serve_datafusion_summary(
     if claims.dataset == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&claims.filter).unwrap_or_default();
         let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
-        match df_engine.summarize_readonly_sql(&catalog, &sql, &scopes).await {
+        let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
+            authz.audit_record_batch().ok()
+        } else {
+            None
+        };
+        match df_engine
+            .summarize_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
+            .await
+        {
             Ok(kpi_batch) => {
                 let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 return send_summary_batch(&mut ws, &kpi_batch, query_ms, "DataFusion · SQL").await;
@@ -1018,7 +1032,15 @@ pub async fn serve_catalog_paged(
     let paged: Arc<PagedQuery> = if ds == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&flt).unwrap_or_default();
         let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
-        match df_engine.execute_readonly_sql(&catalog, &sql, &scopes).await {
+        let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
+            authz.audit_record_batch().ok()
+        } else {
+            None
+        };
+        match df_engine
+            .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
+            .await
+        {
             Ok((schema, batches)) => Arc::new(PagedQuery::from_batches(schema, batches)),
             Err(err) => {
                 let err_json = serde_json::json!({

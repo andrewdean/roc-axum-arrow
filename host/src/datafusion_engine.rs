@@ -416,17 +416,22 @@ impl DataFusionEngine {
 
     /// Executes a validated read-only SQL query across the logical catalog tables
     /// (`equities`, `accounts`, `trades`, `venues`), each scoped via Cedar RLS + CLS views,
-    /// capped at `MAX_SQL_ROWS`.
+    /// plus an optional Admin-only `audit_events` virtual table, capped at `MAX_SQL_ROWS`.
     pub async fn execute_readonly_sql(
         &self,
         catalog: &DataCatalog,
         raw_sql: &str,
         scopes: &HashMap<String, SqlTableScope>,
+        audit_table: Option<(Arc<Schema>, RecordBatch)>,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let cleaned = validate_readonly_sql(raw_sql)?;
         let ctx = self.new_context();
         self.register_sql_catalog_scoped(&ctx, catalog, scopes)
             .await?;
+        if let Some((audit_schema, audit_batch)) = audit_table {
+            let mem = MemTable::try_new(audit_schema, vec![vec![audit_batch]])?;
+            ctx.register_table("audit_events", Arc::new(mem))?;
+        }
         let df = ctx.sql(&cleaned).await?;
         ensure_readonly_logical_plan(df.logical_plan())?;
         let is_explain = matches!(
@@ -449,8 +454,11 @@ impl DataFusionEngine {
         catalog: &DataCatalog,
         raw_sql: &str,
         scopes: &HashMap<String, SqlTableScope>,
+        audit_table: Option<(Arc<Schema>, RecordBatch)>,
     ) -> Result<RecordBatch> {
-        let (schema, batches) = self.execute_readonly_sql(catalog, raw_sql, scopes).await?;
+        let (schema, batches) = self
+            .execute_readonly_sql(catalog, raw_sql, scopes, audit_table)
+            .await?;
         self.summarize_batches(schema, batches, None, None).await
     }
 }
@@ -925,6 +933,7 @@ mod tests {
                 &catalog,
                 "SELECT share_class, COUNT(*) AS cnt FROM equities GROUP BY share_class ORDER BY cnt DESC",
                 &admin_scopes,
+                None,
             )
             .await
             .expect("readonly sql");
@@ -936,7 +945,7 @@ mod tests {
         // 2. EMEA Desk: scoped SQL views enforce BOTH Cedar RLS (EUR/GBP only) AND CLS (no external_account_number)!
         let emea_scopes = authz.sql_table_scopes("alice", "emea_desk");
         let (acct_schema, acct_batches) = engine
-            .execute_readonly_sql(&catalog, "SELECT * FROM accounts", &emea_scopes)
+            .execute_readonly_sql(&catalog, "SELECT * FROM accounts", &emea_scopes, None)
             .await
             .expect("emea accounts sql");
         assert!(
@@ -969,13 +978,14 @@ mod tests {
                     &catalog,
                     "SELECT external_account_number FROM accounts",
                     &emea_scopes,
+                    None,
                 )
                 .await
                 .is_err()
         );
         assert!(
             engine
-                .execute_readonly_sql(&catalog, "SELECT * FROM __raw_accounts", &emea_scopes)
+                .execute_readonly_sql(&catalog, "SELECT * FROM __raw_accounts", &emea_scopes, None)
                 .await
                 .is_err()
         );
@@ -984,7 +994,7 @@ mod tests {
         //    EXPLAIN of write/DDL statements is rejected!
         assert!(validate_readonly_sql("EXPLAIN DROP TABLE equities").is_err());
         let (exp_schema, exp_batches) = engine
-            .execute_readonly_sql(&catalog, "EXPLAIN SELECT * FROM accounts", &emea_scopes)
+            .execute_readonly_sql(&catalog, "EXPLAIN SELECT * FROM accounts", &emea_scopes, None)
             .await
             .expect("readonly explain");
         assert!(exp_schema.index_of("plan_type").is_ok());
@@ -1008,6 +1018,29 @@ mod tests {
         assert!(
             !plan_text.contains("external_account_number"),
             "EXPLAIN projection must omit CLS-denied external_account_number"
+        );
+
+        // 4. Admin-only `audit_events` virtual SQL table works when registered & fails when omitted
+        let _ = authz.authorize_principal("bob", "iex_trader", crate::authz::AuthzAction::Export, "trades-10m.csv", true);
+        assert!(authz.can_view_audit("admin", "admin"));
+        assert!(!authz.can_view_audit("alice", "emea_desk"));
+        let audit_tbl = authz.audit_record_batch().ok();
+        let (aud_schema, aud_batches) = engine
+            .execute_readonly_sql(
+                &catalog,
+                "SELECT role, action, decision FROM audit_events",
+                &admin_scopes,
+                audit_tbl,
+            )
+            .await
+            .expect("admin audit_events sql");
+        assert!(aud_schema.index_of("decision").is_ok());
+        assert_eq!(aud_batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert!(
+            engine
+                .execute_readonly_sql(&catalog, "SELECT * FROM audit_events", &emea_scopes, None)
+                .await
+                .is_err()
         );
     }
 }

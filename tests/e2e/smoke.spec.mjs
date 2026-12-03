@@ -192,6 +192,21 @@ async function run() {
     return grid.includes('USD') && grid.includes('EUR') && kpi.includes('Matched Rows');
   }, undefined, { timeout: 15000 });
 
+  // Admin-only `Cedar Audit Log` SQL preset queries live in-memory `audit_events` virtual table!
+  await page.getByRole('button', { name: 'Cedar Audit Log' }).click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return grid.includes('allow_rls') || grid.includes('allow') || grid.includes('deny');
+  }, undefined, { timeout: 15000 });
+
+  // 7c. Cedar-gated `/audit/recent` JSON endpoint: 200 OK for Admin, 403 Forbidden for EMEA Desk
+  const auditAdmin = await page.request.get(`${BASE_URL}/audit/recent?role=admin&limit=20`);
+  assert.equal(auditAdmin.status(), 200);
+  const auditJson = await auditAdmin.json();
+  assert.ok(Array.isArray(auditJson.events) && auditJson.events.length > 0, 'expected non-empty recent Cedar audit events');
+  const auditEmea = await page.request.get(`${BASE_URL}/audit/recent?role=emea_desk`);
+  assert.equal(auditEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /audit/recent');
+
   // 8. Health & Metrics endpoints (JSON + Prometheus exposition format)
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);

@@ -267,8 +267,9 @@ async fn serve() -> anyhow::Result<()> {
 
     let flight_channel = match std::env::var("FLIGHT_ADDR") {
         Ok(addr) if !addr.trim().is_empty() => {
-            println!("Connecting to Arrow Flight server at {addr}");
-            Some(Channel::from_shared(addr)?.connect().await?)
+            let trimmed = addr.trim();
+            let ch = connect_flight_channel(trimmed).await?;
+            Some(ch)
         }
         _ => {
             println!(
@@ -385,6 +386,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
+        .route("/audit/recent", get(audit_recent))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
@@ -408,6 +410,66 @@ async fn serve() -> anyhow::Result<()> {
     };
     println!("[shutdown] drained server cleanly ({dropped} Roc TEA sessions released)");
     Ok(())
+}
+
+async fn connect_flight_channel(addr: &str) -> anyhow::Result<Channel> {
+    use anyhow::Context as _;
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+    let mut ep = Endpoint::from_shared(addr.to_owned())?;
+    let ca_path = std::env::var("FLIGHT_TLS_CA_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let domain_override = std::env::var("FLIGHT_TLS_DOMAIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let client_cert = std::env::var("FLIGHT_TLS_CLIENT_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let client_key = std::env::var("FLIGHT_TLS_CLIENT_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let wants_tls = addr.starts_with("https://")
+        || ca_path.is_some()
+        || client_cert.is_some()
+        || client_key.is_some();
+
+    if wants_tls {
+        let mut tls = ClientTlsConfig::new();
+        if let Some(ca) = &ca_path {
+            let pem = std::fs::read(ca)
+                .with_context(|| format!("failed to read FLIGHT_TLS_CA_CERT={ca}"))?;
+            tls = tls.ca_certificate(Certificate::from_pem(pem));
+        } else {
+            tls = tls.with_webpki_roots();
+        }
+        if let Some(domain) = &domain_override {
+            tls = tls.domain_name(domain.clone());
+        }
+        let mtls = match (&client_cert, &client_key) {
+            (Some(cert_p), Some(key_p)) => {
+                let cert_pem = std::fs::read(cert_p)
+                    .with_context(|| format!("failed to read FLIGHT_TLS_CLIENT_CERT={cert_p}"))?;
+                let key_pem = std::fs::read(key_p)
+                    .with_context(|| format!("failed to read FLIGHT_TLS_CLIENT_KEY={key_p}"))?;
+                tls = tls.identity(Identity::from_pem(cert_pem, key_pem));
+                true
+            }
+            (None, None) => false,
+            _ => anyhow::bail!(
+                "both FLIGHT_TLS_CLIENT_CERT and FLIGHT_TLS_CLIENT_KEY must be set for mTLS"
+            ),
+        };
+        ep = ep.tls_config(tls)?;
+        println!(
+            "Connecting to Arrow Flight server at {addr} ({})",
+            if mtls { "mTLS" } else { "TLS" }
+        );
+    } else {
+        println!("Connecting to Arrow Flight server at {addr}");
+    }
+    Ok(ep.connect().await?)
 }
 
 async fn shutdown_signal() {
@@ -696,6 +758,38 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
 }
 
 #[derive(serde::Deserialize)]
+struct AuditRecentQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Cedar-authorized (`Action::"ViewAudit"`) recent audit log JSON endpoint (`GET /audit/recent?limit=100`).
+async fn audit_recent(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    Query(q): Query<AuditRecentQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query_str = raw_query.unwrap_or_default();
+    let principal = app.authn.authenticate(&headers, &query_str).await?;
+    let decision = app.authz.authorize_principal(
+        &principal.subject,
+        &principal.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let limit = q.limit.unwrap_or(100);
+    Ok(Json(serde_json::json!({
+        "stats": app.authz.audit_stats(),
+        "events": app.authz.recent_audit_events(limit),
+    })))
+}
+
+#[derive(serde::Deserialize)]
 struct ExportQuery {
     ticket: String,
     #[serde(default)]
@@ -757,7 +851,9 @@ async fn export_filtered(
         .unwrap_or("export")
         .to_owned();
 
-    let (raw_schema, raw_batches) = if let Some(ch) = app.flight_channel.clone() {
+    let uses_host_audit_table = dataset == datafusion_engine::SQL_WORKBENCH_DATASET
+        && filter.to_ascii_lowercase().contains("audit_events");
+    let (raw_schema, raw_batches) = if let Some(ch) = (!uses_host_audit_table).then(|| app.flight_channel.clone()).flatten() {
         let flight_ticket_bytes = if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
             let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
             flight_ws::inject_flight_sql_scopes(&raw_ticket_bytes, &scopes)
@@ -791,8 +887,13 @@ async fn export_filtered(
         let sql = datafusion_engine::extract_sql_from_filter(&filter)
             .ok_or(StatusCode::BAD_REQUEST)?;
         let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
+        let audit_tbl = if app.authz.can_view_audit(&claims.principal, &claims.role) {
+            app.authz.audit_record_batch().ok()
+        } else {
+            None
+        };
         app.df_engine
-            .execute_readonly_sql(&catalog, &sql, &scopes)
+            .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl)
             .await
             .map_err(|_| StatusCode::BAD_REQUEST)?
     } else {

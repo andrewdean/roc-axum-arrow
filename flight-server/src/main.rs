@@ -1600,9 +1600,48 @@ async fn main() -> Result<()> {
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into());
 
     let svc = DataFusionFlightService::new(&data_dir);
-    println!("[flight-server] Apache DataFusion Arrow Flight gRPC listening on grpc://{bind_addr} (DATA_DIR={data_dir})");
+    let tls_cert = std::env::var("FLIGHT_TLS_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tls_key = std::env::var("FLIGHT_TLS_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tls_client_ca = std::env::var("FLIGHT_TLS_CLIENT_CA")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
-    Server::builder()
+    let mut builder = Server::builder();
+    match (tls_cert, tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+            let cert_pem = std::fs::read(&cert_path)
+                .with_context(|| format!("failed to read FLIGHT_TLS_CERT={cert_path}"))?;
+            let key_pem = std::fs::read(&key_path)
+                .with_context(|| format!("failed to read FLIGHT_TLS_KEY={key_path}"))?;
+            let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem));
+            let mtls = if let Some(ca_path) = tls_client_ca {
+                let ca_pem = std::fs::read(&ca_path)
+                    .with_context(|| format!("failed to read FLIGHT_TLS_CLIENT_CA={ca_path}"))?;
+                tls = tls.client_ca_root(Certificate::from_pem(ca_pem));
+                true
+            } else {
+                false
+            };
+            builder = builder.tls_config(tls)?;
+            println!(
+                "[flight-server] Apache DataFusion Arrow Flight gRPC listening on grpcs://{bind_addr} ({}, DATA_DIR={data_dir})",
+                if mtls { "mTLS" } else { "TLS" }
+            );
+        }
+        (None, None) => {
+            println!(
+                "[flight-server] Apache DataFusion Arrow Flight gRPC listening on grpc://{bind_addr} (DATA_DIR={data_dir})"
+            );
+        }
+        _ => bail!("both FLIGHT_TLS_CERT and FLIGHT_TLS_KEY must be set to enable TLS"),
+    }
+
+    builder
         .add_service(FlightServiceServer::new(svc))
         .serve_with_shutdown(bind_addr, shutdown_signal())
         .await?;

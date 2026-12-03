@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.2.0`)
+# roc-axum-arrow (`v1.3.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -21,7 +21,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
 3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
 4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
-5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Explain Plan` + `Recent` query history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + Admin-only live `audit_events` virtual table / `Cedar Audit Log` preset + `Explain Plan` + `Recent` query history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
 
 ---
 
@@ -31,7 +31,7 @@ Policies live in [policies/authz.cedar](policies/authz.cedar) (override via `CED
 
 | Role | Datasets & Row-Level Security (RLS) | Column-Level Security (CLS) | Actions |
 | :--- | :--- | :--- | :--- |
-| **`admin`** | Unrestricted across all tables | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery` |
+| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`) |
 | **`emea_desk`** | Equities (`voting_rights == true`), Accounts (`EUR`/`GBP`), Trades (`NYSE`/`BATS`), Venues | Hides `external_account_number` on `accounts` (grid, export, and SQL Workbench views) | `Query`, `Export`, `SqlQuery` (scoped RLS+CLS views); **`LiveTape` denied (`403`)** |
 | **`iex_trader`** | Equities (all), Accounts (`USD`), Trades (`IEX`), Venues | Hides `fee_bps`, `lit_market` on `trades` & `venues` | `Query`, `LiveTape`; **`Export` on trades & `SqlQuery` denied (`403`)** |
 
@@ -84,7 +84,7 @@ Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar
 ## Testing & Benchmarking
 
 ```bash
-# Run all 110 unit & integration tests (76 Roc + 33 Rust host incl. OIDC PKCE + 1 Arrow Flight gRPC)
+# Run all 111 unit & integration tests (77 Roc + 33 Rust host incl. OIDC PKCE & audit SQL + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -102,8 +102,10 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | :--- | :--- | :--- |
 | `BIND_ADDR` | `127.0.0.1:3000` | HTTP/SSE/WebSocket listen address (`data-explorer`) |
 | `DATA_DIR` | `.` | Directory containing `.parquet` / `.csv` datasets |
-| `FLIGHT_ADDR` | *(unset)* | Optional Arrow Flight gRPC server URL (e.g. `http://127.0.0.1:8815`) |
+| `FLIGHT_ADDR` | *(unset)* | Optional Arrow Flight gRPC server URL (`http://...` or `https://...` for TLS/mTLS) |
 | `FLIGHT_BIND_ADDR` | `127.0.0.1:8815` | gRPC listen address (`flight-server`) |
+| `FLIGHT_TLS_CERT` / `FLIGHT_TLS_KEY` | *(unset)* | PEM server cert & private key for `flight-server` TLS (optional `FLIGHT_TLS_CLIENT_CA` enables **mTLS**) |
+| `FLIGHT_TLS_CA_CERT` / `FLIGHT_TLS_DOMAIN` | *(unset)* | Custom PEM CA & optional SNI domain for `data-explorer` → `flight-server` TLS (optional `FLIGHT_TLS_CLIENT_CERT` + `FLIGHT_TLS_CLIENT_KEY` for **mTLS**) |
 | `TICKET_SECRET` | `dev-only-secret` | HMAC-SHA256 signing key (required non-default when `APP_ENV=production`) |
 | `APP_ENV` | `development` | Set to `production` to enforce non-default `TICKET_SECRET` |
 | `ALLOWED_ORIGIN` | *(matches `Host`)* | Optional comma-separated allowed `Origin` values for CSRF/CSWSH guard |
@@ -124,7 +126,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 110 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 111 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |
