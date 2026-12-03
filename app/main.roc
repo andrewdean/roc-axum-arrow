@@ -1061,6 +1061,49 @@ view_header_node = |model| {
         [Html.text(theme_label(model.theme))],
     )
 
+    api_guide_btn = Html.button(
+        [
+            Html.type_button,
+            Html.id("api-guide-btn"),
+            Html.class("role-btn"),
+            Html.attr("commandfor", "api-guide-popover"),
+            Html.attr("command", "toggle-popover"),
+            Html.attr("title", "Open API, Governance & Keyboard Quick Reference"),
+        ],
+        [Html.text("API & Ops")],
+    )
+
+    api_guide_popover = Html.div(
+        [Html.id("api-guide-popover"), Html.class("ops-popover"), Html.attr("popover", "auto")],
+        [
+            Html.div([Html.class("ops-popover-head")], [
+                Html.strong([], [Html.text("API, Governance & Shortcuts")]),
+                Html.span([Html.class("ops-role-chip")], [Html.text("Role: ${Auth.role_label(model.role)}")]),
+            ]),
+            Html.div([Html.class("ops-popover-section")], [
+                Html.div([Html.class("ops-popover-label")], [Html.text("Observability & OpenAPI 3.1")]),
+                Html.div([Html.class("ops-link-row")], [
+                    Html.a([Html.href("/openapi.json"), Html.attr("target", "_blank")], [Html.text("OpenAPI 3.1")]),
+                    Html.a([Html.href("/metrics/prometheus"), Html.attr("target", "_blank")], [Html.text("Prometheus")]),
+                    Html.a([Html.href("/readyz"), Html.attr("target", "_blank")], [Html.text("Readiness")]),
+                    Html.a([Html.href("/api/schema?role=${Auth.role_to_str(model.role)}"), Html.attr("target", "_blank")], [Html.text("Schema API")]),
+                ]),
+            ]),
+            Html.div([Html.class("ops-popover-section")], [
+                Html.div([Html.class("ops-popover-label")], [Html.text("REST SQL & Cedar Admin Endpoints")]),
+                Html.div([Html.class("ops-code-list")], [
+                    Html.code([], [Html.text("POST /api/query?format=json|ndjson|csv|parquet|arrow")]),
+                    Html.code([], [Html.text("GET  /api/cedar/policies   · POST /api/cedar/reload")]),
+                    Html.code([], [Html.text("POST /api/cedar/check      · POST /api/cedar/validate")]),
+                    Html.code([], [Html.text("GET  /audit/recent?limit=100")]),
+                ]),
+            ]),
+            Html.div([Html.class("ops-popover-foot")], [
+                Html.text("SQL Workbench: ⌘/Ctrl+Enter executes · Esc closes this panel"),
+            ]),
+        ],
+    )
+
     Html.div(
         [Html.id("app-header"), Html.attr("data-theme", theme_to_str(model.theme))],
         [
@@ -1092,8 +1135,9 @@ view_header_node = |model| {
                         role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
                         Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
                     ]
-                }).append(theme_btn),
+                }).append(theme_btn).append(api_guide_btn),
             ),
+            api_guide_popover,
         ],
     )
 }
@@ -2006,4 +2050,6 @@ expect {
         and html1.contains("PREFERRED")
         and html1.contains("Copy Link")
         and !html2.contains("row-detail-grid")
+        and view_header(m0).contains("commandfor=\"api-guide-popover\"")
+        and view_header(m0).contains("popover=\"auto\"")
 }

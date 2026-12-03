@@ -232,6 +232,13 @@ impl CedarAuthorizer {
         self.inner.read().map(|g| g.reload_count).unwrap_or(0)
     }
 
+    pub fn policy_source_text(&self) -> String {
+        self.inner
+            .read()
+            .map(|g| g.last_src.clone())
+            .unwrap_or_default()
+    }
+
     /// Checks whether the backing `.cedar` policy file changed on disk and atomically
     /// hot-reloads it. On syntax/IO errors, logs a warning and retains the last valid
     /// policy set so authorization stays fail-safe and uninterrupted.

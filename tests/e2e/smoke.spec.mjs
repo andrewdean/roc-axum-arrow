@@ -296,6 +296,35 @@ async function run() {
   });
   assert.equal(valDenied.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/validate');
 
+  // Admin-only Cedar policy inspection (`GET /api/cedar/policies`) & reload (`POST /api/cedar/reload`)
+  const polAdmin = await page.request.get(`${BASE_URL}/api/cedar/policies?role=admin`);
+  assert.equal(polAdmin.status(), 200);
+  const polJson = await polAdmin.json();
+  assert.ok(polJson.policy_count >= 9 && (polJson.policy_text || '').includes('Action::"SqlQuery"'));
+  const polEmea = await page.request.get(`${BASE_URL}/api/cedar/policies?role=emea_desk`);
+  assert.equal(polEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/policies');
+
+  const relAdmin = await page.request.post(`${BASE_URL}/api/cedar/reload?role=admin`);
+  assert.equal(relAdmin.status(), 200);
+  const relJson = await relAdmin.json();
+  assert.ok(relJson.policy_count >= 9);
+  const relEmea = await page.request.post(`${BASE_URL}/api/cedar/reload?role=emea_desk`);
+  assert.equal(relEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/reload');
+
+  // Verify pure-Roc zero-JS API & Ops popover toggles open & closed cleanly
+  await page.locator('#api-guide-btn').click();
+  await page.waitForFunction(
+    () => document.querySelector('#api-guide-popover')?.matches(':popover-open') === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () => document.querySelector('#api-guide-popover')?.matches(':popover-open') === false,
+    undefined,
+    { timeout: 5000 },
+  );
+
   // Verify SQL Workbench Copy cURL button and KPI Export Arrow link render cleanly
   assert.ok(await page.locator('#copy-sql-curl-btn').isVisible(), 'expected Copy cURL button in SQL Workbench');
   assert.ok(
@@ -321,12 +350,18 @@ async function run() {
     return hdr?.getAttribute('data-theme') === 'dark';
   }, undefined, { timeout: 5000 });
 
-  // 8b. HTTP Security Headers, OpenAPI 3.1, Health/Readiness & Metrics
-  const openapiRes = await page.request.get(`${BASE_URL}/openapi.json`);
+  // 8b. HTTP Security Headers, Gzip Compression, OpenAPI 3.1, Health/Readiness & Metrics
+  const openapiRes = await page.request.get(`${BASE_URL}/openapi.json`, {
+    headers: { 'Accept-Encoding': 'gzip' },
+  });
   assert.equal(openapiRes.status(), 200);
+  assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapi = await openapiRes.json();
   assert.equal(openapi.openapi, '3.1.0');
-  assert.ok(openapi.paths['/api/schema'] && openapi.paths['/readyz'], 'expected core paths in /openapi.json');
+  assert.ok(
+    openapi.paths['/api/schema'] && openapi.paths['/readyz'] && openapi.paths['/api/cedar/policies'] && openapi.paths['/api/cedar/reload'],
+    'expected core paths in /openapi.json',
+  );
   const homeRes = await page.request.get(`${BASE_URL}/`);
   assert.equal(homeRes.status(), 200);
   const h = homeRes.headers();

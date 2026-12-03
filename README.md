@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.8.0`)
+# roc-axum-arrow (`v1.9.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -31,7 +31,7 @@ Policies live in [policies/authz.cedar](policies/authz.cedar) (override via `CED
 
 | Role | Datasets & Row-Level Security (RLS) | Column-Level Security (CLS) | Actions |
 | :--- | :--- | :--- | :--- |
-| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/check`, `/api/cedar/validate`) |
+| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/{policies,check,validate,reload}`) |
 | **`emea_desk`** | Equities (`voting_rights == true`), Accounts (`EUR`/`GBP`), Trades (`NYSE`/`BATS`), Venues | Hides `external_account_number` on `accounts` (grid, export, and SQL Workbench views) | `Query`, `Export`, `SqlQuery` (scoped RLS+CLS views); **`LiveTape` denied (`403`)** |
 | **`iex_trader`** | Equities (all), Accounts (`USD`), Trades (`IEX`), Venues | Hides `fee_bps`, `lit_market` on `trades` & `venues` | `Query`, `LiveTape`; **`Export` on trades & `SqlQuery` denied (`403`)** |
 
@@ -79,7 +79,7 @@ docker compose up --build
 ```
 Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar`, JSONL audit trail (`AUDIT_LOG_FILE`), `/readyz` health checks, OpenAPI 3.1 (`/openapi.json`), and Prometheus `/metrics/prometheus`.
 
-For Kubernetes (non-root, read-only rootfs, `/healthz` + `/readyz` probes, live-reloading Cedar `ConfigMap`, Prometheus annotations):
+For Kubernetes (non-root, read-only rootfs, zero-trust `NetworkPolicy`, `PodDisruptionBudget`, `/healthz` + `/readyz` probes, live-reloading Cedar `ConfigMap`, Prometheus annotations):
 ```bash
 kubectl apply -k deploy/k8s/
 ```

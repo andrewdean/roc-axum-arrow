@@ -1,0 +1,55 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flight-server-only-from-data-explorer
+  labels:
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  podSelector:
+    matchLabels:
+      app: flight-server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: data-explorer
+      ports:
+        - protocol: TCP
+          port: 8815
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-explorer-ingress-egress
+  labels:
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  podSelector:
+    matchLabels:
+      app: data-explorer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: flight-server
+      ports:
+        - protocol: TCP
+          port: 8815
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: TCP
+          port: 443

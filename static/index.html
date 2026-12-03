@@ -753,6 +753,91 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .ops-popover {
+      margin: auto;
+      padding: 1rem 1.15rem;
+      max-width: 520px;
+      width: calc(100vw - 2rem);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+    }
+
+    .ops-popover::backdrop {
+      background: rgba(0, 0, 0, 0.28);
+    }
+
+    .ops-popover-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+      font-size: 0.95rem;
+    }
+
+    .ops-role-chip {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .ops-popover-section {
+      margin-bottom: 0.75rem;
+    }
+
+    .ops-popover-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .ops-link-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+
+    .ops-link-row a {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--accent);
+      text-decoration: none;
+      padding: 0.25rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .ops-code-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+    }
+
+    .ops-code-list code {
+      font-size: 0.76rem;
+      padding: 0.22rem 0.45rem;
+      border-radius: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    .ops-popover-foot {
+      font-size: 0.76rem;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 0.5rem;
+    }
   </style>
 </head>
 <body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', selectedRowFields: '', sqlText: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
@@ -828,6 +913,16 @@
         body: '{}',
       }).catch(() => {});
     });
+
+    // Zero-CDN progressive fallback when native Invoker Commands (`commandfor`) are absent.
+    if (!('commandForElement' in HTMLButtonElement.prototype)) {
+      document.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('button[commandfor][command="toggle-popover"]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('commandfor'));
+        if (target && typeof target.togglePopover === 'function') target.togglePopover();
+      });
+    }
   </script>
 </body>
 </html>

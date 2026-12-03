@@ -27,7 +27,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, Query, RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         Html as AxumHtml, IntoResponse, Redirect,
@@ -54,7 +54,7 @@ use std::{
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use tonic::transport::Channel;
-use tower_http::services::ServeDir;
+use tower_http::{compression::CompressionLayer, services::ServeDir};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -405,13 +405,17 @@ async fn serve() -> anyhow::Result<()> {
         .route("/audit/recent", get(audit_recent))
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
+        .route("/api/cedar/policies", get(api_cedar_policies))
         .route("/api/cedar/check", post(api_cedar_check))
         .route("/api/cedar/validate", post(api_cedar_validate))
+        .route("/api/cedar/reload", post(api_cedar_reload))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
         .route("/ws/flight", get(flight_ws::ws_flight_handler))
         .fallback_service(ServeDir::new("static"))
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .layer(CompressionLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             security,
             security_headers_middleware,
@@ -669,7 +673,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "1.8.0",
+            "version": "1.9.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -679,8 +683,10 @@ fn build_openapi_spec() -> serde_json::Value {
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/validate": { "post": { "summary": "Admin-only AWS Cedar policy syntax validator & role permissions preview matrix (Action::ViewAudit)", "responses": { "200": { "description": "Candidate policy valid + preview matrix" }, "400": { "description": "Syntax error in candidate Cedar policy" }, "403": { "description": "Denied by Cedar" } } } },
+            "/api/cedar/reload": { "post": { "summary": "Admin-only immediate AWS Cedar policy file reload & SSE capability fanout (Action::ViewAudit)", "responses": { "200": { "description": "Reload outcome and active policy count" }, "403": { "description": "Denied by Cedar" } } } },
             "/audit/recent": { "get": { "summary": "Recent Cedar authorization decisions from live ring buffer (Action::ViewAudit)", "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100, "maximum": 1000 } }], "responses": { "200": { "description": "Audit events JSON" }, "403": { "description": "Denied by Cedar" } } } },
             "/export": { "get": { "summary": "Ticket-authenticated + Cedar-authorized CSV, Zstd Parquet, or Arrow IPC stream export", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "parquet", "arrow"] } }], "responses": { "200": { "description": "Exported CSV/Parquet/Arrow IPC bytes" }, "401": { "description": "Invalid/expired HMAC ticket" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/ws/flight": { "get": { "summary": "Pre-upgrade HMAC + Cedar authenticated Binary Arrow IPC WebSocket (mode=paged|aggregate|summary|stream)", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "mode", "in": "query", "schema": { "type": "string", "enum": ["paged", "aggregate", "summary", "stream"] } }, { "name": "live", "in": "query", "schema": { "type": "boolean" } }], "responses": { "101": { "description": "WebSocket upgraded" }, "401": { "description": "Invalid/expired ticket" }, "403": { "description": "Origin or Cedar policy denied" } } } },
@@ -1361,6 +1367,76 @@ async fn api_cedar_validate(
         "preview": preview,
     }))
     .into_response())
+}
+
+/// Admin-only read-only inspection of the active AWS Cedar policy set (`GET /api/cedar/policies`).
+async fn api_cedar_policies(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query_str = raw_query.unwrap_or_default();
+    let caller = app.authn.authenticate(&headers, &query_str).await?;
+    let gate = app.authz.authorize_principal(
+        &caller.subject,
+        &caller.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(serde_json::json!({
+        "source": app.authz.source_label(),
+        "policy_count": app.authz.policy_count(),
+        "reload_count": app.authz.reload_count(),
+        "policy_text": app.authz.policy_source_text(),
+    })))
+}
+
+/// Admin-only immediate AWS Cedar policy hot-reload trigger (`POST /api/cedar/reload`).
+/// Immediately checks the backing `.cedar` file and pushes `/sync-caps` to all active SSE sessions.
+async fn api_cedar_reload(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let query_str = raw_query.unwrap_or_default();
+    let caller = app.authn.authenticate(&headers, &query_str).await?;
+    let gate = app.authz.authorize_principal(
+        &caller.subject,
+        &caller.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let reloaded = app.authz.reload_if_changed();
+    let mut notified_sessions = 0usize;
+    if reloaded {
+        let active_ids: Vec<String> = app.sessions.read().await.keys().cloned().collect();
+        for sid in active_ids {
+            if run_http_action_with_boot(&app, &sid, "/sync-caps", "{}", "", None)
+                .await
+                .is_ok()
+            {
+                notified_sessions += 1;
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "reloaded": reloaded,
+        "source": app.authz.source_label(),
+        "policy_count": app.authz.policy_count(),
+        "reload_count": app.authz.reload_count(),
+        "notified_sessions": notified_sessions,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -2188,11 +2264,13 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "1.8.0");
+        assert_eq!(spec["info"]["version"], "1.9.0");
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/schema"].is_object());
         assert!(spec["paths"]["/api/query"].is_object());
+        assert!(spec["paths"]["/api/cedar/policies"].is_object());
         assert!(spec["paths"]["/api/cedar/validate"].is_object());
+        assert!(spec["paths"]["/api/cedar/reload"].is_object());
         assert!(spec["paths"]["/audit/recent"].is_object());
         assert!(spec["paths"]["/ws/flight"].is_object());
     }

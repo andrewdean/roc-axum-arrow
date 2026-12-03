@@ -1,0 +1,23 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: data-explorer-pdb
+  labels:
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: data-explorer
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: flight-server-pdb
+  labels:
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: flight-server

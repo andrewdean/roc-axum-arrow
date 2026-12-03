@@ -4,3 +4,5 @@ resources:
   - cedar-configmap.yaml
   - flight-server.yaml
   - data-explorer.yaml
+  - network-policy.yaml
+  - pdb.yaml
