@@ -8,6 +8,8 @@
 
 use crate::audit::{AuditLogger, AuditPredicate, AuditStats};
 use anyhow::{Context, Result};
+use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use cedar_policy::{
     Authorizer, Context as CedarContext, Decision, Effect, Entities, Entity, EntityId,
     EntityTypeName, EntityUid, PolicySet, Request, RestrictedExpression,
@@ -397,6 +399,108 @@ impl CedarAuthorizer {
         }
     }
 
+    /// Evaluates Cedar Column-Level Security (`Action::"ViewColumn"`, `resource is Column`)
+    /// for a single `(principal, role, dataset, column)` tuple.
+    pub fn can_view_column(
+        &self,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+        column: &str,
+    ) -> bool {
+        let _ = self.reload_if_changed();
+        let policy_set = match self.inner.read() {
+            Ok(g) => g.policy_set.clone(),
+            Err(_) => return false,
+        };
+        let norm_role = Self::normalize_role(role);
+        let eff_principal = if principal.trim().is_empty() {
+            norm_role.as_str()
+        } else {
+            principal.trim()
+        };
+        let Ok((request, entities)) =
+            build_column_request(eff_principal, &norm_role, dataset, column)
+        else {
+            return false;
+        };
+        let authorizer = Authorizer::new();
+        authorizer.is_authorized(&request, &policy_set, &entities).decision() == Decision::Allow
+    }
+
+    /// Returns the list of columns denied by Cedar CLS (`Action::"ViewColumn"`) from `columns`.
+    pub fn denied_columns(
+        &self,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+        columns: &[&str],
+    ) -> Vec<String> {
+        columns
+            .iter()
+            .filter(|&&c| !self.can_view_column(principal, role, dataset, c))
+            .map(|&c| c.to_owned())
+            .collect()
+    }
+
+    /// Evaluates Cedar CLS against a known set of dataset columns to produce a human-readable
+    /// UI badge summary (e.g. `"CLS: fee_bps, lit_market hidden"` or `""` if none).
+    #[allow(dead_code)]
+    pub fn cls_badge_for(
+        &self,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+        columns: &[&str],
+    ) -> String {
+        let denied = self.denied_columns(principal, role, dataset, columns);
+        if denied.is_empty() {
+            String::new()
+        } else {
+            format!("CLS: {} hidden", denied.join(", "))
+        }
+    }
+
+    /// Projects an Arrow `Schema` against Cedar Column-Level Security (`Action::"ViewColumn"`).
+    /// Returns `(projected_schema, Some(keep_indices))` when at least one column is denied, or
+    /// `(schema.clone(), None)` when all columns are visible (zero overhead).
+    pub fn project_schema_cls(
+        &self,
+        schema: &Arc<Schema>,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+    ) -> (Arc<Schema>, Option<Vec<usize>>) {
+        let mut keep = Vec::with_capacity(schema.fields().len());
+        let mut any_denied = false;
+        for (i, field) in schema.fields().iter().enumerate() {
+            if self.can_view_column(principal, role, dataset, field.name()) {
+                keep.push(i);
+            } else {
+                any_denied = true;
+            }
+        }
+        if !any_denied {
+            return (schema.clone(), None);
+        }
+        if let Ok(proj) = schema.project(&keep) {
+            (Arc::new(proj), Some(keep))
+        } else {
+            (schema.clone(), None)
+        }
+    }
+
+    /// Zero-copy projects a `RecordBatch` to the allowed column indices (or clones if unrestricted).
+    pub fn project_batch_cls(
+        batch: &RecordBatch,
+        keep: Option<&[usize]>,
+    ) -> Result<RecordBatch> {
+        match keep {
+            Some(indices) => Ok(batch.project(indices)?),
+            None => Ok(batch.clone()),
+        }
+    }
+
     /// Authorizes `(role, action, dataset)` via Cedar and injects any required RLS
     /// predicates into `filter_json` before HMAC ticket signing (fail-closed on `Deny`).
     #[allow(dead_code)]
@@ -476,6 +580,57 @@ fn build_partial_request(
         user_uid,
         action_uid,
         row_uid,
+        CedarContext::empty(),
+        None,
+    )?;
+    Ok((request, entities))
+}
+
+fn build_column_request(
+    principal: &str,
+    role: &str,
+    dataset: &str,
+    column: &str,
+) -> Result<(Request, Entities)> {
+    let role_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Role")?,
+        EntityId::from_str(role)?,
+    );
+    let user_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("User")?,
+        EntityId::from_str(principal)?,
+    );
+    let action_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Action")?,
+        EntityId::from_str("ViewColumn")?,
+    );
+    let col_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Column")?,
+        EntityId::from_str(&format!("{dataset}:{column}"))?,
+    );
+
+    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
+    let user_entity = Entity::new(
+        user_uid.clone(),
+        HashMap::new(),
+        HashSet::from([role_uid]),
+    )?;
+    let mut col_attrs: HashMap<String, RestrictedExpression> = HashMap::new();
+    col_attrs.insert(
+        "dataset".to_owned(),
+        RestrictedExpression::new_string(dataset.to_owned()),
+    );
+    col_attrs.insert(
+        "column".to_owned(),
+        RestrictedExpression::new_string(column.to_owned()),
+    );
+    let col_entity = Entity::new(col_uid.clone(), col_attrs, HashSet::new())?;
+
+    let entities = Entities::from_entities([role_entity, user_entity, col_entity], None)?;
+    let request = Request::new(
+        user_uid,
+        action_uid,
+        col_uid,
         CedarContext::empty(),
         None,
     )?;
@@ -845,5 +1000,31 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
         assert_eq!(authz.reload_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cedar_cls_strips_sensitive_columns_by_role_and_dataset() {
+        let authz = CedarAuthorizer::load(None).expect("load embedded cedar policies");
+        let acct_cols = [
+            "account_id",
+            "currency_code",
+            "external_account_number",
+        ];
+        assert!(authz.denied_columns("admin", "admin", "account-000.csv", &acct_cols).is_empty());
+        assert_eq!(
+            authz.denied_columns("alice", "emea_desk", "account-000.csv", &acct_cols),
+            vec!["external_account_number".to_owned()]
+        );
+
+        let venue_cols = ["trade_id", "symbol", "venue", "price", "fee_bps", "lit_market"];
+        assert!(authz.denied_columns("admin", "admin", "trades-10m.csv", &venue_cols).is_empty());
+        assert_eq!(
+            authz.denied_columns("bob", "iex_trader", "trades-10m.csv", &venue_cols),
+            vec!["fee_bps".to_owned(), "lit_market".to_owned()]
+        );
+        assert_eq!(
+            authz.cls_badge_for("bob", "iex_trader", "trades-10m.csv", &venue_cols),
+            "CLS: fee_bps, lit_market hidden"
+        );
     }
 }

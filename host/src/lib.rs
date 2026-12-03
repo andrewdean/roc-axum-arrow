@@ -60,6 +60,7 @@ const SSE_CHANNEL_CAPACITY: usize = 16;
 const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 300;
 const TICKET_PLACEHOLDER: &str = "__FLIGHT_TICKET__";
 const CAN_EXPORT_PLACEHOLDER: &str = "__CAN_EXPORT__";
+const CLS_HIDDEN_PLACEHOLDER: &str = "__CLS_HIDDEN__";
 const LIVE_TAPE_DATASET: &str = "trades-10m.csv";
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -330,13 +331,18 @@ async fn serve() -> anyhow::Result<()> {
 
     // Live Cedar policy hot-reload watcher: checks `.cedar` mtime/length every 500 ms and
     // pushes updated capabilities + fresh tickets to all open SSE tabs with zero restart.
+    // Tracks `reload_count()` so even reloads triggered on a request thread still fan out SSE updates.
     let cedar_watch_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_seen_reload = cedar_watch_state.authz.reload_count();
         loop {
             ticker.tick().await;
-            if cedar_watch_state.authz.reload_if_changed() {
+            let _ = cedar_watch_state.authz.reload_if_changed();
+            let curr_reload = cedar_watch_state.authz.reload_count();
+            if curr_reload != last_seen_reload {
+                last_seen_reload = curr_reload;
                 let active_ids: Vec<String> = cedar_watch_state
                     .sessions
                     .read()
@@ -364,6 +370,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/index.html", get(serve_index))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
@@ -429,7 +436,94 @@ async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
-async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
+async fn render_prometheus_text(app: &AppState) -> String {
+    let _ = app.authz.reload_if_changed();
+    let active_sessions = app.sessions.read().await.len();
+    let cached_datasets = app.catalog.cached_dataset_count();
+    let (query_cache_entries, query_cache_hits, query_cache_misses) =
+        app.catalog.query_cache_stats();
+    let live_subscribers = app.live_feed.active_subscriber_count();
+    let audit = app.authz.audit_stats();
+    let flight_enabled = usize::from(app.flight_channel.is_some());
+
+    format!(
+        concat!(
+            "# HELP roc_arrow_active_sessions Active isolated TEA browser sessions.\n",
+            "# TYPE roc_arrow_active_sessions gauge\n",
+            "roc_arrow_active_sessions {active_sessions}\n",
+            "# HELP roc_arrow_cached_datasets Datasets cached in DataCatalog.\n",
+            "# TYPE roc_arrow_cached_datasets gauge\n",
+            "roc_arrow_cached_datasets {cached_datasets}\n",
+            "# HELP roc_arrow_query_cache_entries Current entries in bounded QueryCache.\n",
+            "# TYPE roc_arrow_query_cache_entries gauge\n",
+            "roc_arrow_query_cache_entries {query_cache_entries}\n",
+            "# HELP roc_arrow_query_cache_hits_total Total QueryCache hits.\n",
+            "# TYPE roc_arrow_query_cache_hits_total counter\n",
+            "roc_arrow_query_cache_hits_total {query_cache_hits}\n",
+            "# HELP roc_arrow_query_cache_misses_total Total QueryCache misses.\n",
+            "# TYPE roc_arrow_query_cache_misses_total counter\n",
+            "roc_arrow_query_cache_misses_total {query_cache_misses}\n",
+            "# HELP roc_arrow_live_subscribers Active live CDC subscribers.\n",
+            "# TYPE roc_arrow_live_subscribers gauge\n",
+            "roc_arrow_live_subscribers {live_subscribers}\n",
+            "# HELP roc_arrow_cedar_policies Active AWS Cedar authorization policies.\n",
+            "# TYPE roc_arrow_cedar_policies gauge\n",
+            "roc_arrow_cedar_policies {cedar_policies}\n",
+            "# HELP roc_arrow_cedar_reloads_total Successful Cedar live policy hot-reloads.\n",
+            "# TYPE roc_arrow_cedar_reloads_total counter\n",
+            "roc_arrow_cedar_reloads_total {cedar_reloads}\n",
+            "# HELP roc_arrow_audit_decisions_total Cedar authorization decisions by outcome.\n",
+            "# TYPE roc_arrow_audit_decisions_total counter\n",
+            "roc_arrow_audit_decisions_total{{decision=\"allow\"}} {allow}\n",
+            "roc_arrow_audit_decisions_total{{decision=\"allow_rls\"}} {allow_rls}\n",
+            "roc_arrow_audit_decisions_total{{decision=\"deny\"}} {deny}\n",
+            "# HELP roc_arrow_flight_enabled Whether external Arrow Flight gRPC (FLIGHT_ADDR) is active.\n",
+            "# TYPE roc_arrow_flight_enabled gauge\n",
+            "roc_arrow_flight_enabled {flight_enabled}\n",
+        ),
+        active_sessions = active_sessions,
+        cached_datasets = cached_datasets,
+        query_cache_entries = query_cache_entries,
+        query_cache_hits = query_cache_hits,
+        query_cache_misses = query_cache_misses,
+        live_subscribers = live_subscribers,
+        cedar_policies = app.authz.policy_count(),
+        cedar_reloads = app.authz.reload_count(),
+        allow = audit.allow_total,
+        allow_rls = audit.allow_rls_total,
+        deny = audit.deny_total,
+        flight_enabled = flight_enabled,
+    )
+}
+
+async fn metrics_prometheus(State(app): State<AppState>) -> impl IntoResponse {
+    let body = render_prometheus_text(&app).await;
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let wants_prom = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/plain") || a.contains("openmetrics"));
+    if wants_prom {
+        let body = render_prometheus_text(&app).await;
+        return (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response();
+    }
+
     let _ = app.authz.reload_if_changed();
     let active_sessions = app.sessions.read().await.len();
     let cached_datasets = app.catalog.cached_dataset_count();
@@ -456,6 +550,7 @@ async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
         "audit_deny_total": audit_stats.deny_total,
         "audit_log_file": app.authz.audit_log_path(),
     }))
+    .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -509,7 +604,7 @@ async fn export_filtered(
         .unwrap_or("export")
         .to_owned();
 
-    let (bytes, content_type, filename) = if let Some(ch) = app.flight_channel.clone() {
+    let (raw_schema, raw_batches) = if let Some(ch) = app.flight_channel.clone() {
         let mut client = arrow_flight::FlightClient::new(ch);
         let mut stream = client
             .do_get(arrow_flight::Ticket::new(raw_ticket_bytes))
@@ -524,68 +619,59 @@ async fn export_filtered(
             if schema_opt.is_none() {
                 schema_opt = Some(b.schema());
             }
-            batches.push(b);
+            if b.num_rows() > 0 {
+                batches.push(b);
+            }
+        }
+        if schema_opt.is_none() {
+            schema_opt = stream.schema().cloned();
         }
         let schema = schema_opt.ok_or(StatusCode::NO_CONTENT)?;
-        if format == "parquet" {
-            let data = DataCatalog::export_batches_to_parquet(schema, &batches)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (
-                data,
-                "application/vnd.apache.parquet",
-                format!("{stem}-filtered.parquet"),
-            )
-        } else {
-            let data = DataCatalog::export_batches_to_csv(&batches)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (
-                data,
-                "text/csv; charset=utf-8",
-                format!("{stem}-filtered.csv"),
-            )
-        }
-    } else if datafusion_engine::filter_has_join(&filter) {
-        let (schema, batches) = app
-            .df_engine
+        (schema, batches)
+    } else {
+        app.df_engine
             .query_batches(&catalog, &dataset, &filter)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if format == "parquet" {
-            let data = DataCatalog::export_batches_to_parquet(schema, &batches)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (
-                data,
-                "application/vnd.apache.parquet",
-                format!("{stem}-filtered.parquet"),
-            )
-        } else {
-            let data = DataCatalog::export_batches_to_csv(&batches)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (
-                data,
-                "text/csv; charset=utf-8",
-                format!("{stem}-filtered.csv"),
-            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+
+    // Enforce AWS Cedar Column-Level Security (CLS) before serializing CSV or Parquet bytes!
+    let (schema, cls_keep) = app.authz.project_schema_cls(
+        &raw_schema,
+        &claims.principal,
+        &claims.role,
+        &claims.dataset,
+    );
+    let mut batches: Vec<arrow_array::RecordBatch> = Vec::with_capacity(raw_batches.len());
+    let mut exported_rows = 0usize;
+    const MAX_EXPORT_ROWS: usize = 500_000;
+    for b in &raw_batches {
+        if exported_rows >= MAX_EXPORT_ROWS {
+            break;
         }
-    } else if format == "parquet" {
-        let data = tokio::task::spawn_blocking(move || {
-            catalog.export_filtered_parquet(&dataset, &filter)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let remaining = MAX_EXPORT_ROWS - exported_rows;
+        let sliced = if b.num_rows() > remaining {
+            b.slice(0, remaining)
+        } else {
+            b.clone()
+        };
+        exported_rows += sliced.num_rows();
+        let proj = CedarAuthorizer::project_batch_cls(&sliced, cls_keep.as_deref())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        batches.push(proj);
+    }
+
+    let (bytes, content_type, filename) = if format == "parquet" {
+        let data = DataCatalog::export_batches_to_parquet(schema, &batches)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (
             data,
             "application/vnd.apache.parquet",
             format!("{stem}-filtered.parquet"),
         )
     } else {
-        let data = tokio::task::spawn_blocking(move || {
-            catalog.export_filtered_csv(&dataset, &filter)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let data = DataCatalog::export_batches_to_csv(&batches)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (
             data,
             "text/csv; charset=utf-8",
@@ -842,7 +928,28 @@ fn reconcile_subscriptions(
 
     let mut seen_ids = HashSet::with_capacity(subs.len());
     let mut step_tickets: HashMap<(String, String), String> = HashMap::new();
+    let mut dataset_cls_hidden: HashMap<String, String> = HashMap::new();
     let mut patched = 0usize;
+
+    // Pre-extract schema-agnostic candidate column lists from `col-config="..."` on grid islands
+    // so Cedar CLS hidden-column lists stay 100% policy-driven with zero hardcoded schemas.
+    for sub in &subs {
+        let HostSub::Island {
+            dataset,
+            html_template,
+            ..
+        } = sub;
+        if let Some(cols) = extract_col_config_keys(html_template) {
+            let col_refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+            let denied = app.authz.denied_columns(
+                &tea.principal,
+                &tea.role,
+                dataset,
+                &col_refs,
+            );
+            dataset_cls_hidden.insert(dataset.clone(), denied.join(", "));
+        }
+    }
 
     for sub in subs {
         let HostSub::Island {
@@ -869,10 +976,14 @@ fn reconcile_subscriptions(
             .authz
             .capabilities_for_principal(&tea.principal, &tea.role, &dataset);
         let can_export_str = if caps.can_export { "true" } else { "false" };
+        let cls_hidden_str = dataset_cls_hidden
+            .get(&dataset)
+            .map(String::as_str)
+            .unwrap_or("");
 
         seen_ids.insert(id.clone());
         let fingerprint = format!(
-            "{}\0{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}",
+            "{}\0{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}\0{cls_hidden_str}",
             tea.principal, tea.role, caps.can_export, caps.can_live_tape
         );
 
@@ -905,7 +1016,8 @@ fn reconcile_subscriptions(
 
         let mut html = html_template
             .replace(TICKET_PLACEHOLDER, &ticket)
-            .replace(CAN_EXPORT_PLACEHOLDER, can_export_str);
+            .replace(CAN_EXPORT_PLACEHOLDER, can_export_str)
+            .replace(CLS_HIDDEN_PLACEHOLDER, cls_hidden_str);
         if !caps.can_live_tape {
             html = html.replace(r#"live="true""#, r#"live="false""#);
         }
@@ -974,6 +1086,27 @@ async fn execute_cmds(
             }
         }
     }
+}
+
+/// Extracts top-level JSON keys from an HTML-escaped `col-config="..."` attribute
+/// (preserving display order) so Cedar CLS evaluates exact view columns generically.
+fn extract_col_config_keys(html_template: &str) -> Option<Vec<String>> {
+    let marker = "col-config=\"";
+    let start = html_template.find(marker)? + marker.len();
+    let rest = &html_template[start..];
+    let end = rest.find('"')?;
+    let escaped = &rest[..end];
+    let unescaped = escaped
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'");
+    let obj = serde_json::from_str::<serde_json::Value>(&unescaped).ok()?;
+    let map = obj.as_object()?;
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    Some(keys)
 }
 
 fn inject_json_str_field(raw_json: &str, key: &str, val: &str) -> String {
@@ -1165,5 +1298,15 @@ mod tests {
         assert!(!map.contains_key("idle-disc"));
         assert!(map.contains_key("idle-conn"));
         assert!(map.contains_key("active-disc"));
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_exposes_standard_text_format() {
+        let app = test_state();
+        let text = render_prometheus_text(&app).await;
+        assert!(text.contains("# TYPE roc_arrow_active_sessions gauge"));
+        assert!(text.contains("# TYPE roc_arrow_cedar_policies gauge"));
+        assert!(text.contains("roc_arrow_audit_decisions_total{decision=\"deny\"}"));
+        assert!(text.contains("roc_arrow_flight_enabled 0"));
     }
 }

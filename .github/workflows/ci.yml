@@ -56,3 +56,10 @@ jobs:
             sleep 0.5
           done
           BASE_URL=http://127.0.0.1:3031 node tests/e2e/smoke.spec.mjs
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate multi-stage non-root Docker build
+        run: docker build --tag roc-axum-arrow:ci .

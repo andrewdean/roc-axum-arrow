@@ -1,6 +1,6 @@
 use crate::{
     AppState,
-    authz::AuthzAction,
+    authz::{AuthzAction, CedarAuthorizer},
     catalog::{DataCatalog, PagedQuery},
     datafusion_engine::{DataFusionEngine, filter_has_join},
     live_feed::LiveFeed,
@@ -119,6 +119,7 @@ pub async fn ws_flight_handler(
     let flight_channel = app.flight_channel.clone();
     let catalog = app.catalog.clone();
     let df_engine = app.df_engine.clone();
+    let authz = app.authz.clone();
     let use_df_paged = app.use_datafusion_paged;
     let live_feed = app.live_feed.clone();
     let mode = q.mode;
@@ -133,6 +134,8 @@ pub async fn ws_flight_handler(
                     socket,
                     ch,
                     raw_ticket_bytes,
+                    claims,
+                    authz,
                     df_engine,
                     mode.as_deref(),
                     group_by,
@@ -147,6 +150,7 @@ pub async fn ws_flight_handler(
                     serve_catalog_paged(
                         socket,
                         claims,
+                        authz,
                         catalog,
                         df_engine,
                         use_df_paged,
@@ -172,7 +176,7 @@ pub async fn ws_flight_handler(
                     serve_datafusion_summary(socket, claims, catalog, df_engine, price_col, value_col)
                         .await
                 }
-                _ => stream_catalog_flight(socket, claims, catalog).await,
+                _ => stream_catalog_flight(socket, claims, authz, catalog).await,
             },
         };
         if let Err(err) = res {
@@ -339,14 +343,32 @@ async fn handle_flight_pushdown_page_msg(
     }
 }
 
+fn inject_flight_denied_columns(ticket_bytes: &[u8], denied: &[String]) -> Vec<u8> {
+    if denied.is_empty() {
+        return ticket_bytes.to_vec();
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(ticket_bytes) else {
+        return ticket_bytes.to_vec();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("denied_columns".to_owned(), serde_json::json!(denied));
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            return encoded;
+        }
+    }
+    ticket_bytes.to_vec()
+}
+
 /// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
-/// supporting pushdown RPC across all four modes (`paged`, `aggregate`, `summary`, `stream`)
-/// plus live CDC streaming (`live=true`) with automatic fallback for generic Flight servers.
+/// supporting pushdown RPC across all four modes (`paged`, `aggregate`, `summary`, `stream`),
+/// Cedar Column-Level Security (CLS) projection, and live CDC streaming (`live=true`).
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
     channel: Channel,
     ticket_bytes: Vec<u8>,
+    claims: FlightTicketClaims,
+    authz: CedarAuthorizer,
     df_engine: DataFusionEngine,
     mode: Option<&str>,
     group_by: Option<String>,
@@ -376,7 +398,7 @@ pub async fn bridge_flight_to_ws(
                 schema_opt = stream.schema().cloned();
             }
             let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-            let Some(schema) = schema_opt else {
+            let Some(raw_schema) = schema_opt else {
                 let ready_json = format!(
                     r#"{{"type":"ready","totalRows":0,"queryMs":{query_ms:.2},"live":false}}"#
                 );
@@ -384,11 +406,32 @@ pub async fn bridge_flight_to_ws(
                 return Ok(());
             };
 
-            let is_pushdown = schema
+            let is_pushdown = raw_schema
                 .metadata()
                 .get("flight_pushdown")
                 .map(String::as_str)
                 == Some("page_meta");
+
+            // Authoritative Cedar Column-Level Security (CLS): compute denied columns from raw
+            // schema so flight-server strips them before gRPC transfer AND host enforces locally.
+            let col_names: Vec<&str> = raw_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            let denied_cols = authz.denied_columns(
+                &claims.principal,
+                &claims.role,
+                &claims.dataset,
+                &col_names,
+            );
+            let (schema, cls_keep) = authz.project_schema_cls(
+                &raw_schema,
+                &claims.principal,
+                &claims.role,
+                &claims.dataset,
+            );
+            let cls_ticket_bytes = inject_flight_denied_columns(&ticket_bytes, &denied_cols);
 
             let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
             let schema_bytes = std::mem::take(writer.get_mut());
@@ -403,15 +446,17 @@ pub async fn bridge_flight_to_ws(
             }
 
             if is_pushdown {
-                let total_rows: usize = schema
+                let total_rows: usize = raw_schema
                     .metadata()
                     .get("total_rows")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
 
                 let mut live_stream = if live {
-                    let cdc_ticket =
-                        inject_flight_rpc(&ticket_bytes, serde_json::json!({ "op": "live_cdc" }));
+                    let cdc_ticket = inject_flight_rpc(
+                        &cls_ticket_bytes,
+                        serde_json::json!({ "op": "live_cdc" }),
+                    );
                     let mut live_client = FlightClient::new(channel.clone());
                     live_client.do_get(Ticket::new(cdc_ticket)).await.ok()
                 } else {
@@ -431,7 +476,7 @@ pub async fn bridge_flight_to_ws(
                             ws_msg = ws.recv() => {
                                 let Some(Ok(msg)) = ws_msg else { break; };
                                 if handle_flight_pushdown_page_msg(
-                                    &mut ws, &mut client, &ticket_bytes, &schema, total_rows, &mut writer, msg
+                                    &mut ws, &mut client, &cls_ticket_bytes, &schema, total_rows, &mut writer, msg
                                 ).await? {
                                     break;
                                 }
@@ -460,7 +505,7 @@ pub async fn bridge_flight_to_ws(
                         if handle_flight_pushdown_page_msg(
                             &mut ws,
                             &mut client,
-                            &ticket_bytes,
+                            &cls_ticket_bytes,
                             &schema,
                             total_rows,
                             &mut writer,
@@ -475,8 +520,12 @@ pub async fn bridge_flight_to_ws(
                 return Ok(());
             }
 
-            // Generic third-party Flight server fallback: serve pages from collected batches.
-            let paged = Arc::new(PagedQuery::from_batches(schema.clone(), batches));
+            // Generic third-party Flight server fallback: project batches via Cedar CLS first.
+            let proj_batches: Vec<RecordBatch> = batches
+                .iter()
+                .map(|b| CedarAuthorizer::project_batch_cls(b, cls_keep.as_deref()))
+                .collect::<anyhow::Result<_>>()?;
+            let paged = Arc::new(PagedQuery::from_batches(schema.clone(), proj_batches));
             let ready_json = format!(
                 r#"{{"type":"ready","totalRows":{},"queryMs":{query_ms:.2},"live":false}}"#,
                 paged.total_rows()
@@ -485,7 +534,7 @@ pub async fn bridge_flight_to_ws(
                 return Ok(());
             }
             while let Some(Ok(msg)) = ws.recv().await {
-                if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+                if handle_page_ws_msg(&mut ws, &paged, None, &mut writer, msg).await? {
                     break;
                 }
             }
@@ -743,11 +792,19 @@ pub async fn bridge_flight_to_ws(
         _ => {
             let mut stream = client.do_get(Ticket::new(ticket_bytes)).await?;
             let mut writer: Option<StreamWriter<Vec<u8>>> = None;
+            let mut cls_keep: Option<Vec<usize>> = None;
             while let Some(batch) = stream.try_next().await? {
                 let w = match writer.as_mut() {
                     Some(existing) => existing,
                     None => {
-                        let mut sw = StreamWriter::try_new(Vec::new(), &batch.schema())?;
+                        let (proj_schema, keep) = authz.project_schema_cls(
+                            &batch.schema(),
+                            &claims.principal,
+                            &claims.role,
+                            &claims.dataset,
+                        );
+                        cls_keep = keep;
+                        let mut sw = StreamWriter::try_new(Vec::new(), &proj_schema)?;
                         let schema_bytes = std::mem::take(sw.get_mut());
                         if ws
                             .send(Message::Binary(
@@ -768,7 +825,8 @@ pub async fn bridge_flight_to_ws(
                     _ => FrameOp::Upsert,
                 };
 
-                w.write(&batch)?;
+                let proj_batch = CedarAuthorizer::project_batch_cls(&batch, cls_keep.as_deref())?;
+                w.write(&proj_batch)?;
                 let batch_bytes = std::mem::take(w.get_mut());
                 if ws
                     .send(Message::Binary(frame_with_op(op, &batch_bytes).into()))
@@ -863,9 +921,11 @@ async fn send_summary_batch(
 /// Uses the shared ticket-keyed `QueryCache` (or Apache DataFusion when `QUERY_ENGINE=datafusion`).
 /// When `live == true`, simultaneously pushes filtered `[0x02 Upsert]` and `[0x03 Remove]`
 /// CDC Arrow IPC frames via `tokio::select!`.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_catalog_paged(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
+    authz: CedarAuthorizer,
     catalog: DataCatalog,
     df_engine: DataFusionEngine,
     use_datafusion_paged: bool,
@@ -885,7 +945,13 @@ pub async fn serve_catalog_paged(
     };
     let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
-    let schema = paged.schema();
+    let raw_schema = paged.schema();
+    let (schema, cls_keep) = authz.project_schema_cls(
+        &raw_schema,
+        &claims.principal,
+        &claims.role,
+        &claims.dataset,
+    );
     let total_rows = paged.total_rows();
     let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
     let schema_bytes = std::mem::take(writer.get_mut());
@@ -918,7 +984,7 @@ pub async fn serve_catalog_paged(
             tokio::select! {
                 incoming = ws.recv() => {
                     let Some(Ok(msg)) = incoming else { break; };
-                    if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+                    if handle_page_ws_msg(&mut ws, &paged, cls_keep.as_deref(), &mut writer, msg).await? {
                         break;
                     }
                 }
@@ -926,7 +992,8 @@ pub async fn serve_catalog_paged(
                     match delta_res {
                         Ok(delta) => {
                             if let Some(filtered_upsert) = catalog.filter_single_batch(&delta.upsert, &claims.filter)? {
-                                writer.write(&filtered_upsert)?;
+                                let proj = CedarAuthorizer::project_batch_cls(&filtered_upsert, cls_keep.as_deref())?;
+                                writer.write(&proj)?;
                                 let bytes = std::mem::take(writer.get_mut());
                                 if ws.send(Message::Binary(frame_with_op(FrameOp::Upsert, &bytes).into())).await.is_err() {
                                     break;
@@ -935,7 +1002,8 @@ pub async fn serve_catalog_paged(
                             if let Some(rem) = delta.remove
                                 && let Some(filtered_rem) = catalog.filter_single_batch(&rem, &claims.filter)?
                             {
-                                writer.write(&filtered_rem)?;
+                                let proj = CedarAuthorizer::project_batch_cls(&filtered_rem, cls_keep.as_deref())?;
+                                writer.write(&proj)?;
                                 let bytes = std::mem::take(writer.get_mut());
                                 if ws.send(Message::Binary(frame_with_op(FrameOp::Remove, &bytes).into())).await.is_err() {
                                     break;
@@ -951,7 +1019,7 @@ pub async fn serve_catalog_paged(
             let Some(Ok(msg)) = ws.recv().await else {
                 break;
             };
-            if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+            if handle_page_ws_msg(&mut ws, &paged, cls_keep.as_deref(), &mut writer, msg).await? {
                 break;
             }
         }
@@ -964,6 +1032,7 @@ pub async fn serve_catalog_paged(
 async fn handle_page_ws_msg(
     ws: &mut WebSocket,
     paged: &PagedQuery,
+    cls_keep: Option<&[usize]>,
     writer: &mut StreamWriter<Vec<u8>>,
     msg: Message,
 ) -> anyhow::Result<bool> {
@@ -976,7 +1045,8 @@ async fn handle_page_ws_msg(
             let batch_opt = paged.slice_page(req.start, capped_end)?;
             let frame = match batch_opt {
                 Some(batch) => {
-                    writer.write(&batch)?;
+                    let proj = CedarAuthorizer::project_batch_cls(&batch, cls_keep)?;
+                    writer.write(&proj)?;
                     let batch_bytes = std::mem::take(writer.get_mut());
                     frame_page(req.req_id, &batch_bytes)
                 }
@@ -1174,15 +1244,21 @@ pub async fn serve_catalog_aggregate(
 pub async fn stream_catalog_flight(
     ws: WebSocket,
     claims: FlightTicketClaims,
+    authz: CedarAuthorizer,
     catalog: DataCatalog,
 ) -> anyhow::Result<()> {
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let mut stream = tokio::task::spawn_blocking(move || {
-        catalog.open_stream(&claims.dataset, &claims.filter)
-    })
-    .await??;
+    let ds = claims.dataset.clone();
+    let flt = claims.filter.clone();
+    let mut stream = tokio::task::spawn_blocking(move || catalog.open_stream(&ds, &flt)).await??;
 
-    let schema = stream.schema();
+    let raw_schema = stream.schema();
+    let (schema, cls_keep) = authz.project_schema_cls(
+        &raw_schema,
+        &claims.principal,
+        &claims.role,
+        &claims.dataset,
+    );
     let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
     let schema_bytes = std::mem::take(writer.get_mut());
     if ws_tx
@@ -1207,7 +1283,8 @@ pub async fn stream_catalog_flight(
             break;
         };
 
-        writer.write(&batch)?;
+        let proj = CedarAuthorizer::project_batch_cls(&batch, cls_keep.as_deref())?;
+        writer.write(&proj)?;
         let batch_bytes = std::mem::take(writer.get_mut());
         let frame = Message::Binary(frame_with_op(FrameOp::Add, &batch_bytes).into());
 

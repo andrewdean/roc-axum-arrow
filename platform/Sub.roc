@@ -14,6 +14,9 @@ Sub := [
     can_export_placeholder : Str
     can_export_placeholder = "__CAN_EXPORT__"
 
+    cls_hidden_placeholder : Str
+    cls_hidden_placeholder = "__CLS_HIDDEN__"
+
     island : {
         id : Str,
         selector : Str,

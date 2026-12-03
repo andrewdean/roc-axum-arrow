@@ -39,6 +39,7 @@ class ArrowKpi extends HTMLElement {
     'value-label',
     'price-label',
     'can-export',
+    'cls-hidden',
   ];
 
   #mountEl = null;
@@ -239,6 +240,15 @@ class ArrowKpi extends HTMLElement {
     badge.className = 'kpi-engine-badge';
     badge.textContent = timing ? `${this.#engine} · ${timing}` : this.#engine;
     meta.append(badge);
+
+    const clsHidden = (this.getAttribute('cls-hidden') ?? '').trim();
+    if (clsHidden) {
+      const clsBadge = document.createElement('span');
+      clsBadge.className = 'cls-badge';
+      clsBadge.title = 'Hidden by AWS Cedar Column-Level Security (Action::ViewColumn)';
+      clsBadge.textContent = `CLS: ${clsHidden} hidden`;
+      meta.append(clsBadge);
+    }
 
     const canExport = this.getAttribute('can-export') !== 'false';
     if (ticket && canExport) {

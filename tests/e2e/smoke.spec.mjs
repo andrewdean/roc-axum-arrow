@@ -73,6 +73,9 @@ async function run() {
   assert.equal(acctExportRes.status(), 200);
   const acctCsvLines = (await acctExportRes.text()).trim().split('\n');
   assert.equal(acctCsvLines.length - 1, 7, 'expected 7 EMEA rows in exported CSV');
+  assert.ok(!acctCsvLines[0].includes('external_account_number'), `Cedar CLS must strip external_account_number from EMEA Desk export, got header: ${acctCsvLines[0]}`);
+  const acctKpiText = await page.locator('#live-kpi').textContent();
+  assert.ok(acctKpiText?.includes('CLS: external_account_number hidden'), `Expected CLS badge for EMEA Desk Accounts, got: ${acctKpiText}`);
 
   // 5. Cedar Action UI Parity + HTTP 403 Enforcement on Trades & Venue Join:
   //    - EMEA Desk: Live Tape button is disabled (`Live Tape (Denied · Cedar)`).
@@ -98,13 +101,17 @@ async function run() {
   const deniedExportRes = await page.request.get(`${BASE_URL}/export?ticket=${encodeURIComponent(iexTicket)}&format=csv`);
   assert.equal(deniedExportRes.status(), 403, 'direct /export by IEX Trader on trades-10m must return HTTP 403 from Cedar');
 
-  // 6. Joined DataFusion View (`trades-10m ⋈ venues-000`) under IEX Trader RLS
+  // 6. Joined DataFusion View (`trades-10m ⋈ venues-000`) under IEX Trader RLS + CLS
   await page.getByRole('tab', { name: /Venue Analytics/ }).click();
   await page.waitForFunction(() => {
     const grid = document.querySelector('#live-grid')?.textContent || '';
     const kpi = document.querySelector('#live-kpi')?.textContent || '';
-    return grid.includes('Investors Exchange') && kpi.includes('Export Denied (Cedar)');
+    return grid.includes('Investors Exchange')
+      && kpi.includes('Export Denied (Cedar)')
+      && kpi.includes('CLS: fee_bps, lit_market hidden');
   }, { timeout: 15000 });
+  const gridHeaders = await page.locator('#live-grid .ag-header-cell-text').allTextContents();
+  assert.ok(!gridHeaders.includes('Fee (bps)') && !gridHeaders.includes('Lit'), `Cedar CLS must omit Fee (bps) & Lit columns for IEX Trader, got headers: ${gridHeaders.join(', ')}`);
 
   // 7. Optional live Cedar policy hot-reload check (zero restart, zero page reload)
   if (CEDAR_POLICY_FILE && fs.existsSync(CEDAR_POLICY_FILE)) {
@@ -120,7 +127,7 @@ async function run() {
       await page.waitForFunction(() => {
         const kpi = document.querySelector('#live-kpi')?.textContent || '';
         return kpi.includes('Export CSV') && !kpi.includes('Export Denied');
-      }, { timeout: 5000 });
+      }, undefined, { timeout: 10000 });
 
       const metricsAfterReload = await (await page.request.get(`${BASE_URL}/metrics`)).json();
       assert.ok(metricsAfterReload.cedar_reloads >= 1, `expected cedar_reloads >= 1, got ${metricsAfterReload.cedar_reloads}`);
@@ -129,14 +136,20 @@ async function run() {
     }
   }
 
-  // 8. Health & Metrics endpoints (incl. AWS Cedar 4.15 telemetry)
+  // 8. Health & Metrics endpoints (JSON + Prometheus exposition format)
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
   const metricsRes = await page.request.get(`${BASE_URL}/metrics`);
   assert.equal(metricsRes.status(), 200);
   const metrics = await metricsRes.json();
   assert.equal(metrics.authz_engine, 'cedar-4.15');
-  assert.ok(metrics.cedar_policies >= 7);
+  assert.ok(metrics.cedar_policies >= 9);
+
+  const promRes = await page.request.get(`${BASE_URL}/metrics/prometheus`);
+  assert.equal(promRes.status(), 200);
+  const promText = await promRes.text();
+  assert.ok(promText.includes('# TYPE roc_arrow_cedar_policies gauge'), 'expected Prometheus gauge header');
+  assert.ok(promText.includes('roc_arrow_audit_decisions_total{decision="allow_rls"}'), 'expected Prometheus audit decision counter');
 
   // 9. Verify zero console errors & zero external CDN requests
   assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(', ')}`);

@@ -1190,6 +1190,7 @@ view_kpi_node_with_ticket = |model, ticket_str| {
             Html.attr("value-label", kpi.value_label),
             Html.attr("price-label", kpi.price_label),
             Html.attr("can-export", Sub.can_export_placeholder),
+            Html.attr("cls-hidden", Sub.cls_hidden_placeholder),
         ]
         .concat(ticket_attr),
         [

@@ -68,3 +68,32 @@ permit(
     resource.dataset == "trades-10m.csv" &&
     resource.venue == "IEX"
 };
+
+// 4. Column-Level Security (CLS): default allow column visibility for permitted rows,
+//    with explicit Cedar `forbid` rules stripping sensitive columns server-side before
+//    Arrow IPC serialization, Flight gRPC transfer, or CSV/Parquet export.
+permit(
+    principal,
+    action == Action::"ViewColumn",
+    resource is Column
+);
+
+// EMEA Desk cannot view raw external banking account numbers on Accounts.
+forbid(
+    principal in Role::"emea_desk",
+    action == Action::"ViewColumn",
+    resource is Column
+) when {
+    resource.dataset == "account-000.csv" &&
+    resource.column == "external_account_number"
+};
+
+// IEX Trader cannot view proprietary venue fee schedules (`fee_bps`, `lit_market`) on Trades/Venue Join.
+forbid(
+    principal in Role::"iex_trader",
+    action == Action::"ViewColumn",
+    resource is Column
+) when {
+    resource.dataset == "trades-10m.csv" &&
+    ["fee_bps", "lit_market"].contains(resource.column)
+};

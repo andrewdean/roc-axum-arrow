@@ -1,0 +1,59 @@
+# Production-ready two-service stack for roc-axum-arrow:
+#   1. flight-server: Standalone Apache DataFusion 46 + Parquet 54 Arrow Flight gRPC server
+#   2. data-explorer: Roc 0.1.0 TEA control plane + Rust/Axum host + AWS Cedar 4.15 PDP
+#
+# Quick start:
+#   TICKET_SECRET=$(openssl rand -hex 32) docker compose up --build
+#
+# Optional JWT / OIDC AuthN:
+#   AUTH_JWT_SECRET=<hs256-secret> (or AUTH_JWKS_URL=https://idp.example.com/.well-known/jwks.json)
+#   AUTH_JWT_ISSUER=https://idp.example.com
+#   AUTH_JWT_AUDIENCE=roc-axum-arrow
+services:
+  flight-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/flight-server"]
+    environment:
+      FLIGHT_BIND_ADDR: "0.0.0.0:8815"
+      DATA_DIR: "/app"
+    volumes:
+      # Mount local Parquet/CSV data directory read-only if serving external datasets:
+      - ./policies:/app/policies:ro
+    expose:
+      - "8815"
+    restart: unless-stopped
+
+  data-explorer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/data-explorer"]
+    depends_on:
+      - flight-server
+    ports:
+      - "3000:3000"
+    environment:
+      BIND_ADDR: "0.0.0.0:3000"
+      DATA_DIR: "/app"
+      APP_ENV: "${APP_ENV:-production}"
+      TICKET_SECRET: "${TICKET_SECRET:?Set TICKET_SECRET before running docker compose up}"
+      FLIGHT_ADDR: "http://flight-server:8815"
+      CEDAR_POLICY_FILE: "/app/policies/authz.cedar"
+      AUDIT_LOG_FILE: "/tmp/roc-arrow-audit.jsonl"
+      AUTH_JWT_SECRET: "${AUTH_JWT_SECRET:-}"
+      AUTH_JWKS_URL: "${AUTH_JWKS_URL:-}"
+      AUTH_JWT_ISSUER: "${AUTH_JWT_ISSUER:-}"
+      AUTH_JWT_AUDIENCE: "${AUTH_JWT_AUDIENCE:-}"
+      ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-}"
+    volumes:
+      # Mount policies/ for zero-restart live AWS Cedar policy hot-reload:
+      - ./policies:/app/policies:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped

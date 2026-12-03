@@ -73,6 +73,8 @@ struct FlightTicketClaims {
     #[allow(dead_code)]
     exp_unix: u64,
     #[serde(default)]
+    denied_columns: Vec<String>,
+    #[serde(default)]
     rpc: Option<FlightRpcSpec>,
 }
 
@@ -363,8 +365,9 @@ impl DataFusionFlightService {
                 if let Some(lim) = outer_limit {
                     total_rows = total_rows.min(lim);
                 }
+                let out_schema = project_schema_without(&schema, &claims.denied_columns);
                 let meta_schema = with_metadata(
-                    &schema,
+                    &out_schema,
                     &[
                         ("flight_pushdown", "page_meta".to_owned()),
                         ("total_rows", total_rows.to_string()),
@@ -376,8 +379,9 @@ impl DataFusionFlightService {
                 let rpc = claims.rpc.as_ref().unwrap();
                 let req_offset = rpc.offset.unwrap_or(0);
                 let req_limit = rpc.limit.unwrap_or(500).min(10_000);
+                let out_schema = project_schema_without(&schema, &claims.denied_columns);
                 let page_schema =
-                    with_metadata(&schema, &[("flight_pushdown", "page".to_owned())]);
+                    with_metadata(&out_schema, &[("flight_pushdown", "page".to_owned())]);
 
                 let eff_limit = match outer_limit {
                     Some(cap) if req_offset >= cap => {
@@ -400,6 +404,7 @@ impl DataFusionFlightService {
                     df = df.sort(sort_exprs)?;
                 }
                 df = df.limit(req_offset, Some(eff_limit))?;
+                df = apply_denied_columns_df(df, &schema, &claims.denied_columns)?;
 
                 let raw_batches = df.collect().await?;
                 let mut out_batches = Vec::with_capacity(raw_batches.len().max(1));
@@ -423,6 +428,7 @@ impl DataFusionFlightService {
                 if let Some(lim) = outer_limit {
                     df = df.limit(0, Some(lim))?;
                 }
+                df = apply_denied_columns_df(df, &schema, &claims.denied_columns)?;
 
                 let out_schema = Arc::new(df.schema().as_arrow().clone());
                 let mut batches = df.collect().await?;
@@ -433,6 +439,46 @@ impl DataFusionFlightService {
             }
         }
     }
+}
+
+fn project_schema_without(schema: &Arc<Schema>, denied_columns: &[String]) -> Arc<Schema> {
+    if denied_columns.is_empty() {
+        return schema.clone();
+    }
+    let keep: Vec<usize> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !denied_columns.iter().any(|d| d == f.name()))
+        .map(|(i, _)| i)
+        .collect();
+    if keep.len() == schema.fields().len() {
+        return schema.clone();
+    }
+    schema
+        .project(&keep)
+        .map(Arc::new)
+        .unwrap_or_else(|_| schema.clone())
+}
+
+fn apply_denied_columns_df(
+    df: datafusion::prelude::DataFrame,
+    schema: &Schema,
+    denied_columns: &[String],
+) -> Result<datafusion::prelude::DataFrame> {
+    if denied_columns.is_empty() {
+        return Ok(df);
+    }
+    let keep_exprs: Vec<Expr> = schema
+        .fields()
+        .iter()
+        .filter(|f| !denied_columns.iter().any(|d| d == f.name()))
+        .map(|f| typed_col(f.name()))
+        .collect();
+    if keep_exprs.len() == schema.fields().len() || keep_exprs.is_empty() {
+        return Ok(df);
+    }
+    Ok(df.select(keep_exprs)?)
 }
 
 fn with_metadata(schema: &Schema, extra: &[(&str, String)]) -> Arc<Schema> {
@@ -455,6 +501,7 @@ impl DataFusionFlightService {
             dataset: claims.dataset.clone(),
             filter: claims.filter.clone(),
             exp_unix: claims.exp_unix,
+            denied_columns: claims.denied_columns.clone(),
             rpc: Some(FlightRpcSpec {
                 op: "page".to_owned(),
                 group_by: None,
@@ -1308,6 +1355,7 @@ mod tests {
             dataset: "equity-000.csv".into(), // auto-resolves companion .parquet!
             filter: base_filter.into(),
             exp_unix: 9999999999,
+            denied_columns: vec![],
             rpc: None,
         };
         let (_, batches) = svc.execute_ticket(&claims).await.expect("execute_ticket");
@@ -1320,6 +1368,7 @@ mod tests {
             dataset: "equity-000.csv".into(),
             filter: base_filter.into(),
             exp_unix: 9999999999,
+            denied_columns: vec![],
             rpc: Some(FlightRpcSpec {
                 op: "summary".into(),
                 group_by: None,
@@ -1344,6 +1393,7 @@ mod tests {
             dataset: "equity-000.csv".into(),
             filter: base_filter.into(),
             exp_unix: 9999999999,
+            denied_columns: vec![],
             rpc: Some(FlightRpcSpec {
                 op: "aggregate".into(),
                 group_by: Some("share_class".into()),
@@ -1364,12 +1414,13 @@ mod tests {
         );
         assert_eq!(agg_batches[0].num_rows(), 1);
 
-        // 3. Pushdown `page_meta` + `page`: 0 rows on meta, exact 2-row slice on page(offset=2, limit=2)
+        // 3. Pushdown `page_meta` + `page` with CLS `denied_columns`: strips `par_value` at DataFusion layer!
         let meta_claims = FlightTicketClaims {
             session_id: "s_test".into(),
             dataset: "equity-000.csv".into(),
             filter: base_filter.into(),
             exp_unix: 9999999999,
+            denied_columns: vec!["par_value".into()],
             rpc: Some(FlightRpcSpec {
                 op: "page_meta".into(),
                 group_by: None,
@@ -1388,6 +1439,7 @@ mod tests {
             meta_schema.metadata().get("total_rows").map(String::as_str),
             Some("6")
         );
+        assert!(meta_schema.index_of("par_value").is_err(), "CLS denied column must be absent from page_meta schema");
         assert_eq!(meta_batches[0].num_rows(), 0);
 
         let page_claims = FlightTicketClaims {
@@ -1395,6 +1447,7 @@ mod tests {
             dataset: "equity-000.csv".into(),
             filter: base_filter.into(),
             exp_unix: 9999999999,
+            denied_columns: vec!["par_value".into()],
             rpc: Some(FlightRpcSpec {
                 op: "page".into(),
                 group_by: None,
@@ -1409,6 +1462,7 @@ mod tests {
             page_schema.metadata().get("flight_pushdown").map(String::as_str),
             Some("page")
         );
+        assert!(page_schema.index_of("par_value").is_err(), "CLS denied column must be absent from page batch");
         let page_rows: usize = page_batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(page_rows, 2);
 

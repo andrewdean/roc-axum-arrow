@@ -688,6 +688,7 @@ impl DataCatalog {
     }
 
     /// Exports the exact authorized filtered/sorted slice as CSV bytes (capped at `MAX_EXPORT_ROWS`).
+    #[allow(dead_code)]
     pub fn export_filtered_csv(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
         let paged = self.open_paged_cached(source, filter_json)?;
         let mut buf = Vec::new();
@@ -709,6 +710,7 @@ impl DataCatalog {
     }
 
     /// Exports the exact authorized filtered/sorted slice as Zstd-compressed Apache Parquet bytes.
+    #[allow(dead_code)]
     pub fn export_filtered_parquet(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
         let paged = self.open_paged_cached(source, filter_json)?;
         let schema = paged.schema();
