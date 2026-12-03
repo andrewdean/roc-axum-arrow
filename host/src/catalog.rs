@@ -1383,7 +1383,7 @@ impl AggregateState {
 // ---------------------------------------------------------------------------
 
 fn shard_batch_size(num_batches: usize) -> usize {
-    let workers = rayon::current_num_threads().min(num_batches).clamp(1, 16);
+    let workers = rayon::current_num_threads().min(num_batches).max(1);
     num_batches.div_ceil(workers)
 }
 
@@ -1439,16 +1439,21 @@ fn parallel_filter_locs(
     }
 
     let parts: Vec<Vec<RowLoc>> = if limit.is_none() {
-        // Fine-grained per-batch work stealing balances Apple Silicon P-cores and E-cores.
+        // Per-batch Rayon work stealing (~65k rows/batch) balances data skew,
+        // container CFS CPU throttling, NUMA/CCX variance, and heterogeneous cores
+        // across Linux x86_64 (AMD/Intel), Linux ARM64, and macOS.
         batches
             .par_iter()
             .enumerate()
             .map(|(b_idx, batch)| {
-                let mut local = Vec::with_capacity(batch.num_rows() / 16);
-                local.extend(
-                    filtered_row_indices(batch, predicates, grid_filters)
-                        .map(|r| RowLoc::pack(b_idx, r)),
-                );
+                let mut it = filtered_row_indices(batch, predicates, grid_filters)
+                    .map(|r| RowLoc::pack(b_idx, r));
+                let Some(first) = it.next() else {
+                    return Vec::new();
+                };
+                let mut local = Vec::with_capacity(256);
+                local.push(first);
+                local.extend(it);
                 local
             })
             .collect()
