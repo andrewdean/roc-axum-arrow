@@ -278,9 +278,9 @@ chart_subscription = |model| {
 sql_editor_subscription : Model -> Sub
 sql_editor_subscription = |model| {
     { dataset, filter } = grid_query_spec(model.role, model.active_view, model.grid_query_raw)
-    (sql_val, explain_str) = match model.active_view {
-        SqlWorkbenchView(sw) => (sw.sql, if sw.explain { "true" } else { "false" })
-        _ => ("", "false")
+    (sql_val, explain_str, seq_str) = match model.active_view {
+        SqlWorkbenchView(sw) => (sw.sql, if sw.explain { "true" } else { "false" }, sw.storage_seq.to_str())
+        _ => ("", "false", "0")
     }
     role_str = Auth.role_to_str(model.role)
     Sub.island({
@@ -288,7 +288,7 @@ sql_editor_subscription = |model| {
         selector: "#sql-editor",
         dataset,
         filter,
-        render_key: "${role_str}|${explain_str}|${sql_val}",
+        render_key: "${role_str}|${explain_str}|${seq_str}|${sql_val}",
         html_template: view_sql_editor_with_ticket(model, Sub.ticket_placeholder),
     })
 }
@@ -334,18 +334,25 @@ view_hidden_sql_editor : Str
 view_hidden_sql_editor = Html.render(
     Html.element(
         "arrow-sql-editor",
-        [Html.id("sql-editor"), Html.attr("ws-url", "/ws/flight"), Html.attr("style", "display:none")],
+        [Html.id("sql-editor"), Html.attr("ws-url", "/ws/flight"), Html.attr("active", "false"), Html.attr("style", "display:none")],
         [Html.div([Html.class("sql-cm-mount")].concat(Html.ds_ignore_island), [])],
     ),
 )
 
 view_sql_editor_with_ticket : Model, Str -> Str
 view_sql_editor_with_ticket = |model, ticket_str| {
-    (sql_val, explain_str) = match model.active_view {
-        SqlWorkbenchView(sw) => (sw.sql, if sw.explain { "true" } else { "false" })
-        _ => ("", "false")
+    (sql_val, explain_str, seq_str, history_json, saved_json) = match model.active_view {
+        SqlWorkbenchView(sw) => (
+            sw.sql,
+            if sw.explain { "true" } else { "false" },
+            sw.storage_seq.to_str(),
+            SqlWorkbench.encode_history_json(sw.history),
+            SqlWorkbench.encode_saved_json(sw.saved_queries),
+        )
+        _ => ("", "false", "0", "[]", "[]")
     }
     run_post = Html.ds_post_action(model.session_id, "run-sql")
+    hydrate_post = Html.ds_post_action(model.session_id, "sql-hydrate")
     ticket_attr =
         if ticket_str.is_empty() {
             []
@@ -358,11 +365,16 @@ view_sql_editor_with_ticket = |model, ticket_str| {
             [
                 Html.id("sql-editor"),
                 Html.attr("ws-url", "/ws/flight"),
+                Html.attr("active", "true"),
                 Html.attr("sql-value", sql_val),
                 Html.attr("explain", explain_str),
                 Html.attr("role", Auth.role_to_str(model.role)),
+                Html.attr("storage-seq", seq_str),
+                Html.attr("history-json", history_json),
+                Html.attr("saved-json", saved_json),
                 Html.ds_on("sql-run", "\$sqlText = evt.detail.sql; \$explainMode = 'false'; ${run_post}"),
                 Html.ds_on("sql-explain", "\$sqlText = evt.detail.sql; \$explainMode = 'true'; ${run_post}"),
+                Html.ds_on("sql-hydrate", "\$sqlHistoryRaw = evt.detail.historyRaw; \$sqlSavedRaw = evt.detail.savedRaw; ${hydrate_post}"),
             ].concat(ticket_attr),
             [Html.div([Html.class("sql-cm-mount")].concat(Html.ds_ignore_island), [])],
         ),
@@ -931,9 +943,9 @@ update = |model, event| match event {
                 Ok("true") => True
                 _ => False
             }
-            prev_history = match model.active_view {
-                SqlWorkbenchView(sw) => sw.history
-                _ => []
+            (prev_history, prev_saved, prev_seq) = match model.active_view {
+                SqlWorkbenchView(sw) => (sw.history, sw.saved_queries, sw.storage_seq)
+                _ => ([], [], 0.U64)
             }
             if raw_sql.is_empty() {
                 (model, [])
@@ -944,6 +956,8 @@ update = |model, event| match event {
                     sql: raw_sql,
                     explain: want_explain,
                     history: next_history,
+                    saved_queries: prev_saved,
+                    storage_seq: prev_seq + 1,
                 })
                 next = {
                     ..model,
@@ -963,6 +977,73 @@ update = |model, event| match event {
                         base_cmds
                     }
                 (next, cmds)
+            }
+        }
+    }
+
+    Event.HttpAction({ path: "/save-sql", signals_json }) => {
+        if !model.can_sql_query {
+            (model, [])
+        } else {
+            match model.active_view {
+                SqlWorkbenchView(sw) => {
+                    raw_sql = match WireJson.get_str(signals_json, "sqlText") {
+                        Ok(s) => s.trim()
+                        Err(_) => sw.sql
+                    }
+                    raw_name = match WireJson.get_str(signals_json, "sqlName") {
+                        Ok(n) => n
+                        Err(_) => ""
+                    }
+                    if raw_sql.is_empty() {
+                        (model, [])
+                    } else {
+                        next_saved = SqlWorkbench.save_query(sw.saved_queries, raw_name, raw_sql)
+                        next_view = SqlWorkbenchView({
+                            ..sw,
+                            saved_queries: next_saved,
+                            storage_seq: sw.storage_seq + 1,
+                        })
+                        next = { ..model, active_view: next_view, last_error: Ok({}) }
+                        (next, [Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) })])
+                    }
+                }
+                _ => (model, [])
+            }
+        }
+    }
+
+    Event.HttpAction({ path: "/sql-hydrate", signals_json }) => {
+        if !model.can_sql_query {
+            (model, [])
+        } else {
+            match model.active_view {
+                SqlWorkbenchView(sw) => {
+                    if sw.storage_seq > 0 {
+                        (model, [])
+                    } else {
+                        hist_raw = match WireJson.get_str(signals_json, "sqlHistoryRaw") {
+                            Ok(s) => s
+                            Err(_) => ""
+                        }
+                        saved_raw = match WireJson.get_str(signals_json, "sqlSavedRaw") {
+                            Ok(s) => s
+                            Err(_) => ""
+                        }
+                        hydrated_hist = SqlWorkbench.parse_hydrated_history(hist_raw)
+                        hydrated_saved = SqlWorkbench.parse_hydrated_saved(saved_raw)
+                        next_hist = if sw.history.is_empty() { hydrated_hist } else { sw.history }
+                        next_saved = if sw.saved_queries.is_empty() { hydrated_saved } else { sw.saved_queries }
+                        next_view = SqlWorkbenchView({
+                            ..sw,
+                            history: next_hist,
+                            saved_queries: next_saved,
+                        })
+                        next = { ..model, active_view: next_view }
+                        (next, [Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) })])
+                    }
+                }
+                _ => (model, [])
             }
         }
     }
@@ -1119,9 +1200,38 @@ apply_filter = |active_view, key, val| match active_view {
                     Err(_) => Err(UnknownFilter(val))
                 }
             }
-            "sql_history_clear" => Ok(SqlWorkbenchView({ ..sw, history: [] }))
+            "sql_history_clear" => Ok(SqlWorkbenchView({ ..sw, history: [], storage_seq: sw.storage_seq + 1 }))
+            "sql_saved" => {
+                idx = parse_small_idx(val, 12)?
+                match sw.saved_queries.get(idx) {
+                    Ok(saved) => Ok(SqlWorkbenchView({ ..sw, preset: Custom, sql: saved.sql, explain: False }))
+                    Err(_) => Err(UnknownFilter(val))
+                }
+            }
+            "sql_saved_delete" => {
+                idx = parse_small_idx(val, 12)?
+                next_saved = SqlWorkbench.delete_saved_query(sw.saved_queries, idx)
+                Ok(SqlWorkbenchView({ ..sw, saved_queries: next_saved, storage_seq: sw.storage_seq + 1 }))
+            }
             other => Err(UnknownFilter(other))
         }
+}
+
+parse_small_idx : Str, U64 -> Try(U64, [UnknownFilter(Str)])
+parse_small_idx = |raw, max_exclusive| match raw.trim() {
+    "0" => if 0 < max_exclusive { Ok(0) } else { Err(UnknownFilter(raw)) }
+    "1" => if 1 < max_exclusive { Ok(1) } else { Err(UnknownFilter(raw)) }
+    "2" => if 2 < max_exclusive { Ok(2) } else { Err(UnknownFilter(raw)) }
+    "3" => if 3 < max_exclusive { Ok(3) } else { Err(UnknownFilter(raw)) }
+    "4" => if 4 < max_exclusive { Ok(4) } else { Err(UnknownFilter(raw)) }
+    "5" => if 5 < max_exclusive { Ok(5) } else { Err(UnknownFilter(raw)) }
+    "6" => if 6 < max_exclusive { Ok(6) } else { Err(UnknownFilter(raw)) }
+    "7" => if 7 < max_exclusive { Ok(7) } else { Err(UnknownFilter(raw)) }
+    "8" => if 8 < max_exclusive { Ok(8) } else { Err(UnknownFilter(raw)) }
+    "9" => if 9 < max_exclusive { Ok(9) } else { Err(UnknownFilter(raw)) }
+    "10" => if 10 < max_exclusive { Ok(10) } else { Err(UnknownFilter(raw)) }
+    "11" => if 11 < max_exclusive { Ok(11) } else { Err(UnknownFilter(raw)) }
+    other => Err(UnknownFilter(other))
 }
 
 # --- Pure HTML Views (Typed Datastar Helpers) ---
@@ -1494,6 +1604,48 @@ view_toolbar_node = |model| {
                 ]
             } else {
                 run_post = Html.ds_post_action(sid, "run-sql")
+                save_post = Html.ds_post_action(sid, "save-sql")
+                set_filter_post = Html.ds_post_action(sid, "set-filter")
+                saved_nodes =
+                    if sw.saved_queries.is_empty() {
+                        []
+                    } else {
+                        var $chips = [Html.span([Html.class("filter-label")], [Html.text("Saved (${sw.saved_queries.len().to_str()})")])]
+                        var $sidx = 0.U64
+                        for sq in sw.saved_queries {
+                            idx_str = $sidx.to_str()
+                            is_curr = sq.sql == sw.sql and !sw.explain
+                            run_cls = if is_curr { "filter-btn saved-chip active" } else { "filter-btn saved-chip" }
+                            $chips = $chips.append(
+                                Html.span(
+                                    [Html.class("saved-chip-group")],
+                                    [
+                                        Html.button(
+                                            [
+                                                Html.type_button,
+                                                Html.class(run_cls),
+                                                Html.aria_pressed(is_curr),
+                                                Html.ds_on("click", "\$filterKey = 'sql_saved'; \$filterVal = '${idx_str}'; ${set_filter_post}"),
+                                            ],
+                                            [Html.text(sq.name)],
+                                        ),
+                                        Html.button(
+                                            [
+                                                Html.type_button,
+                                                Html.class("saved-chip-del"),
+                                                Html.aria_label("Delete saved query ${sq.name}"),
+                                                Html.attr("title", "Delete saved query"),
+                                                Html.ds_on("click", "\$filterKey = 'sql_saved_delete'; \$filterVal = '${idx_str}'; ${set_filter_post}"),
+                                            ],
+                                            [Html.text("×")],
+                                        ),
+                                    ],
+                                ),
+                            )
+                            $sidx = $sidx + 1
+                        }
+                        [Html.div([Html.class("filter-group"), Html.role("group"), Html.aria_label("Saved SQL queries")], $chips)]
+                    }
                 history_nodes =
                     if sw.history.is_empty() {
                         []
@@ -1576,9 +1728,35 @@ view_toolbar_node = |model| {
                                         ],
                                         [Html.text("Copy cURL")],
                                     ),
+                                    Html.element(
+                                        "label",
+                                        [Html.attr("for", "sql-save-name"), Html.class("visually-hidden")],
+                                        [Html.text("Saved query name")],
+                                    ),
+                                    Html.element(
+                                        "input",
+                                        [
+                                            Html.id("sql-save-name"),
+                                            Html.class("sql-save-input"),
+                                            Html.attr("type", "text"),
+                                            Html.attr("maxlength", "40"),
+                                            Html.attr("placeholder", "Bookmark name…"),
+                                            Html.aria_label("Saved query name"),
+                                        ],
+                                        [],
+                                    ),
+                                    Html.button(
+                                        [
+                                            Html.type_button,
+                                            Html.id("save-sql-btn"),
+                                            Html.class("sql-explain-btn"),
+                                            Html.ds_on("click", "const nameEl = document.getElementById('sql-save-name'); \$sqlText = document.getElementById('sql-editor').value; \$sqlName = nameEl ? nameEl.value : ''; if (nameEl) nameEl.value = ''; ${save_post}"),
+                                        ],
+                                        [Html.text("Save Query")],
+                                    ),
                                 ],
                             ),
-                        ].concat(history_nodes),
+                        ].concat(saved_nodes).concat(history_nodes),
                     ),
                 ]
             }
@@ -2164,4 +2342,28 @@ expect {
         and cmds1.len() == 2
         and subscriptions(m0).len() == 3
         and view_tabs(m0).contains("accesskey=\"5\"")
+}
+
+expect {
+    # SQL Workbench Saved Queries + localStorage Hydration: save, run, delete, and hydrate cleanly
+    (m0, _) = init("{\"session_id\":\"s_sql_save\",\"query\":\"view=sql\",\"can_sql_query\":\"true\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/sql-hydrate", signals_json: "{\"sqlHistoryRaw\":\"SELECT 1\\u001eSELECT 2\",\"sqlSavedRaw\":\"Desk KPI\\u001fSELECT COUNT(*) FROM trades\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/save-sql", signals_json: "{\"sqlName\":\"Top Venues\",\"sqlText\":\"SELECT venue FROM venues\"}" }))
+    (m3, _) = update(m2, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"sql_saved\",\"filterVal\":\"0\"}" }))
+    (m4, _) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"sql_saved_delete\",\"filterVal\":\"0\"}" }))
+    tb1 = view_toolbar(m1)
+    tb2 = view_toolbar(m2)
+    tb4 = view_toolbar(m4)
+    ed2 = view_sql_editor_with_ticket(m2, "t2")
+    spec3 = grid_query_spec(m3.role, m3.active_view, m3.grid_query_raw)
+    tb1.contains("Saved (1)")
+        and tb1.contains("Recent (2)")
+        and tb1.contains("Desk KPI")
+        and tb2.contains("Saved (2)")
+        and tb2.contains("Top Venues")
+        and ed2.contains("storage-seq=\"1\"")
+        and ed2.contains("saved-json=")
+        and spec3.filter.contains("SELECT venue FROM venues")
+        and tb4.contains("Saved (1)")
+        and !tb4.contains("Top Venues")
 }

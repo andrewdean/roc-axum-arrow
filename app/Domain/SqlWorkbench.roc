@@ -13,11 +13,18 @@ SqlWorkbench :: {}.{
         Custom,
     ]
 
+    SavedQuery : {
+        name : Str,
+        sql : Str,
+    }
+
     State : {
         preset : Preset,
         sql : Str,
         explain : Bool,
         history : List(Str),
+        saved_queries : List(SavedQuery),
+        storage_seq : U64,
     }
 
     source_file : Str
@@ -116,6 +123,8 @@ SqlWorkbench :: {}.{
         sql: preset_sql(VenueVwap),
         explain: False,
         history: [],
+        saved_queries: [],
+        storage_seq: 0,
     }
 
     effective_sql : State -> Str
@@ -160,6 +169,130 @@ SqlWorkbench :: {}.{
                 Err(_) => "SQL query"
             }
         }
+    }
+
+    sanitize_name : Str, Str -> Str
+    sanitize_name = |raw_name, fallback_sql| {
+        cleaned = raw_name.trim().replace_each("\n", " ").replace_each("\r", " ").replace_each("\t", " ")
+        if cleaned.is_empty() {
+            history_label(fallback_sql)
+        } else {
+            bytes = cleaned.to_utf8()
+            if bytes.len() <= 40 {
+                cleaned
+            } else {
+                prefix = bytes.sublist({ start: 0, len: 40 })
+                match Str.from_utf8(prefix) {
+                    Ok(s) => s.trim()
+                    Err(_) => history_label(fallback_sql)
+                }
+            }
+        }
+    }
+
+    save_query : List(SavedQuery), Str, Str -> List(SavedQuery)
+    save_query = |prev, raw_name, raw_sql| {
+        cleaned_sql = raw_sql.trim()
+        if cleaned_sql.is_empty() {
+            prev
+        } else {
+            name = sanitize_name(raw_name, cleaned_sql)
+            var $next = [{ name, sql: cleaned_sql }]
+            for item in prev {
+                if item.name != name and $next.len() < 12 {
+                    $next = $next.append(item)
+                }
+            }
+            $next
+        }
+    }
+
+    delete_saved_query : List(SavedQuery), U64 -> List(SavedQuery)
+    delete_saved_query = |prev, target_idx| {
+        var $next = []
+        var $i = 0.U64
+        for item in prev {
+            if $i != target_idx {
+                $next = $next.append(item)
+            }
+            $i = $i + 1
+        }
+        $next
+    }
+
+    rec_sep : Str
+    rec_sep = Str.from_utf8_lossy([30.U8])
+
+    unit_sep : Str
+    unit_sep = Str.from_utf8_lossy([31.U8])
+
+    parse_hydrated_history : Str -> List(Str)
+    parse_hydrated_history = |raw| {
+        if raw.is_empty() {
+            []
+        } else {
+            var $out = []
+            for entry in raw.split_on(rec_sep) {
+                cleaned = entry.trim()
+                if !cleaned.is_empty() and $out.len() < 5 {
+                    var $seen = False
+                    for existing in $out {
+                        if existing == cleaned {
+                            $seen = True
+                        }
+                    }
+                    if !$seen {
+                        $out = $out.append(cleaned)
+                    }
+                }
+            }
+            $out
+        }
+    }
+
+    parse_hydrated_saved : Str -> List(SavedQuery)
+    parse_hydrated_saved = |raw| {
+        if raw.is_empty() {
+            []
+        } else {
+            var $out = []
+            for entry in raw.split_on(rec_sep) {
+                if !entry.is_empty() and $out.len() < 12 {
+                    parts = entry.split_on(unit_sep)
+                    match (parts.get(0), parts.get(1)) {
+                        (Ok(raw_name), Ok(raw_sql)) => {
+                            cleaned_sql = raw_sql.trim()
+                            if !cleaned_sql.is_empty() {
+                                name = sanitize_name(raw_name, cleaned_sql)
+                                var $seen = False
+                                for existing in $out {
+                                    if existing.name == name {
+                                        $seen = True
+                                    }
+                                }
+                                if !$seen {
+                                    $out = $out.append({ name, sql: cleaned_sql })
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            $out
+        }
+    }
+
+    encode_history_json : List(Str) -> Str
+    encode_history_json = |items| {
+        encoded = items.map(|s| "\"${json_escape(s)}\"")
+        "[${Str.join_with(encoded, ",")}]"
+    }
+
+    encode_saved_json : List(SavedQuery) -> Str
+    encode_saved_json = |items| {
+        encoded = items.map(|q| "{\"name\":\"${json_escape(q.name)}\",\"sql\":\"${json_escape(q.sql)}\"}")
+        "[${Str.join_with(encoded, ",")}]"
     }
 
     parse_preset : Str -> Try(Preset, [UnknownFilter(Str)])
@@ -258,3 +391,10 @@ expect SqlWorkbench.push_history(["SELECT 1", "SELECT 2"], "SELECT 2") == ["SELE
 expect SqlWorkbench.push_history(["q1", "q2", "q3", "q4", "q5"], "q6").len() == 5
 expect SqlWorkbench.chart_spec(SqlWorkbench.default_state).group_by == "venue_name"
 expect SqlWorkbench.chart_spec({ ..SqlWorkbench.default_state, preset: Custom }).group_by == "__auto__"
+expect SqlWorkbench.save_query([], "Top Venues", "SELECT * FROM venues").len() == 1
+expect SqlWorkbench.save_query([{ name: "Top Venues", sql: "SELECT 1" }], "Top Venues", "SELECT 2") == [{ name: "Top Venues", sql: "SELECT 2" }]
+expect SqlWorkbench.delete_saved_query([{ name: "A", sql: "SELECT 1" }, { name: "B", sql: "SELECT 2" }], 0) == [{ name: "B", sql: "SELECT 2" }]
+expect SqlWorkbench.encode_history_json(["SELECT 1", "SELECT \"a\""]) == "[\"SELECT 1\",\"SELECT \\\"a\\\"\"]"
+expect SqlWorkbench.encode_saved_json([{ name: "My Q", sql: "SELECT 1" }]) == "[{\"name\":\"My Q\",\"sql\":\"SELECT 1\"}]"
+expect SqlWorkbench.parse_hydrated_history("SELECT 1${SqlWorkbench.rec_sep}SELECT 2${SqlWorkbench.rec_sep}SELECT 1") == ["SELECT 1", "SELECT 2"]
+expect SqlWorkbench.parse_hydrated_saved("Alpha${SqlWorkbench.unit_sep}SELECT 1${SqlWorkbench.rec_sep}Beta${SqlWorkbench.unit_sep}SELECT 2") == [{ name: "Alpha", sql: "SELECT 1" }, { name: "Beta", sql: "SELECT 2" }]

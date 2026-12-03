@@ -27,6 +27,9 @@ import { tableFromIPC } from '/vendor/apache-arrow.mjs';
 
 const OP_SCHEMA = 0x00;
 const OP_PAGE   = 0x04;
+const WORKBENCH_STORAGE_KEY = 'roc_arrow_sql_workbench_v1';
+const REC_SEP = '\u001e';
+const UNIT_SEP = '\u001f';
 
 /**
  * Custom CodeMirror 6 StreamLanguage tokenizer for Apache DataFusion `EXPLAIN` plans.
@@ -333,7 +336,17 @@ function formatSqlQuery(raw) {
  *   streaming Arrow IPC over the shared HMAC-authenticated `/ws/flight?mode=paged` ticket.
  */
 class ArrowSqlEditor extends HTMLElement {
-  static observedAttributes = ['sql-value', 'explain', 'role', 'ticket', 'ws-url'];
+  static observedAttributes = [
+    'sql-value',
+    'explain',
+    'role',
+    'ticket',
+    'ws-url',
+    'active',
+    'storage-seq',
+    'history-json',
+    'saved-json',
+  ];
 
   #mountEl = null;
   #sqlHost = null;
@@ -357,6 +370,8 @@ class ArrowSqlEditor extends HTMLElement {
   #explainTab = 'both'; // 'both' | 'logical' | 'physical'
   #explainLineWrap = false;
   #explainPlans = { logical: '', physical: '' };
+  #hydratedForActive = false;
+  #lastStorageSeq = 0;
 
   get value() {
     if (this.#sqlView) return this.#sqlView.state.doc.toString();
@@ -384,6 +399,7 @@ class ArrowSqlEditor extends HTMLElement {
     this.#mountSqlEditor();
     this.#loadSchemaAutocomplete();
     this.#syncExplainViewer();
+    this.#syncStorage();
   }
 
   attributeChangedCallback(name, oldVal, newVal) {
@@ -399,6 +415,71 @@ class ArrowSqlEditor extends HTMLElement {
       this.#loadSchemaAutocomplete();
     } else if (name === 'explain' || name === 'ticket') {
       this.#syncExplainViewer();
+    } else if (
+      name === 'active' ||
+      name === 'storage-seq' ||
+      name === 'history-json' ||
+      name === 'saved-json'
+    ) {
+      this.#syncStorage();
+    }
+  }
+
+  #syncStorage() {
+    if (this.getAttribute('active') !== 'true') {
+      this.#hydratedForActive = false;
+      this.#lastStorageSeq = 0;
+      return;
+    }
+
+    const seq = Number(this.getAttribute('storage-seq') ?? '0') || 0;
+    if (seq > 0 && seq !== this.#lastStorageSeq) {
+      this.#lastStorageSeq = seq;
+      this.#hydratedForActive = true;
+      try {
+        const history = JSON.parse(this.getAttribute('history-json') || '[]');
+        const saved = JSON.parse(this.getAttribute('saved-json') || '[]');
+        if (Array.isArray(history) && Array.isArray(saved)) {
+          localStorage.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify({ history, saved }));
+        }
+      } catch {
+        // Ignore private-browsing quota or JSON errors
+      }
+      return;
+    }
+
+    if (seq === 0 && !this.#hydratedForActive) {
+      this.#hydratedForActive = true;
+      try {
+        const raw = localStorage.getItem(WORKBENCH_STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const history = Array.isArray(parsed?.history)
+          ? parsed.history.filter((s) => typeof s === 'string' && s.trim()).slice(0, 5)
+          : [];
+        const saved = Array.isArray(parsed?.saved)
+          ? parsed.saved
+              .filter((q) => q && typeof q.name === 'string' && typeof q.sql === 'string' && q.sql.trim())
+              .slice(0, 12)
+          : [];
+        if (history.length === 0 && saved.length === 0) return;
+
+        const historyRaw = history.join(REC_SEP);
+        const savedRaw = saved.map((q) => `${q.name}${UNIT_SEP}${q.sql}`).join(REC_SEP);
+        // Defer slightly so Datastar's newly morphed `data-on:sql-hydrate` handler is active.
+        setTimeout(() => {
+          if (this.isConnected && this.getAttribute('active') === 'true') {
+            this.dispatchEvent(
+              new CustomEvent('sql-hydrate', {
+                bubbles: true,
+                detail: { historyRaw, savedRaw },
+              }),
+            );
+          }
+        }, 25);
+      } catch {
+        // Ignore unavailable or malformed localStorage
+      }
     }
   }
 
@@ -900,6 +981,8 @@ class ArrowSqlEditor extends HTMLElement {
     this.#explainView = null;
     this.#schemaRole = '';
     this.#explainLastTicket = '';
+    this.#hydratedForActive = false;
+    this.#lastStorageSeq = 0;
   }
 }
 
