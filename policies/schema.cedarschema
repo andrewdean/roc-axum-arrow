@@ -1,0 +1,56 @@
+// Authoritative AWS Cedar 4.15 Schema for roc-axum-arrow.
+//
+// Enforced statically at startup, on live `.cedar` hot-reload, and via
+// Admin-only `POST /api/cedar/validate` so typos in entity types, action names,
+// or row/column attribute names and types are caught before activation.
+
+entity Role;
+entity User in [Role];
+
+entity Row = {
+    dataset: String,
+    voting_rights: Bool,
+    currency_code: String,
+    venue: String,
+    share_class: String,
+    account_type: String,
+    status: String,
+    side: String,
+    symbol: String,
+    region: String,
+};
+
+entity Column = {
+    dataset: String,
+    column: String,
+};
+
+action "Query" appliesTo {
+    principal: [User, Role],
+    resource: [Row],
+};
+
+action "Export" appliesTo {
+    principal: [User, Role],
+    resource: [Row],
+};
+
+action "LiveTape" appliesTo {
+    principal: [User, Role],
+    resource: [Row],
+};
+
+action "SqlQuery" appliesTo {
+    principal: [User, Role],
+    resource: [Row],
+};
+
+action "ViewAudit" appliesTo {
+    principal: [User, Role],
+    resource: [Row],
+};
+
+action "ViewColumn" appliesTo {
+    principal: [User, Role],
+    resource: [Column],
+};

@@ -12,7 +12,7 @@ run = "cargo check -p roc-axum-host"
 
 [tasks.host-build]
 description = "Build the generic Rust Axum host staticlib (cached via sources/outputs when Rust sources are unchanged)"
-sources = ["Cargo.toml", "Cargo.lock", "crates/query-core/Cargo.toml", "crates/query-core/src/**/*.rs", "host/Cargo.toml", "host/src/**/*.rs", "policies/**/*.cedar"]
+sources = ["Cargo.toml", "Cargo.lock", "crates/query-core/Cargo.toml", "crates/query-core/src/**/*.rs", "host/Cargo.toml", "host/src/**/*.rs", "policies/**/*.cedar", "policies/**/*.cedarschema"]
 outputs = ["platform/targets/.host-built"]
 run = """
 set -euo pipefail

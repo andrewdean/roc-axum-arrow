@@ -13,7 +13,8 @@ use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, Schema};
 use cedar_policy::{
     Authorizer, Context as CedarContext, Decision, Effect, Entities, Entity, EntityId,
-    EntityTypeName, EntityUid, PolicySet, Request, RestrictedExpression,
+    EntityTypeName, EntityUid, PolicySet, Request, RestrictedExpression, Schema as CedarSchema,
+    ValidationMode, Validator,
 };
 pub use query_core::{Predicate as RlsPredicate, PredicateOp, SqlTableScope, TableAccess};
 use serde_json::Value;
@@ -22,12 +23,35 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
     time::{Instant, SystemTime},
 };
 use thiserror::Error;
 
 const EMBEDDED_POLICIES: &str = include_str!("../../policies/authz.cedar");
+const EMBEDDED_SCHEMA: &str = include_str!("../../policies/schema.cedarschema");
+
+static CEDAR_SCHEMA: LazyLock<CedarSchema> = LazyLock::new(|| {
+    CedarSchema::from_cedarschema_str(EMBEDDED_SCHEMA)
+        .expect("embedded policies/schema.cedarschema must be valid")
+        .0
+});
+
+fn parse_and_validate_policies(src: &str, label: &str) -> Result<PolicySet> {
+    let policy_set =
+        PolicySet::from_str(src).with_context(|| format!("failed to parse Cedar policy set ({label})"))?;
+    let validator = Validator::new(CEDAR_SCHEMA.clone());
+    let outcome = validator.validate(&policy_set, ValidationMode::Strict);
+    if !outcome.validation_passed() {
+        let details = outcome
+            .validation_errors()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("Cedar schema validation failed ({label}): {details}");
+    }
+    Ok(policy_set)
+}
 
 /// Row attributes exposed as Cedar `Unknown`s for partial-evaluation RLS compilation.
 const UNKNOWN_ROW_ATTRS: &[&str] = &[
@@ -329,8 +353,7 @@ impl CedarAuthorizer {
             (EMBEDDED_POLICIES.to_owned(), PolicySource::Embedded)
         };
 
-        let policy_set = PolicySet::from_str(&src)
-            .with_context(|| format!("failed to parse Cedar policy set ({})", source.label()))?;
+        let policy_set = parse_and_validate_policies(&src, source.label())?;
         let policy_count = policy_set.policies().count();
 
         Ok(Self {
@@ -344,11 +367,10 @@ impl CedarAuthorizer {
         })
     }
 
-    /// Compiles a candidate `.cedar` policy string in-memory without touching disk or audit logs
-    /// (used by Admin-only `POST /api/cedar/validate` dry-run linter).
+    /// Compiles and strictly schema-validates a candidate `.cedar` policy string in-memory
+    /// without touching disk or audit logs (used by Admin-only `POST /api/cedar/validate`).
     pub fn from_policy_str(src: &str) -> Result<Self> {
-        let policy_set =
-            PolicySet::from_str(src).context("failed to parse candidate Cedar policy set")?;
+        let policy_set = parse_and_validate_policies(src, "candidate:inline")?;
         let policy_count = policy_set.policies().count();
         Ok(Self {
             inner: Arc::new(RwLock::new(LoadedPolicies {
@@ -450,7 +472,7 @@ impl CedarAuthorizer {
             return false;
         }
 
-        match PolicySet::from_str(&src) {
+        match parse_and_validate_policies(&src, g.source.label()) {
             Ok(next_set) => {
                 let count = next_set.policies().count();
                 g.policy_set = Arc::new(next_set);
@@ -1406,5 +1428,32 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
 
         let invalid = r#"permit ( principal in Role::"admin", BROKEN"#;
         assert!(CedarAuthorizer::from_policy_str(invalid).is_err());
+
+        // Static Cedar schema validation catches action typos, unknown attributes, and type mismatches.
+        let bad_action = r#"
+            permit (principal in Role::"admin", action == Action::"Qury", resource is Row);
+        "#;
+        assert!(
+            CedarAuthorizer::from_policy_str(bad_action).is_err(),
+            "unknown action Action::Qury must fail Cedar schema validation"
+        );
+
+        let bad_attr = r#"
+            permit (principal in Role::"iex_trader", action == Action::"Query", resource is Row)
+            when { resource.venu == "IEX" };
+        "#;
+        assert!(
+            CedarAuthorizer::from_policy_str(bad_attr).is_err(),
+            "typo attribute resource.venu must fail Cedar schema validation"
+        );
+
+        let bad_type = r#"
+            permit (principal in Role::"emea_desk", action == Action::"Query", resource is Row)
+            when { resource.voting_rights == "yes" };
+        "#;
+        assert!(
+            CedarAuthorizer::from_policy_str(bad_type).is_err(),
+            "Bool vs String mismatch on resource.voting_rights must fail Cedar schema validation"
+        );
     }
 }
