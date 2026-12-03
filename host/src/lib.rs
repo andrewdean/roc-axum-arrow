@@ -365,6 +365,7 @@ async fn serve() -> anyhow::Result<()> {
         }
     });
 
+    let shutdown_state = state.clone();
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
@@ -380,8 +381,45 @@ async fn serve() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     println!("Listening on http://{bind_addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Explicitly drain all remaining sessions so every opaque Roc `Box(Model)` invokes
+    // `roc_drop_model` cleanly before process exit.
+    let dropped = {
+        let mut map = shutdown_state.sessions.write().await;
+        let n = map.len();
+        map.clear();
+        n
+    };
+    println!("[shutdown] drained server cleanly ({dropped} Roc TEA sessions released)");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => println!("[shutdown] received SIGINT, draining connections..."),
+        () = terminate => println!("[shutdown] received SIGTERM, draining connections..."),
+    }
 }
 
 /// Serves `static/index.html` with a freshly minted per-tab session ID injected into
@@ -616,9 +654,15 @@ async fn export_filtered(
         .to_owned();
 
     let (raw_schema, raw_batches) = if let Some(ch) = app.flight_channel.clone() {
+        let flight_ticket_bytes = if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+            let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
+            flight_ws::inject_flight_sql_scopes(&raw_ticket_bytes, &scopes)
+        } else {
+            raw_ticket_bytes
+        };
         let mut client = arrow_flight::FlightClient::new(ch);
         let mut stream = client
-            .do_get(arrow_flight::Ticket::new(raw_ticket_bytes))
+            .do_get(arrow_flight::Ticket::new(flight_ticket_bytes))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let mut schema_opt = None;
@@ -642,8 +686,9 @@ async fn export_filtered(
     } else if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
         let sql = datafusion_engine::extract_sql_from_filter(&filter)
             .ok_or(StatusCode::BAD_REQUEST)?;
+        let scopes = app.authz.sql_table_scopes(&claims.principal, &claims.role);
         app.df_engine
-            .execute_readonly_sql(&catalog, &sql)
+            .execute_readonly_sql(&catalog, &sql, &scopes)
             .await
             .map_err(|_| StatusCode::BAD_REQUEST)?
     } else {

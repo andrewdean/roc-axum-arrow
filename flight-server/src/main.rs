@@ -25,7 +25,7 @@ use arrow_flight::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
-    datasource::MemTable,
+    datasource::{MemTable, ViewTable},
     functions_aggregate::expr_fn::{avg, count, max, min, sum},
     logical_expr::{Expr, JoinType, Operator, binary_expr, col, lit},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, cast, lower},
@@ -64,6 +64,15 @@ struct FlightRpcSpec {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SqlTableScope {
+    allowed: bool,
+    #[serde(default)]
+    predicates: Vec<Predicate>,
+    #[serde(default)]
+    denied_columns: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FlightTicketClaims {
     #[allow(dead_code)]
@@ -74,6 +83,8 @@ struct FlightTicketClaims {
     exp_unix: u64,
     #[serde(default)]
     denied_columns: Vec<String>,
+    #[serde(default)]
+    sql_scopes: Option<HashMap<String, SqlTableScope>>,
     #[serde(default)]
     rpc: Option<FlightRpcSpec>,
 }
@@ -563,7 +574,56 @@ impl DataFusionFlightService {
             ("trades", "trades-10m.csv"),
             ("venues", "venues-000.csv"),
         ] {
-            let _ = self.register_source(ctx, alias, source).await;
+            if let Some(scopes) = &claims.sql_scopes {
+                let Some(scope) = scopes.get(alias) else {
+                    continue;
+                };
+                if !scope.allowed {
+                    continue;
+                }
+                if scope.predicates.is_empty() && scope.denied_columns.is_empty() {
+                    let _ = self.register_source(ctx, alias, source).await;
+                    continue;
+                }
+                let raw_name = format!("__raw_{alias}");
+                let Ok(raw_schema) = self.register_source(ctx, &raw_name, source).await else {
+                    continue;
+                };
+                let mut df = match ctx.table(&raw_name).await {
+                    Ok(d) => d,
+                    Err(_) => {
+                        let _ = ctx.deregister_table(&raw_name);
+                        continue;
+                    }
+                };
+                let mut filter_exprs = Vec::new();
+                for p in &scope.predicates {
+                    if let Some(e) = compile_predicate_expr(&raw_schema, &p.col, &p.op, &p.val) {
+                        filter_exprs.push(e);
+                    }
+                }
+                if let Some(combined) = filter_exprs.into_iter().reduce(|a, b| a.and(b)) {
+                    df = df.filter(combined)?;
+                }
+                if !scope.denied_columns.is_empty() {
+                    let keep_exprs: Vec<Expr> = raw_schema
+                        .fields()
+                        .iter()
+                        .filter(|f| !scope.denied_columns.iter().any(|d| d == f.name()))
+                        .map(|f| typed_col(f.name()))
+                        .collect();
+                    if keep_exprs.is_empty() {
+                        let _ = ctx.deregister_table(&raw_name);
+                        continue;
+                    }
+                    df = df.select(keep_exprs)?;
+                }
+                let view = ViewTable::try_new(df.into_unoptimized_plan(), None)?;
+                let _ = ctx.deregister_table(&raw_name);
+                ctx.register_table(alias, Arc::new(view))?;
+            } else {
+                let _ = self.register_source(ctx, alias, source).await;
+            }
         }
 
         const MAX_SQL_ROWS: usize = 50_000;
@@ -640,6 +700,7 @@ impl DataFusionFlightService {
             filter: claims.filter.clone(),
             exp_unix: claims.exp_unix,
             denied_columns: claims.denied_columns.clone(),
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "page".to_owned(),
                 group_by: None,
@@ -1468,9 +1529,35 @@ async fn main() -> Result<()> {
 
     Server::builder()
         .add_service(FlightServiceServer::new(svc))
-        .serve(bind_addr)
+        .serve_with_shutdown(bind_addr, shutdown_signal())
         .await?;
+    println!("[flight-server] shut down cleanly");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => println!("[flight-server] received SIGINT, shutting down..."),
+        () = terminate => println!("[flight-server] received SIGTERM, shutting down..."),
+    }
 }
 
 #[cfg(test)]
@@ -1494,6 +1581,7 @@ mod tests {
             filter: base_filter.into(),
             exp_unix: 9999999999,
             denied_columns: vec![],
+            sql_scopes: None,
             rpc: None,
         };
         let (_, batches) = svc.execute_ticket(&claims).await.expect("execute_ticket");
@@ -1507,6 +1595,7 @@ mod tests {
             filter: base_filter.into(),
             exp_unix: 9999999999,
             denied_columns: vec![],
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "summary".into(),
                 group_by: None,
@@ -1532,6 +1621,7 @@ mod tests {
             filter: base_filter.into(),
             exp_unix: 9999999999,
             denied_columns: vec![],
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "aggregate".into(),
                 group_by: Some("share_class".into()),
@@ -1559,6 +1649,7 @@ mod tests {
             filter: base_filter.into(),
             exp_unix: 9999999999,
             denied_columns: vec!["par_value".into()],
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "page_meta".into(),
                 group_by: None,
@@ -1586,6 +1677,7 @@ mod tests {
             filter: base_filter.into(),
             exp_unix: 9999999999,
             denied_columns: vec!["par_value".into()],
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "page".into(),
                 group_by: None,
@@ -1631,6 +1723,7 @@ mod tests {
             filter: r#"{"sql":"SELECT share_class, COUNT(*) AS cnt FROM equities GROUP BY share_class ORDER BY cnt DESC"}"#.into(),
             exp_unix: 9999999999,
             denied_columns: vec![],
+            sql_scopes: None,
             rpc: Some(FlightRpcSpec {
                 op: "page".into(),
                 group_by: None,
@@ -1644,6 +1737,47 @@ mod tests {
         assert!(sql_schema.index_of("share_class").is_ok());
         assert!(sql_batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= 2);
         assert!(validate_readonly_sql("DROP TABLE equities").is_err());
+
+        // 5b. Scoped SQL Workbench ticket (`sql_scopes` RLS + CLS view enforcement)
+        let mut scopes = HashMap::new();
+        scopes.insert(
+            "equities".to_owned(),
+            SqlTableScope {
+                allowed: true,
+                predicates: vec![Predicate {
+                    col: "share_class".into(),
+                    op: "eq".into(),
+                    val: "PREFERRED".into(),
+                }],
+                denied_columns: vec!["par_value".into()],
+            },
+        );
+        let scoped_sql_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "__sql__".into(),
+            filter: r#"{"sql":"SELECT * FROM equities"}"#.into(),
+            exp_unix: 9999999999,
+            denied_columns: vec![],
+            sql_scopes: Some(scopes.clone()),
+            rpc: None,
+        };
+        let (scoped_schema, scoped_batches) = svc
+            .execute_ticket(&scoped_sql_claims)
+            .await
+            .expect("scoped sql workbench");
+        assert!(scoped_schema.index_of("par_value").is_err(), "CLS column must be stripped from Flight SQL view");
+        assert_eq!(scoped_batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+
+        let bypass_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "__sql__".into(),
+            filter: r#"{"sql":"SELECT * FROM __raw_equities"}"#.into(),
+            exp_unix: 9999999999,
+            denied_columns: vec![],
+            sql_scopes: Some(scopes),
+            rpc: None,
+        };
+        assert!(svc.execute_ticket(&bypass_claims).await.is_err(), "__raw_equities must not be queryable");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

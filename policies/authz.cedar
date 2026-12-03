@@ -14,6 +14,16 @@ permit(
 );
 
 // 2. EMEA Desk: Query & Export permitted with Row-Level Security; LiveTape denied.
+//    Read-Only SQL Workbench (`__sql__`) is also permitted & exportable, with every logical
+//    table (`equities`, `accounts`, `trades`, `venues`) scoped via Cedar RLS + CLS views.
+permit(
+    principal in Role::"emea_desk",
+    action in [Action::"SqlQuery", Action::"Export"],
+    resource is Row
+) when {
+    resource.dataset == "__sql__"
+};
+
 permit(
     principal in Role::"emea_desk",
     action in [Action::"Query", Action::"Export"],
@@ -69,9 +79,19 @@ permit(
     resource.venue == "IEX"
 };
 
+// Reference dimension table (`venues-000.csv`): read-only Query permitted for all roles
+// (while CLS rules below still strip sensitive venue columns such as `fee_bps` / `lit_market`).
+permit(
+    principal,
+    action == Action::"Query",
+    resource is Row
+) when {
+    resource.dataset == "venues-000.csv"
+};
+
 // 4. Column-Level Security (CLS): default allow column visibility for permitted rows,
 //    with explicit Cedar `forbid` rules stripping sensitive columns server-side before
-//    Arrow IPC serialization, Flight gRPC transfer, or CSV/Parquet export.
+//    Arrow IPC serialization, Flight gRPC transfer, SQL Workbench views, or CSV/Parquet export.
 permit(
     principal,
     action == Action::"ViewColumn",
@@ -88,12 +108,12 @@ forbid(
     resource.column == "external_account_number"
 };
 
-// IEX Trader cannot view proprietary venue fee schedules (`fee_bps`, `lit_market`) on Trades/Venue Join.
+// IEX Trader cannot view proprietary venue fee schedules (`fee_bps`, `lit_market`) on Trades/Venues.
 forbid(
     principal in Role::"iex_trader",
     action == Action::"ViewColumn",
     resource is Column
 ) when {
-    resource.dataset == "trades-10m.csv" &&
+    ["trades-10m.csv", "venues-000.csv"].contains(resource.dataset) &&
     ["fee_bps", "lit_market"].contains(resource.column)
 };

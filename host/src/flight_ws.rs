@@ -177,8 +177,16 @@ pub async fn ws_flight_handler(
                     .await
                 }
                 Some("summary") => {
-                    serve_datafusion_summary(socket, claims, catalog, df_engine, price_col, value_col)
-                        .await
+                    serve_datafusion_summary(
+                        socket,
+                        claims,
+                        authz,
+                        catalog,
+                        df_engine,
+                        price_col,
+                        value_col,
+                    )
+                    .await
                 }
                 _ => stream_catalog_flight(socket, claims, authz, catalog).await,
             },
@@ -363,14 +371,30 @@ fn inject_flight_denied_columns(ticket_bytes: &[u8], denied: &[String]) -> Vec<u
     ticket_bytes.to_vec()
 }
 
+pub(crate) fn inject_flight_sql_scopes(
+    ticket_bytes: &[u8],
+    scopes: &std::collections::HashMap<String, crate::authz::SqlTableScope>,
+) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(ticket_bytes) else {
+        return ticket_bytes.to_vec();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("sql_scopes".to_owned(), serde_json::json!(scopes));
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            return encoded;
+        }
+    }
+    ticket_bytes.to_vec()
+}
+
 /// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
 /// supporting pushdown RPC across all four modes (`paged`, `aggregate`, `summary`, `stream`),
-/// Cedar Column-Level Security (CLS) projection, and live CDC streaming (`live=true`).
+/// Cedar Column-Level Security (CLS) projection, scoped SQL Workbench views, and live CDC streaming (`live=true`).
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
     channel: Channel,
-    ticket_bytes: Vec<u8>,
+    mut ticket_bytes: Vec<u8>,
     claims: FlightTicketClaims,
     authz: CedarAuthorizer,
     df_engine: DataFusionEngine,
@@ -381,6 +405,10 @@ pub async fn bridge_flight_to_ws(
     live: bool,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
+    if claims.dataset == SQL_WORKBENCH_DATASET {
+        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        ticket_bytes = inject_flight_sql_scopes(&ticket_bytes, &scopes);
+    }
     let mut client = FlightClient::new(channel.clone());
 
     match mode {
@@ -875,6 +903,7 @@ pub async fn bridge_flight_to_ws(
 pub async fn serve_datafusion_summary(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
+    authz: CedarAuthorizer,
     catalog: DataCatalog,
     df_engine: DataFusionEngine,
     price_col: Option<String>,
@@ -883,7 +912,8 @@ pub async fn serve_datafusion_summary(
     let t0 = Instant::now();
     if claims.dataset == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&claims.filter).unwrap_or_default();
-        match df_engine.summarize_readonly_sql(&catalog, &sql).await {
+        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        match df_engine.summarize_readonly_sql(&catalog, &sql, &scopes).await {
             Ok(kpi_batch) => {
                 let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 return send_summary_batch(&mut ws, &kpi_batch, query_ms, "DataFusion · SQL").await;
@@ -987,7 +1017,8 @@ pub async fn serve_catalog_paged(
 
     let paged: Arc<PagedQuery> = if ds == SQL_WORKBENCH_DATASET {
         let sql = extract_sql_from_filter(&flt).unwrap_or_default();
-        match df_engine.execute_readonly_sql(&catalog, &sql).await {
+        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        match df_engine.execute_readonly_sql(&catalog, &sql, &scopes).await {
             Ok((schema, batches)) => Arc::new(PagedQuery::from_batches(schema, batches)),
             Err(err) => {
                 let err_json = serde_json::json!({

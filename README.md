@@ -1,53 +1,128 @@
-# roc-axum-arrow — Generic Data Explorer
+# roc-axum-arrow (`v1.0.0`)
 
-Schema-agnostic web application platform combining:
+A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
-- **Roc 0.1.0** (`app/`, `platform/`) — Pure TEA (Model-View-Update) + Domain-Driven Design. All business logic, domain ADTs (`Equity`, `Account`), opaque IDs (`FlightTicket`, `RowId`), declarative `Query` predicates/sorts, column display hints, and HTML views live purely in Roc. Adding a new CSV dataset requires **zero Rust changes or Cargo rebuilds**.
-- **Generic Rust / Axum 0.8 + Datastar 1.0.4 Host** (`host/`) — Compiled once into `libhost.a`. Includes:
-  - `host/src/catalog.rs`: Schema-agnostic CSV → Apache Arrow `DataCatalog` (`arrow-csv` schema inference + `arrow-select::take` slicing + generic predicate/sort IR execution for any `.csv` in `DATA_DIR`).
-  - `host/src/flight_ws.rs`: Pre-upgrade HMAC-SHA256 ticket verification (`401 Unauthorized` on failure) and schema-once Arrow IPC binary WebSocket streaming (`0x00` Schema, `0x01` Add, `0x02` Upsert, `0x03` Remove). Set `FLIGHT_ADDR` to bridge to an external Arrow Flight gRPC server instead.
-  - `host/src/ffi.rs`: Roc `0.1.0` C-ABI runtime symbols (`roc_alloc`/`roc_dealloc`/`roc_realloc`/`roc_dbg`/`roc_expect_failed`/`roc_crashed`) + `RocList` bridge to `roc_step`.
-- **Light-DOM `<arrow-grid>` Web Component** (`static/arrow-grid.js`) — Minimal zero-bundler custom element inferring defaults directly from the Arrow IPC schema, applying optional declarative `col-config` overrides from Roc, and preserving `data-ignore-morph` on the inner AG Grid v33 mount `<div>`.
-- **Mise (`mise.toml`)** — Bootstraps `roc 0.1.0` and `rust stable`, with `sources`/`outputs` caching on `host-build` so day-to-day Roc edits skip Cargo completely (~1.4s link).
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile.
 
-## Included Datasets (Pure Roc Views on One Prebuilt Host)
+---
 
-- **Equities (`equity-000.csv`, 255 rows)** — [app/Domain/Equity.roc](app/Domain/Equity.roc)
-- **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
+## Architecture at a Glance
 
-## Quick Start with `mise`
+- **Pure-Roc Control Plane (`app/`, `platform/`)** — Compiles to native machine code linked statically with `libhost.a`. All domain ADTs (`Auth`, `Equity`, `Account`, `Trade`, `VenueAnalytics`, `SqlWorkbench`), TEA `init`/`update`/`subscriptions`, declarative `Query` IR (`Eq`/`Contains`/`InList`/`JoinSpec`), URL navigation codec, and XSS-safe HTML views live purely in Roc. Zero Arrow bytes ever cross into Roc.
+- **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC session IDs, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, pre-upgrade `Origin` + HMAC-SHA256 ticket verification, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 46 / Parquet 54 / `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)**, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
+- **Standalone Arrow Flight gRPC Server (`flight-server/`)** — Out-of-process Apache Arrow Flight + DataFusion 46 + Parquet 54 engine executing `page_meta`, `page`, `aggregate`, `summary`, `live_cdc`, and Cedar-scoped `__sql__` SQL Workbench views remotely over gRPC (~13.9 MB host RSS at 10M-row scale).
+- **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Three synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet export) isolated with `data-ignore` + `data-ignore-morph`.
 
-1. **Install toolchains (`roc 0.1.0` + `rust stable`):**
-   ```bash
-   mise trust
-   mise install
-   ```
-2. **Compile the generic host once & run:**
-   ```bash
-   mise run run
-   ```
-   Open `http://127.0.0.1:3000`.
-3. **Fast Roc-only inner loop (zero Cargo invocation):**
-   ```bash
-   mise run roc-test   # ~25ms
-   mise run dev        # ~1.4s Roc-only link & run against prebuilt libhost.a
-   ```
-   `mise run build` and `mise run run` also automatically skip `host-build` whenever `host/` has not changed.
+---
 
-## Adding Another CSV Dataset (Roc-Only)
+## Included Views (5 Pure-Roc Tabs)
 
-1. Drop `<dataset>.csv` into `DATA_DIR` (defaults to repo root).
-2. Add a pure Roc domain module under `app/Domain/` that maps your domain ADTs into `pf.Query.Predicate` / `pf.Query.SortSpec` values and column formatting hints (`col-config`).
-3. Wire it into `ActiveView` in `app/main.roc` and run `mise run dev` — no Rust edits or Cargo rebuilds required.
+1. **Equities (`equity-000.csv`, 255 rows)** — [app/Domain/Equity.roc](app/Domain/Equity.roc)
+2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
+3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
+4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
+5. **SQL Workbench (DataFusion Read-Only SQL, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+
+---
+
+## Governance: AWS Cedar 4.15 RBAC + RLS + CLS
+
+Policies live in [policies/authz.cedar](policies/authz.cedar) (override via `CEDAR_POLICY_FILE`, hot-reloaded live every 500 ms with zero restart):
+
+| Role | Datasets & Row-Level Security (RLS) | Column-Level Security (CLS) | Actions |
+| :--- | :--- | :--- | :--- |
+| **`admin`** | Unrestricted across all tables | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery` |
+| **`emea_desk`** | Equities (`voting_rights == true`), Accounts (`EUR`/`GBP`), Trades (`NYSE`/`BATS`), Venues | Hides `external_account_number` on `accounts` (grid, export, and SQL Workbench views) | `Query`, `Export`, `SqlQuery` (scoped RLS+CLS views); **`LiveTape` denied (`403`)** |
+| **`iex_trader`** | Equities (all), Accounts (`USD`), Trades (`IEX`), Venues | Hides `fee_bps`, `lit_market` on `trades` & `venues` | `Query`, `LiveTape`; **`Export` on trades & `SqlQuery` denied (`403`)** |
+
+---
+
+## Quick Start
+
+### 1. Local Development with `mise`
+
+```bash
+mise trust
+mise install
+
+# Optional: convert trades-10m.csv (319 MB) -> Zstd trades-10m.parquet (15.9 MB, 20.1x smaller)
+mise run convert-parquet
+
+# Build libhost.a once, link ./data-explorer, and start on http://127.0.0.1:3000
+mise run run
+```
+
+Fast Roc-only iteration (~2s rebuild, zero Cargo invocation, with dev SSE session replay):
+```bash
+mise run roc-test   # ~4-10 ms (72 pure Roc unit tests)
+mise run dev        # Roc-only rebuild + DEV_REPLAY_FILE=.dev-replay.jsonl
+```
+
+### 2. Running with the Standalone Arrow Flight gRPC Server
+
+Terminal 1:
+```bash
+mise run flight-server
+# Listens on 127.0.0.1:8815 (override with FLIGHT_BIND_ADDR)
+```
+
+Terminal 2:
+```bash
+FLIGHT_ADDR=http://127.0.0.1:8815 ./data-explorer
+# Serves UI on http://127.0.0.1:3000 with full Arrow Flight Pushdown + Live CDC
+```
+
+### 3. Docker Compose (2-Service Production Stack)
+
+```bash
+docker compose up --build
+```
+Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar`, JSONL audit trail (`AUDIT_LOG_FILE`), health checks, and Prometheus `/metrics/prometheus`.
+
+---
+
+## Testing & Verification
+
+```bash
+# Run all 105 unit & integration tests (72 Roc + 32 Rust host + 1 Arrow Flight gRPC)
+mise run test
+
+# Run full Playwright E2E suite (zero-CDN, 3-island sync, RLS/CLS, SQL Workbench, Cedar hot-reload, Prometheus)
+BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests/e2e/smoke.spec.mjs
+```
+
+---
+
+## Key Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `BIND_ADDR` | `127.0.0.1:3000` | HTTP/SSE/WebSocket listen address (`data-explorer`) |
+| `DATA_DIR` | `.` | Directory containing `.parquet` / `.csv` datasets |
+| `FLIGHT_ADDR` | *(unset)* | Optional Arrow Flight gRPC server URL (e.g. `http://127.0.0.1:8815`) |
+| `FLIGHT_BIND_ADDR` | `127.0.0.1:8815` | gRPC listen address (`flight-server`) |
+| `TICKET_SECRET` | `dev-only-secret` | HMAC-SHA256 signing key (required non-default when `APP_ENV=production`) |
+| `APP_ENV` | `development` | Set to `production` to enforce non-default `TICKET_SECRET` |
+| `ALLOWED_ORIGIN` | *(matches `Host`)* | Optional comma-separated allowed `Origin` values for CSRF/CSWSH guard |
+| `CEDAR_POLICY_FILE` | `policies/authz.cedar` | External `.cedar` policy file (hot-reloaded every 500 ms) |
+| `AUDIT_LOG_FILE` | *(unset)* | Optional path for structured JSONL Cedar authorization audit logs |
+| `AUTH_JWT_SECRET` | *(unset)* | Optional HS256/384/512 JWT signing secret (enables fail-closed AuthN & role lock) |
+| `AUTH_JWKS_URL` | *(unset)* | Optional OIDC JWKS URL for RS256/ES256 JWT verification (`AUTH_JWT_ISSUER`, `AUTH_JWT_AUDIENCE`) |
+| `SESSION_IDLE_TTL_SECS` | `300` | Idle disconnected TEA session eviction timeout |
+| `DEV_REPLAY_FILE` | *(unset)* | Optional dev SSE action replay log (set automatically by `mise run dev`) |
+
+---
 
 ## Available `mise` Tasks
 
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all Roc (`roc test`) and Rust (`cargo test`) unit tests |
-| `mise run host-build` | Build generic `libhost.a` (skipped automatically when `host/` is unchanged) |
+| `mise run test` | Run all 105 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |
-| `mise run dev` | Fast Roc-only `roc run app/main.roc` against prebuilt `libhost.a` |
+| `mise run dev` | Fast Roc-only `roc run app/main.roc` with SSE action replay |
 | `mise run build` | Ensure `libhost.a` is up-to-date, then link `./data-explorer` |
-| `mise run run` | Ensure `libhost.a` is up-to-date, then launch the server |
+| `mise run run` | Ensure `libhost.a` is up-to-date, then start `./data-explorer` |
+| `mise run flight-server` | Launch standalone Arrow Flight gRPC server (`flight-server/`) |
+| `mise run convert-parquet` | Convert `trades-10m.csv` → Zstd `trades-10m.parquet` |

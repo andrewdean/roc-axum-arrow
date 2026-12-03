@@ -58,11 +58,33 @@ impl AuthzAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RlsPredicate {
     pub col: String,
     pub op: String,
     pub val: String,
+}
+
+/// Logical tables exposed inside the Read-Only DataFusion SQL Workbench, mapped to their
+/// underlying catalog dataset identifiers so Cedar RLS (`Action::"Query"`) and CLS
+/// (`Action::"ViewColumn"`) policies govern ad-hoc SQL identically to structured tabs.
+pub const SQL_LOGICAL_TABLES: &[(&str, &str)] = &[
+    ("equities", "equity-000.csv"),
+    ("accounts", "account-000.csv"),
+    ("trades", "trades-10m.csv"),
+    ("venues", "venues-000.csv"),
+];
+
+/// Compiled per-table Cedar RLS + CLS scope passed to DataFusion (both embedded and remote
+/// Arrow Flight `flight-server`) so every SQL Workbench table is registered as an
+/// un-bypassable scoped view for the authenticated principal/role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SqlTableScope {
+    pub allowed: bool,
+    #[serde(default)]
+    pub predicates: Vec<RlsPredicate>,
+    #[serde(default)]
+    pub denied_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +490,107 @@ impl CedarAuthorizer {
         }
     }
 
+    /// Partial-evaluates Cedar CLS (`Action::"ViewColumn"`, `resource.column == Unknown("column")`)
+    /// to extract the exact set of forbidden column names for `(principal, role, dataset)` without
+    /// requiring local table schemas. Returns `None` (fail-closed) if all columns are denied or an
+    /// unrepresentable `forbid` residual remains.
+    pub fn denied_columns_partial(
+        &self,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+    ) -> Option<Vec<String>> {
+        let _ = self.reload_if_changed();
+        let policy_set = self.inner.read().ok()?.policy_set.clone();
+        let norm_role = Self::normalize_role(role);
+        let eff_principal = if principal.trim().is_empty() {
+            norm_role.as_str()
+        } else {
+            principal.trim()
+        };
+        let (request, entities) =
+            build_partial_column_request(eff_principal, &norm_role, dataset).ok()?;
+        let authorizer = Authorizer::new();
+        let partial = authorizer.is_authorized_partial(&request, &policy_set, &entities);
+
+        match partial.decision() {
+            Some(Decision::Allow) => Some(Vec::new()),
+            Some(Decision::Deny) => None,
+            None => {
+                let mut denied: Vec<String> = Vec::new();
+                for residual in partial.nontrivial_residuals() {
+                    if residual.effect() != Effect::Forbid {
+                        continue;
+                    }
+                    let json = residual.to_json().ok()?;
+                    let preds = compile_residual_policy_json(&json)?;
+                    if preds.is_empty() {
+                        return None;
+                    }
+                    for pred in preds {
+                        if pred.col != "column" {
+                            return None;
+                        }
+                        match pred.op.as_str() {
+                            "eq" => {
+                                if !denied.contains(&pred.val) {
+                                    denied.push(pred.val);
+                                }
+                            }
+                            "in" => {
+                                for item in pred.val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    if !denied.iter().any(|d| d == item) {
+                                        denied.push(item.to_owned());
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                denied.sort();
+                Some(denied)
+            }
+        }
+    }
+
+    /// Compiles per-table Cedar RLS (`Action::"Query"`) + CLS (`Action::"ViewColumn"`) scopes
+    /// for all logical SQL Workbench tables (`equities`, `accounts`, `trades`, `venues`).
+    pub fn sql_table_scopes(
+        &self,
+        principal: &str,
+        role: &str,
+    ) -> HashMap<String, SqlTableScope> {
+        let mut scopes = HashMap::with_capacity(SQL_LOGICAL_TABLES.len());
+        for &(alias, source) in SQL_LOGICAL_TABLES {
+            let decision =
+                self.authorize_principal(principal, role, AuthzAction::Query, source, false);
+            let scope = match decision {
+                AuthzDecision::Deny => SqlTableScope::default(),
+                AuthzDecision::AllowUnrestricted => match self.denied_columns_partial(principal, role, source) {
+                    Some(denied_columns) => SqlTableScope {
+                        allowed: true,
+                        predicates: Vec::new(),
+                        denied_columns,
+                    },
+                    None => SqlTableScope::default(),
+                },
+                AuthzDecision::AllowWithRls(predicates) => {
+                    match self.denied_columns_partial(principal, role, source) {
+                        Some(denied_columns) => SqlTableScope {
+                            allowed: true,
+                            predicates,
+                            denied_columns,
+                        },
+                        None => SqlTableScope::default(),
+                    }
+                }
+            };
+            scopes.insert(alias.to_owned(), scope);
+        }
+        scopes
+    }
+
     /// Projects an Arrow `Schema` against Cedar Column-Level Security (`Action::"ViewColumn"`).
     /// Returns `(projected_schema, Some(keep_indices))` when at least one column is denied, or
     /// `(schema.clone(), None)` when all columns are visible (zero overhead).
@@ -630,6 +753,56 @@ fn build_column_request(
     col_attrs.insert(
         "column".to_owned(),
         RestrictedExpression::new_string(column.to_owned()),
+    );
+    let col_entity = Entity::new(col_uid.clone(), col_attrs, HashSet::new())?;
+
+    let entities = Entities::from_entities([role_entity, user_entity, col_entity], None)?;
+    let request = Request::new(
+        user_uid,
+        action_uid,
+        col_uid,
+        CedarContext::empty(),
+        None,
+    )?;
+    Ok((request, entities))
+}
+
+fn build_partial_column_request(
+    principal: &str,
+    role: &str,
+    dataset: &str,
+) -> Result<(Request, Entities)> {
+    let role_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Role")?,
+        EntityId::from_str(role)?,
+    );
+    let user_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("User")?,
+        EntityId::from_str(principal)?,
+    );
+    let action_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Action")?,
+        EntityId::from_str("ViewColumn")?,
+    );
+    let col_uid = EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Column")?,
+        EntityId::from_str(&format!("{dataset}:*"))?,
+    );
+
+    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
+    let user_entity = Entity::new(
+        user_uid.clone(),
+        HashMap::new(),
+        HashSet::from([role_uid]),
+    )?;
+    let mut col_attrs: HashMap<String, RestrictedExpression> = HashMap::new();
+    col_attrs.insert(
+        "dataset".to_owned(),
+        RestrictedExpression::new_string(dataset.to_owned()),
+    );
+    col_attrs.insert(
+        "column".to_owned(),
+        RestrictedExpression::new_unknown("column"),
     );
     let col_entity = Entity::new(col_uid.clone(), col_attrs, HashSet::new())?;
 
@@ -1032,6 +1205,49 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
         assert_eq!(
             authz.cls_badge_for("bob", "iex_trader", "trades-10m.csv", &venue_cols),
             "CLS: fee_bps, lit_market hidden"
+        );
+    }
+
+    #[test]
+    fn cedar_sql_table_scopes_enforce_rls_and_cls_per_role() {
+        let authz = CedarAuthorizer::load(None).expect("load embedded cedar policies");
+
+        // Admin: unrestricted across all 4 logical tables with zero denied columns
+        let admin_scopes = authz.sql_table_scopes("admin", "admin");
+        for alias in ["equities", "accounts", "trades", "venues"] {
+            let s = admin_scopes.get(alias).expect("scope present");
+            assert!(s.allowed);
+            assert!(s.predicates.is_empty());
+            assert!(s.denied_columns.is_empty());
+        }
+
+        // EMEA Desk: permitted SqlQuery; accounts scoped to EUR/GBP + hides external_account_number;
+        // trades scoped to NYSE/BATS; equities scoped to voting_rights=true; venues allowed.
+        let emea_caps = authz.capabilities_for("emea_desk", "__sql__");
+        assert!(emea_caps.can_sql_query);
+        assert!(emea_caps.can_export);
+        let emea_scopes = authz.sql_table_scopes("alice", "emea_desk");
+        let emea_acct = emea_scopes.get("accounts").unwrap();
+        assert!(emea_acct.allowed);
+        assert_eq!(emea_acct.predicates.len(), 1);
+        assert_eq!(emea_acct.predicates[0].col, "currency_code");
+        assert_eq!(emea_acct.denied_columns, vec!["external_account_number".to_owned()]);
+        let emea_trades = emea_scopes.get("trades").unwrap();
+        assert!(emea_trades.allowed);
+        assert_eq!(emea_trades.predicates[0].col, "venue");
+        assert!(emea_scopes.get("venues").unwrap().allowed);
+
+        // IEX Trader: SqlQuery denied by default; even if hot-reloaded, trades & venues hide fee_bps & lit_market!
+        let iex_caps = authz.capabilities_for("iex_trader", "__sql__");
+        assert!(!iex_caps.can_sql_query);
+        let iex_scopes = authz.sql_table_scopes("bob", "iex_trader");
+        assert_eq!(
+            iex_scopes.get("trades").unwrap().denied_columns,
+            vec!["fee_bps".to_owned(), "lit_market".to_owned()]
+        );
+        assert_eq!(
+            iex_scopes.get("venues").unwrap().denied_columns,
+            vec!["fee_bps".to_owned(), "lit_market".to_owned()]
         );
     }
 }

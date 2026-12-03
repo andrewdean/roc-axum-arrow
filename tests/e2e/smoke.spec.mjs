@@ -136,21 +136,40 @@ async function run() {
     }
   }
 
-  // 7b. Cedar-gated DataFusion SQL Workbench tab:
+  // 7b. Cedar-gated DataFusion SQL Workbench tab (with per-user Cedar RLS + CLS scoped views!):
   //     - Denied for IEX Trader (`SQL Workbench Denied by AWS Cedar`).
-  //     - Permitted for Admin: executes default Venue VWAP join + custom read-only SQL!
+  //     - Permitted for EMEA Desk with scoped RLS+CLS views:
+  //         * Default Venue VWAP Join shows ONLY NYSE & BATS (never IEX or NASDAQ).
+  //         * `SELECT * FROM accounts LIMIT 5` returns ONLY EUR/GBP and omits `external_account_number`.
+  //     - Permitted for Admin (unscoped): sees USD + EUR + GBP.
   await page.getByRole('tab', { name: /SQL Workbench/ }).click();
   await page.waitForFunction(() => {
     const tb = document.querySelector('#toolbar')?.textContent || '';
     return tb.includes('SQL Workbench Denied by AWS Cedar');
   }, undefined, { timeout: 10000 });
 
-  await page.getByRole('button', { name: 'Admin' }).click();
+  await page.getByRole('button', { name: 'EMEA Desk' }).click();
   await page.waitForFunction(() => {
     const grid = document.querySelector('#live-grid')?.textContent || '';
-    return grid.includes('Investors Exchange') && grid.includes('New York Stock Exchange');
+    return grid.includes('New York Stock Exchange')
+      && grid.includes('Cboe BZX Equities')
+      && !grid.includes('Investors Exchange')
+      && !grid.includes('Nasdaq Global Select');
   }, undefined, { timeout: 15000 });
 
+  await page.locator('#sql-editor').fill('SELECT * FROM accounts LIMIT 10');
+  await page.locator('#run-sql-btn').click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return (grid.includes('EUR') || grid.includes('GBP')) && !grid.includes('USD');
+  }, undefined, { timeout: 15000 });
+  const sqlEmeaHeaders = await page.locator('#live-grid .ag-header-cell-text').allTextContents();
+  assert.ok(
+    !sqlEmeaHeaders.some((h) => h.toLowerCase().includes('external_account_number')),
+    `Cedar CLS must strip external_account_number from EMEA Desk SQL Workbench view, got headers: ${sqlEmeaHeaders.join(', ')}`
+  );
+
+  await page.getByRole('button', { name: 'Admin' }).click();
   await page.locator('#sql-editor').fill('SELECT currency_code, COUNT(*) AS cnt FROM accounts GROUP BY currency_code ORDER BY cnt DESC');
   await page.locator('#run-sql-btn').click();
   await page.waitForFunction(() => {

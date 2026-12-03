@@ -2,17 +2,20 @@
 //! joins, SQL-grade filter/sort/limit execution, group-by aggregation, and KPI /
 //! VWAP / Notional summaries (`mode=summary`, `mode=aggregate`, `mode=paged`).
 
-use crate::catalog::{DataCatalog, QueryEnvelope};
+use crate::{
+    authz::{SQL_LOGICAL_TABLES, SqlTableScope},
+    catalog::{DataCatalog, QueryEnvelope},
+};
 use anyhow::{Context, Result};
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
-    datasource::MemTable,
+    datasource::{MemTable, ViewTable},
     functions_aggregate::expr_fn::{avg, count, max, min, sum},
     logical_expr::{JoinType, Operator, binary_expr, col, lit},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, cast, lower},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 /// Fixed 1-row Arrow schema returned by `mode=summary` (`<arrow-kpi>` island).
 pub fn kpi_summary_schema() -> Arc<Schema> {
@@ -324,34 +327,83 @@ pub fn extract_sql_from_filter(filter_json: &str) -> Option<String> {
 }
 
 impl DataFusionEngine {
-    async fn register_sql_catalog(
+    async fn register_sql_catalog_scoped(
         &self,
         ctx: &SessionContext,
         catalog: &DataCatalog,
+        scopes: &HashMap<String, SqlTableScope>,
     ) -> Result<()> {
-        for (alias, source) in [
-            ("equities", "equity-000.csv"),
-            ("accounts", "account-000.csv"),
-            ("trades", "trades-10m.csv"),
-            ("venues", "venues-000.csv"),
-        ] {
-            if self.register_named_source(ctx, catalog, alias, source).await.is_err() {
-                // Skip optional tables not present in DATA_DIR (e.g. minimal fixtures).
+        for &(alias, source) in SQL_LOGICAL_TABLES {
+            let Some(scope) = scopes.get(alias) else {
+                continue;
+            };
+            if !scope.allowed {
+                continue;
             }
+            if scope.predicates.is_empty() && scope.denied_columns.is_empty() {
+                let _ = self.register_named_source(ctx, catalog, alias, source).await;
+                continue;
+            }
+
+            // Register under a temporary raw name, wrap RLS predicates + CLS column projection
+            // into a DataFusion `ViewTable`, register under `alias`, and deregister the raw table
+            // so user SQL can never bypass Cedar RLS or CLS!
+            let raw_name = format!("__raw_{alias}");
+            let Ok(raw_schema) = self
+                .register_named_source(ctx, catalog, &raw_name, source)
+                .await
+            else {
+                continue;
+            };
+            let mut df = match ctx.table(&raw_name).await {
+                Ok(d) => d,
+                Err(_) => {
+                    let _ = ctx.deregister_table(&raw_name);
+                    continue;
+                }
+            };
+            let mut filter_exprs = Vec::new();
+            for p in &scope.predicates {
+                if let Some(expr) = compile_predicate_expr(&raw_schema, &p.col, &p.op, &p.val) {
+                    filter_exprs.push(expr);
+                }
+            }
+            if let Some(combined) = filter_exprs.into_iter().reduce(|a, b| a.and(b)) {
+                df = df.filter(combined)?;
+            }
+            if !scope.denied_columns.is_empty() {
+                let keep_exprs: Vec<datafusion::logical_expr::Expr> = raw_schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !scope.denied_columns.iter().any(|d| d == f.name()))
+                    .map(|f| typed_col(f.name()))
+                    .collect();
+                if keep_exprs.is_empty() {
+                    let _ = ctx.deregister_table(&raw_name);
+                    continue;
+                }
+                df = df.select(keep_exprs)?;
+            }
+            let view = ViewTable::try_new(df.into_unoptimized_plan(), None)?;
+            let _ = ctx.deregister_table(&raw_name);
+            ctx.register_table(alias, Arc::new(view))?;
         }
         Ok(())
     }
 
     /// Executes a validated read-only SQL query across the logical catalog tables
-    /// (`equities`, `accounts`, `trades`, `venues`), capped at `MAX_SQL_ROWS`.
+    /// (`equities`, `accounts`, `trades`, `venues`), each scoped via Cedar RLS + CLS views,
+    /// capped at `MAX_SQL_ROWS`.
     pub async fn execute_readonly_sql(
         &self,
         catalog: &DataCatalog,
         raw_sql: &str,
+        scopes: &HashMap<String, SqlTableScope>,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let cleaned = validate_readonly_sql(raw_sql)?;
         let ctx = self.new_context();
-        self.register_sql_catalog(&ctx, catalog).await?;
+        self.register_sql_catalog_scoped(&ctx, catalog, scopes)
+            .await?;
         let df = ctx.sql(&cleaned).await?;
         ensure_readonly_logical_plan(df.logical_plan())?;
         let df = df.limit(0, Some(MAX_SQL_ROWS))?;
@@ -365,8 +417,9 @@ impl DataFusionEngine {
         &self,
         catalog: &DataCatalog,
         raw_sql: &str,
+        scopes: &HashMap<String, SqlTableScope>,
     ) -> Result<RecordBatch> {
-        let (schema, batches) = self.execute_readonly_sql(catalog, raw_sql).await?;
+        let (schema, batches) = self.execute_readonly_sql(catalog, raw_sql, scopes).await?;
         self.summarize_batches(schema, batches, None, None).await
     }
 }
@@ -830,12 +883,17 @@ mod tests {
         assert!(validate_readonly_sql("   ").is_err());
         assert!(validate_readonly_sql("SELECT * FROM equities;").is_ok());
 
+        let authz = crate::authz::CedarAuthorizer::load(None).expect("load cedar");
         let catalog = DataCatalog::new("..");
         let engine = DataFusionEngine::new("..");
+
+        // 1. Admin: unscoped query across equities
+        let admin_scopes = authz.sql_table_scopes("admin", "admin");
         let (schema, batches) = engine
             .execute_readonly_sql(
                 &catalog,
                 "SELECT share_class, COUNT(*) AS cnt FROM equities GROUP BY share_class ORDER BY cnt DESC",
+                &admin_scopes,
             )
             .await
             .expect("readonly sql");
@@ -843,5 +901,52 @@ mod tests {
         assert!(schema.index_of("cnt").is_ok());
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert!(rows >= 2);
+
+        // 2. EMEA Desk: scoped SQL views enforce BOTH Cedar RLS (EUR/GBP only) AND CLS (no external_account_number)!
+        let emea_scopes = authz.sql_table_scopes("alice", "emea_desk");
+        let (acct_schema, acct_batches) = engine
+            .execute_readonly_sql(&catalog, "SELECT * FROM accounts", &emea_scopes)
+            .await
+            .expect("emea accounts sql");
+        assert!(
+            acct_schema.index_of("external_account_number").is_err(),
+            "Cedar CLS must omit external_account_number from EMEA Desk SQL view"
+        );
+        let cur_idx = acct_schema.index_of("currency_code").unwrap();
+        let mut acct_rows = 0usize;
+        for b in &acct_batches {
+            let col = b
+                .column(cur_idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..b.num_rows() {
+                let c = col.value(i);
+                assert!(
+                    c == "EUR" || c == "GBP",
+                    "Cedar RLS must restrict EMEA Desk SQL accounts to EUR/GBP, got {c}"
+                );
+                acct_rows += 1;
+            }
+        }
+        assert!(acct_rows > 0, "expected EUR/GBP accounts for EMEA Desk");
+
+        // Direct reference to CLS-denied column or internal raw table must fail cleanly!
+        assert!(
+            engine
+                .execute_readonly_sql(
+                    &catalog,
+                    "SELECT external_account_number FROM accounts",
+                    &emea_scopes,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute_readonly_sql(&catalog, "SELECT * FROM __raw_accounts", &emea_scopes)
+                .await
+                .is_err()
+        );
     }
 }
