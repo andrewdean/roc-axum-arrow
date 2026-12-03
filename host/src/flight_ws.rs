@@ -250,8 +250,11 @@ impl FlightUpgrade<RawUpgrade> {
         }
     }
 
-    fn check_origin(self) -> Result<FlightUpgrade<OriginChecked>, StatusCode> {
-        if !crate::is_allowed_origin(&self.state.headers) {
+    fn check_origin(
+        self,
+        allowed: &crate::AllowedOrigins,
+    ) -> Result<FlightUpgrade<OriginChecked>, StatusCode> {
+        if !allowed.is_allowed(&self.state.headers) {
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(FlightUpgrade {
@@ -319,7 +322,7 @@ impl FlightUpgrade<AuthorizedUpgrade> {
         let flight_channel = if uses_host_virtual_table {
             None
         } else {
-            app.flight_channel.clone()
+            app.flight_transport.channel()
         };
         let http_metrics = app.security.http_metrics.clone();
 
@@ -344,7 +347,7 @@ pub async fn ws_flight_handler(
     State(app): State<AppState>,
 ) -> Result<impl IntoResponse, StatusCode> {
     Ok(FlightUpgrade::new(ws, headers, q)
-        .check_origin()?
+        .check_origin(&app.allowed_origins)?
         .verify_ticket(&app.signer)?
         .authorize_cedar(&app.authz)?
         .upgrade(app))
@@ -1402,7 +1405,7 @@ async fn serve_catalog_paged(
                     .await;
             }
         }
-    } else if app.use_datafusion_paged || filter_has_join(&flt) {
+    } else if app.paged_engine.is_datafusion() || filter_has_join(&flt) {
         let (schema, batches) = app.df_engine.query_batches(&app.catalog, &ds, &flt).await?;
         Arc::new(PagedQuery::from_batches(schema, batches))
     } else {

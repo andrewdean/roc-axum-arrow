@@ -5,13 +5,12 @@
 //! - When JWT/OIDC auth IS configured, verifies `Authorization: Bearer <jwt>` or
 //!   `Cookie: <AUTH_COOKIE_NAME>=<jwt>` (default `auth_token`), extracts `sub` and `role`
 //!   (or `roles[0]` / `groups[0]`), binds the Cedar principal `User::"<sub>"` in `Role::"<role>"`,
-//!   and locks the session role (`role_locked = true`) so client `/set-role` requests are denied.
+//!   and locks the session role (`AuthMethod::Jwt`) so client `/set-role` requests are denied.
 
-use crate::authz::CedarAuthorizer;
+use crate::{authz::CedarAuthorizer, security::DeployEnv, tickets::HmacSecret};
 use anyhow::{Context, Result};
 use axum::http::{HeaderMap, StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,22 +21,168 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use thiserror::Error;
 use tokio::sync::RwLock;
 
-type HmacSha256 = Hmac<Sha256>;
 static OIDC_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 const OIDC_TX_COOKIE_NAME: &str = "oidc_tx";
 const OIDC_TX_TTL_SECS: u64 = 300;
-
+const DEFAULT_AUTH_COOKIE_NAME: &str = "auth_token";
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+// ---------------------------------------------------------------------------
+// Domain Errors, ADTs & Boundary Newtypes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AuthError {
+    #[error("missing or empty OIDC callback parameters")]
+    InvalidCallbackParams,
+    #[error("authentication failed")]
+    Unauthorized,
+    #[error("upstream OIDC identity provider error")]
+    UpstreamProvider,
+}
+
+impl From<AuthError> for StatusCode {
+    fn from(err: AuthError) -> Self {
+        match err {
+            AuthError::InvalidCallbackParams => StatusCode::BAD_REQUEST,
+            AuthError::Unauthorized => StatusCode::UNAUTHORIZED,
+            AuthError::UpstreamProvider => StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
+/// How the caller's identity was established; encodes role-locking directly in the type.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AuthMethod {
+    Jwt,
+    TrustedHeader { role_locked: bool },
+    Demo,
+}
+
+impl AuthMethod {
+    pub const fn is_role_locked(self) -> bool {
+        match self {
+            Self::Jwt => true,
+            Self::TrustedHeader { role_locked } => role_locked,
+            Self::Demo => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jwt => "jwt",
+            Self::TrustedHeader { .. } => "header",
+            Self::Demo => "demo",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal {
     pub subject: String,
     pub role: String,
-    pub role_locked: bool,
-    pub auth_method: &'static str,
+    pub method: AuthMethod,
 }
+
+impl AuthenticatedPrincipal {
+    pub const fn is_role_locked(&self) -> bool {
+        self.method.is_role_locked()
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CookieSecurity {
+    Secure,
+    InsecureDev,
+}
+
+impl From<DeployEnv> for CookieSecurity {
+    fn from(env: DeployEnv) -> Self {
+        match env {
+            DeployEnv::Production => Self::Secure,
+            DeployEnv::Development => Self::InsecureDev,
+        }
+    }
+}
+
+/// Sanitized same-origin relative redirect target (guaranteed leading `/`, never `//`, no CRLF).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeReturnPath(String);
+
+impl SafeReturnPath {
+    pub fn parse_or_root(raw: Option<&str>) -> Self {
+        let trimmed = raw.unwrap_or("/").trim();
+        if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains(['\r', '\n'])
+        {
+            Self(trimmed.to_owned())
+        } else {
+            Self("/".to_owned())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// PKCE code verifier paired with its `S256` challenge derivation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PkceVerifier(String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PkceChallenge(String);
+
+impl PkceVerifier {
+    fn generate(secret: &HmacSecret) -> Self {
+        Self(generate_random_b64url(secret, 32))
+    }
+
+    fn s256_challenge(&self) -> PkceChallenge {
+        PkceChallenge(pkce_s256_challenge(&self.0))
+    }
+
+    fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl PkceChallenge {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Named outcome of `OidcClient::start_login`.
+#[derive(Debug, Clone)]
+pub struct OidcLoginRedirect {
+    pub authorize_url: String,
+    pub tx_set_cookie: String,
+}
+
+/// Named outcome of `OidcClient::finish_callback`.
+#[derive(Debug, Clone)]
+pub struct OidcCallbackOutcome {
+    pub return_to: SafeReturnPath,
+    pub auth_set_cookie: String,
+    pub clear_tx_cookie: String,
+    pub principal: AuthenticatedPrincipal,
+}
+
+/// Named outcome of `OidcClient::logout_redirect`.
+#[derive(Debug, Clone)]
+pub struct OidcLogoutRedirect {
+    pub target_url: String,
+    pub clear_auth_cookie: String,
+    pub clear_tx_cookie: String,
+}
+
+// ---------------------------------------------------------------------------
+// JWT / JWKS Authenticator ADTs
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct JwtClaims {
@@ -51,25 +196,78 @@ struct JwtClaims {
     groups: Vec<String>,
 }
 
+struct JwtConfig {
+    issuer: Option<String>,
+    audience: Option<String>,
+    cookie_name: String,
+}
+
+impl JwtConfig {
+    fn new(issuer: Option<String>, audience: Option<String>, cookie_name: Option<String>) -> Self {
+        Self {
+            issuer: issuer.filter(|s| !s.trim().is_empty()),
+            audience: audience.filter(|s| !s.trim().is_empty()),
+            cookie_name: cookie_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_AUTH_COOKIE_NAME.to_owned()),
+        }
+    }
+}
+
+enum JwksSource {
+    StaticUrl(String),
+    OidcDiscovery {
+        issuer_url: String,
+        discovered_uri: Arc<RwLock<Option<(Instant, String)>>>,
+    },
+}
+
+impl JwksSource {
+    async fn resolve_url(&self, http: &reqwest::Client) -> Option<String> {
+        match self {
+            Self::StaticUrl(url) => Some(url.clone()),
+            Self::OidcDiscovery {
+                issuer_url,
+                discovered_uri,
+            } => {
+                if let Some((fetched_at, url)) = discovered_uri.read().await.as_ref()
+                    && fetched_at.elapsed() < JWKS_CACHE_TTL
+                {
+                    return Some(url.clone());
+                }
+                let well_known = format!(
+                    "{}/.well-known/openid-configuration",
+                    issuer_url.trim_end_matches('/')
+                );
+                let resp = http.get(&well_known).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let doc: OidcEndpoints = resp.json().await.ok()?;
+                let jwks = doc.jwks_uri.filter(|s| !s.trim().is_empty())?;
+                *discovered_uri.write().await = Some((Instant::now(), jwks.clone()));
+                Some(jwks)
+            }
+        }
+    }
+}
+
+enum JwtVerifier {
+    Hs256(DecodingKey),
+    Jwks {
+        source: JwksSource,
+        http: reqwest::Client,
+        cache: Arc<RwLock<Option<(Instant, JwkSet)>>>,
+    },
+}
+
 enum AuthMode {
     Disabled {
         lock_header_role: bool,
     },
-    Hs256 {
-        decoding_key: DecodingKey,
-        issuer: Option<String>,
-        audience: Option<String>,
-        cookie_name: String,
-    },
-    Jwks {
-        jwks_url: Option<String>,
-        oidc_issuer: Option<String>,
-        discovered_jwks: Arc<RwLock<Option<(Instant, String)>>>,
-        http: reqwest::Client,
-        cache: Arc<RwLock<Option<(Instant, JwkSet)>>>,
-        issuer: Option<String>,
-        audience: Option<String>,
-        cookie_name: String,
+    Jwt {
+        cfg: JwtConfig,
+        verifier: JwtVerifier,
     },
 }
 
@@ -95,84 +293,54 @@ impl JwtAuthenticator {
         cookie_name: Option<String>,
     ) -> Self {
         Self {
-            mode: Arc::new(AuthMode::Hs256 {
-                decoding_key: DecodingKey::from_secret(secret.as_bytes()),
-                issuer: issuer.filter(|s| !s.trim().is_empty()),
-                audience: audience.filter(|s| !s.trim().is_empty()),
-                cookie_name: cookie_name
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "auth_token".to_owned()),
+            mode: Arc::new(AuthMode::Jwt {
+                cfg: JwtConfig::new(issuer, audience, cookie_name),
+                verifier: JwtVerifier::Hs256(DecodingKey::from_secret(secret.as_bytes())),
             }),
         }
     }
 
     pub fn from_env() -> Result<Self> {
-        let issuer = std::env::var("AUTH_JWT_ISSUER")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let audience = std::env::var("AUTH_JWT_AUDIENCE")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let cookie_name = std::env::var("AUTH_COOKIE_NAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "auth_token".to_owned());
+        let issuer = env_non_empty("AUTH_JWT_ISSUER");
+        let audience = env_non_empty("AUTH_JWT_AUDIENCE");
+        let cookie_name = env_non_empty("AUTH_COOKIE_NAME");
 
-        if let Ok(jwks_url) = std::env::var("AUTH_JWKS_URL")
-            && !jwks_url.trim().is_empty()
-        {
+        if let Some(jwks_url) = env_non_empty("AUTH_JWKS_URL") {
             let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .context("failed to build HTTP client for AUTH_JWKS_URL")?;
             return Ok(Self {
-                mode: Arc::new(AuthMode::Jwks {
-                    jwks_url: Some(jwks_url.trim().to_owned()),
-                    oidc_issuer: None,
-                    discovered_jwks: Arc::new(RwLock::new(None)),
-                    http,
-                    cache: Arc::new(RwLock::new(None)),
-                    issuer,
-                    audience,
-                    cookie_name,
+                mode: Arc::new(AuthMode::Jwt {
+                    cfg: JwtConfig::new(issuer, audience, cookie_name),
+                    verifier: JwtVerifier::Jwks {
+                        source: JwksSource::StaticUrl(jwks_url),
+                        http,
+                        cache: Arc::new(RwLock::new(None)),
+                    },
                 }),
             });
         }
 
-        if let Ok(secret) = std::env::var("AUTH_JWT_SECRET")
-            && !secret.trim().is_empty()
-        {
-            return Ok(Self::from_hs256(
-                secret.trim(),
-                issuer,
-                audience,
-                Some(cookie_name),
-            ));
+        if let Some(secret) = env_non_empty("AUTH_JWT_SECRET") {
+            return Ok(Self::from_hs256(&secret, issuer, audience, cookie_name));
         }
 
         // Zero-boilerplate OIDC JWKS auto-discovery: if OIDC_ISSUER_URL is set without an
-        // explicit AUTH_JWKS_URL or AUTH_JWT_SECRET, discover `jwks_uri` automatically!
-        if let Ok(oidc_issuer) = std::env::var("OIDC_ISSUER_URL")
-            && !oidc_issuer.trim().is_empty()
-        {
-            let norm_issuer = oidc_issuer.trim().trim_end_matches('/').to_owned();
-            let eff_audience = audience.or_else(|| {
-                std::env::var("OIDC_CLIENT_ID")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            });
+        // explicit AUTH_JWKS_URL or AUTH_JWT_SECRET, discover `jwks_uri` automatically.
+        if let Some(oidc_issuer) = env_non_empty("OIDC_ISSUER_URL") {
+            let norm_issuer = oidc_issuer.trim_end_matches('/').to_owned();
+            let eff_audience = audience.or_else(|| env_non_empty("OIDC_CLIENT_ID"));
             return Self::from_oidc_discovery(
                 norm_issuer.clone(),
                 issuer.or(Some(norm_issuer)),
                 eff_audience,
-                Some(cookie_name),
+                cookie_name,
             );
         }
 
-        let lock_header_role = std::env::var("AUTH_LOCK_ROLE")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
+        let lock_header_role = env_non_empty("AUTH_LOCK_ROLE")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         Ok(Self {
             mode: Arc::new(AuthMode::Disabled { lock_header_role }),
         })
@@ -191,17 +359,16 @@ impl JwtAuthenticator {
             .build()
             .context("failed to build HTTP client for OIDC JWKS discovery")?;
         Ok(Self {
-            mode: Arc::new(AuthMode::Jwks {
-                jwks_url: None,
-                oidc_issuer: Some(oidc_issuer.trim().trim_end_matches('/').to_owned()),
-                discovered_jwks: Arc::new(RwLock::new(None)),
-                http,
-                cache: Arc::new(RwLock::new(None)),
-                issuer: issuer.filter(|s| !s.trim().is_empty()),
-                audience: audience.filter(|s| !s.trim().is_empty()),
-                cookie_name: cookie_name
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "auth_token".to_owned()),
+            mode: Arc::new(AuthMode::Jwt {
+                cfg: JwtConfig::new(issuer, audience, cookie_name),
+                verifier: JwtVerifier::Jwks {
+                    source: JwksSource::OidcDiscovery {
+                        issuer_url: oidc_issuer.trim().trim_end_matches('/').to_owned(),
+                        discovered_uri: Arc::new(RwLock::new(None)),
+                    },
+                    http,
+                    cache: Arc::new(RwLock::new(None)),
+                },
             }),
         })
     }
@@ -209,136 +376,129 @@ impl JwtAuthenticator {
     pub fn mode_label(&self) -> &'static str {
         match self.mode.as_ref() {
             AuthMode::Disabled { .. } => "header_or_demo",
-            AuthMode::Hs256 { .. } => "jwt_hs256",
-            AuthMode::Jwks { .. } => "oidc_jwks",
+            AuthMode::Jwt {
+                verifier: JwtVerifier::Hs256(_),
+                ..
+            } => "jwt_hs256",
+            AuthMode::Jwt {
+                verifier: JwtVerifier::Jwks { .. },
+                ..
+            } => "oidc_jwks",
         }
     }
 
     pub fn is_jwt_enabled(&self) -> bool {
-        !matches!(self.mode.as_ref(), AuthMode::Disabled { .. })
+        matches!(self.mode.as_ref(), AuthMode::Jwt { .. })
     }
 
     pub fn cookie_name(&self) -> &str {
         match self.mode.as_ref() {
-            AuthMode::Disabled { .. } => "auth_token",
-            AuthMode::Hs256 { cookie_name, .. } | AuthMode::Jwks { cookie_name, .. } => {
-                cookie_name.as_str()
-            }
+            AuthMode::Disabled { .. } => DEFAULT_AUTH_COOKIE_NAME,
+            AuthMode::Jwt { cfg, .. } => cfg.cookie_name.as_str(),
         }
     }
 
     /// Validates a raw JWT string against the configured HS256 or JWKS verifier and returns
-    /// the verified Cedar `AuthenticatedPrincipal` (used both for HTTP requests and OIDC callbacks).
+    /// the verified Cedar `AuthenticatedPrincipal`.
     pub async fn verify_token(
         &self,
         token: &str,
-    ) -> std::result::Result<AuthenticatedPrincipal, StatusCode> {
-        match self.mode.as_ref() {
-            AuthMode::Disabled { .. } => Err(StatusCode::UNAUTHORIZED),
-            AuthMode::Hs256 {
-                decoding_key,
-                issuer,
-                audience,
-                ..
-            } => {
-                let header = decode_header(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    ) -> std::result::Result<AuthenticatedPrincipal, AuthError> {
+        let AuthMode::Jwt { cfg, verifier } = self.mode.as_ref() else {
+            return Err(AuthError::Unauthorized);
+        };
+        let header = decode_header(token).map_err(|_| AuthError::Unauthorized)?;
+        let (alg, decoding_key) = match verifier {
+            JwtVerifier::Hs256(key) => {
                 let alg = match header.alg {
                     Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => header.alg,
-                    _ => return Err(StatusCode::UNAUTHORIZED),
+                    _ => return Err(AuthError::Unauthorized),
                 };
-                let validation = build_validation(alg, issuer.as_deref(), audience.as_deref());
-                let data = decode::<JwtClaims>(token, decoding_key, &validation)
-                    .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                Ok(principal_from_claims(data.claims))
+                (alg, key.clone())
             }
-            AuthMode::Jwks {
-                jwks_url,
-                oidc_issuer,
-                discovered_jwks,
+            JwtVerifier::Jwks {
+                source,
                 http,
                 cache,
-                issuer,
-                audience,
-                ..
             } => {
-                let header = decode_header(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
                 let alg = match header.alg {
                     Algorithm::RS256
                     | Algorithm::RS384
                     | Algorithm::RS512
                     | Algorithm::ES256
                     | Algorithm::ES384 => header.alg,
-                    _ => return Err(StatusCode::UNAUTHORIZED),
+                    _ => return Err(AuthError::Unauthorized),
                 };
-                let resolved_jwks = resolve_jwks_url(
-                    jwks_url.as_deref(),
-                    oidc_issuer.as_deref(),
-                    http,
-                    discovered_jwks,
-                )
-                .await
-                .ok_or(StatusCode::UNAUTHORIZED)?;
-                let kid = header.kid.as_deref();
-                let jwk = fetch_jwk(&resolved_jwks, http, cache, kid)
+                let resolved_jwks = source
+                    .resolve_url(http)
                     .await
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-                let decoding_key =
-                    DecodingKey::from_jwk(&jwk).map_err(|_| StatusCode::UNAUTHORIZED)?;
-                let validation = build_validation(alg, issuer.as_deref(), audience.as_deref());
-                let data = decode::<JwtClaims>(token, &decoding_key, &validation)
-                    .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                Ok(principal_from_claims(data.claims))
+                    .ok_or(AuthError::Unauthorized)?;
+                let jwk = fetch_jwk(&resolved_jwks, http, cache, header.kid.as_deref())
+                    .await
+                    .ok_or(AuthError::Unauthorized)?;
+                let key = DecodingKey::from_jwk(&jwk).map_err(|_| AuthError::Unauthorized)?;
+                (alg, key)
             }
-        }
+        };
+
+        let validation = build_validation(alg, cfg.issuer.as_deref(), cfg.audience.as_deref());
+        let data = decode::<JwtClaims>(token, &decoding_key, &validation)
+            .map_err(|_| AuthError::Unauthorized)?;
+        Ok(principal_from_claims(data.claims))
     }
 
     /// Resolves the authenticated principal from HTTP headers (and optional boot query string).
-    /// When JWT/OIDC is enabled, fails closed with `401 Unauthorized` on missing or invalid JWTs.
+    /// When JWT/OIDC is enabled, fails closed with `AuthError::Unauthorized` on missing or invalid JWTs.
     pub async fn authenticate(
         &self,
         headers: &HeaderMap,
         boot_query: &str,
-    ) -> std::result::Result<AuthenticatedPrincipal, StatusCode> {
+    ) -> std::result::Result<AuthenticatedPrincipal, AuthError> {
         match self.mode.as_ref() {
             AuthMode::Disabled { lock_header_role } => {
-                if let Some(hdr) = headers
-                    .get("x-auth-role")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(hdr) = header_non_empty(headers, "x-auth-role") {
                     let role = CedarAuthorizer::normalize_role(hdr);
-                    let subject = headers
-                        .get("x-auth-user")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    let subject = header_non_empty(headers, "x-auth-user")
                         .map(sanitize_subject)
                         .unwrap_or_else(|| role.clone());
                     return Ok(AuthenticatedPrincipal {
                         subject,
                         role,
-                        role_locked: *lock_header_role,
-                        auth_method: "header",
+                        method: AuthMethod::TrustedHeader {
+                            role_locked: *lock_header_role,
+                        },
                     });
                 }
 
-                let query_role = extract_query_role(boot_query);
-                let role = CedarAuthorizer::normalize_role(&query_role);
+                let role = CedarAuthorizer::normalize_role(extract_query_role(boot_query));
                 Ok(AuthenticatedPrincipal {
                     subject: role.clone(),
                     role,
-                    role_locked: false,
-                    auth_method: "demo",
+                    method: AuthMethod::Demo,
                 })
             }
-            AuthMode::Hs256 { cookie_name, .. } | AuthMode::Jwks { cookie_name, .. } => {
+            AuthMode::Jwt { cfg, .. } => {
                 let token =
-                    extract_token(headers, cookie_name).ok_or(StatusCode::UNAUTHORIZED)?;
+                    extract_token(headers, &cfg.cookie_name).ok_or(AuthError::Unauthorized)?;
                 self.verify_token(token).await
             }
         }
     }
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn header_non_empty<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn build_validation(alg: Algorithm, issuer: Option<&str>, audience: Option<&str>) -> Validation {
@@ -362,23 +522,22 @@ fn principal_from_claims(claims: JwtClaims) -> AuthenticatedPrincipal {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| claims.roles.first().map(String::as_str))
         .or_else(|| claims.groups.first().map(String::as_str))
-        .unwrap_or("unassigned");
-    // Explicit role claim required: empty/missing role maps to "unassigned" so Cedar fails closed!
-    let role = if raw_role.trim().is_empty() {
-        "unassigned".to_owned()
-    } else {
-        CedarAuthorizer::normalize_role(raw_role)
-    };
-    let subject = if claims.sub.trim().is_empty() {
-        role.clone()
-    } else {
-        sanitize_subject(&claims.sub)
-    };
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Explicit role claim required: empty/missing role maps to "unassigned" so Cedar fails closed.
+    let role = raw_role
+        .map(CedarAuthorizer::normalize_role)
+        .unwrap_or_else(|| "unassigned".to_owned());
+    let subject = Some(claims.sub.trim())
+        .filter(|s| !s.is_empty())
+        .map(sanitize_subject)
+        .unwrap_or_else(|| role.clone());
+
     AuthenticatedPrincipal {
         subject,
         role,
-        role_locked: true,
-        auth_method: "jwt",
+        method: AuthMethod::Jwt,
     }
 }
 
@@ -397,70 +556,28 @@ fn sanitize_subject(raw: &str) -> String {
 }
 
 fn extract_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    if let Some(auth) = headers
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(bearer) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && !bearer.trim().is_empty()
-    {
-        return Some(bearer.trim());
-    }
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=')
-                && k.trim() == cookie_name
-                && !v.trim().is_empty()
-            {
-                return Some(v.trim());
-            }
-        }
-    }
-    None
+        .and_then(|auth| {
+            auth.strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_cookie(headers, cookie_name))
 }
 
-fn extract_query_role(boot_query: &str) -> String {
-    let stripped = boot_query.strip_prefix('?').unwrap_or(boot_query);
-    for pair in stripped.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "role"
-            && !v.trim().is_empty()
-        {
-            return v.trim().to_owned();
-        }
-    }
-    "admin".to_owned()
-}
-
-async fn resolve_jwks_url(
-    explicit_jwks: Option<&str>,
-    oidc_issuer: Option<&str>,
-    http: &reqwest::Client,
-    discovered: &Arc<RwLock<Option<(Instant, String)>>>,
-) -> Option<String> {
-    if let Some(url) = explicit_jwks {
-        return Some(url.to_owned());
-    }
-    let issuer = oidc_issuer?;
-    {
-        let guard = discovered.read().await;
-        if let Some((fetched_at, url)) = guard.as_ref()
-            && fetched_at.elapsed() < JWKS_CACHE_TTL
-        {
-            return Some(url.clone());
-        }
-    }
-    let well_known = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
-    let resp = http.get(&well_known).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let doc: OidcEndpoints = resp.json().await.ok()?;
-    let jwks = doc.jwks_uri.filter(|s| !s.trim().is_empty())?;
-    let mut guard = discovered.write().await;
-    *guard = Some((Instant::now(), jwks.clone()));
-    Some(jwks)
+fn extract_query_role(boot_query: &str) -> &str {
+    boot_query
+        .strip_prefix('?')
+        .unwrap_or(boot_query)
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "role").then_some(v.trim()).filter(|s| !s.is_empty())
+        })
+        .unwrap_or("admin")
 }
 
 async fn fetch_jwk(
@@ -469,34 +586,29 @@ async fn fetch_jwk(
     cache: &Arc<RwLock<Option<(Instant, JwkSet)>>>,
     kid: Option<&str>,
 ) -> Option<jsonwebtoken::jwk::Jwk> {
+    if let Some((fetched_at, set)) = cache.read().await.as_ref()
+        && fetched_at.elapsed() < JWKS_CACHE_TTL
+        && let Some(found) = select_jwk(set, kid)
     {
-        let guard = cache.read().await;
-        if let Some((fetched_at, set)) = guard.as_ref()
-            && fetched_at.elapsed() < JWKS_CACHE_TTL
-            && let Some(found) = select_jwk(set, kid)
-        {
-            return Some(found);
-        }
+        return Some(found);
     }
-    // Refresh JWKS from OIDC provider
     let resp = http.get(jwks_url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let fresh: JwkSet = resp.json().await.ok()?;
     let found = select_jwk(&fresh, kid);
-    let mut guard = cache.write().await;
-    *guard = Some((Instant::now(), fresh));
+    *cache.write().await = Some((Instant::now(), fresh));
     found
 }
 
 fn select_jwk(set: &JwkSet, kid: Option<&str>) -> Option<jsonwebtoken::jwk::Jwk> {
-    if let Some(k) = kid {
-        set.find(k).cloned()
-    } else {
-        set.keys.first().cloned()
-    }
+    kid.map_or_else(|| set.keys.first().cloned(), |k| set.find(k).cloned())
 }
+
+// ---------------------------------------------------------------------------
+// OIDC Authorization Code + PKCE (S256) Client
+// ---------------------------------------------------------------------------
 
 /// Discovered (or explicitly overridden) OIDC provider endpoints.
 #[derive(Debug, Clone, Deserialize)]
@@ -535,7 +647,7 @@ pub struct OidcConfig {
     pub redirect_uri: String,
     pub scopes: String,
     pub cookie_name: String,
-    pub secure_cookies: bool,
+    pub cookie_security: CookieSecurity,
     pub authorize_override: Option<String>,
     pub token_override: Option<String>,
     pub logout_override: Option<String>,
@@ -543,17 +655,17 @@ pub struct OidcConfig {
 
 /// Optional OIDC / OAuth2 Authorization Code + PKCE (`S256`) login client.
 /// Uses an HMAC-signed `HttpOnly; SameSite=Lax` transaction cookie (`oidc_tx`, 300s TTL)
-/// so zero server-side state tables are required across horizontal replicas.
+/// via [`HmacSecret`] so zero server-side state tables are required across horizontal replicas.
 #[derive(Clone)]
 pub struct OidcClient {
     cfg: Arc<OidcConfig>,
-    signing_secret: Arc<Vec<u8>>,
+    signing_secret: HmacSecret,
     http: reqwest::Client,
     discovery_cache: Arc<RwLock<Option<(Instant, OidcEndpoints)>>>,
 }
 
 impl OidcClient {
-    pub fn new(cfg: OidcConfig, signing_secret: Arc<Vec<u8>>) -> Result<Self> {
+    pub fn new(cfg: OidcConfig, signing_secret: HmacSecret) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -566,68 +678,33 @@ impl OidcClient {
         })
     }
 
-    pub fn from_env(signing_secret: Arc<Vec<u8>>, secure_cookies: bool) -> Result<Option<Self>> {
-        let issuer = std::env::var("OIDC_ISSUER_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty());
-        let client_id = std::env::var("OIDC_CLIENT_ID")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let redirect_uri = std::env::var("OIDC_REDIRECT_URI")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        let (Some(issuer_url), Some(client_id), Some(redirect_uri)) =
-            (issuer, client_id, redirect_uri)
-        else {
+    pub fn from_env(
+        signing_secret: HmacSecret,
+        cookie_security: CookieSecurity,
+    ) -> Result<Option<Self>> {
+        let (Some(issuer), Some(client_id), Some(redirect_uri)) = (
+            env_non_empty("OIDC_ISSUER_URL"),
+            env_non_empty("OIDC_CLIENT_ID"),
+            env_non_empty("OIDC_REDIRECT_URI"),
+        ) else {
             return Ok(None);
         };
 
-        let client_secret = std::env::var("OIDC_CLIENT_SECRET")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let scopes = std::env::var("OIDC_SCOPES")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "openid profile email".to_owned());
-        let cookie_name = std::env::var("AUTH_COOKIE_NAME")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "auth_token".to_owned());
-        let authorize_override = std::env::var("OIDC_AUTHORIZE_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let token_override = std::env::var("OIDC_TOKEN_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let logout_override = std::env::var("OIDC_LOGOUT_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        Ok(Some(Self::new(
-            OidcConfig {
-                issuer_url,
-                client_id,
-                client_secret,
-                redirect_uri,
-                scopes,
-                cookie_name,
-                secure_cookies,
-                authorize_override,
-                token_override,
-                logout_override,
-            },
-            signing_secret,
-        )?))
+        let cfg = OidcConfig {
+            issuer_url: issuer.trim_end_matches('/').to_owned(),
+            client_id,
+            client_secret: env_non_empty("OIDC_CLIENT_SECRET"),
+            redirect_uri,
+            scopes: env_non_empty("OIDC_SCOPES")
+                .unwrap_or_else(|| "openid profile email".to_owned()),
+            cookie_name: env_non_empty("AUTH_COOKIE_NAME")
+                .unwrap_or_else(|| DEFAULT_AUTH_COOKIE_NAME.to_owned()),
+            cookie_security,
+            authorize_override: env_non_empty("OIDC_AUTHORIZE_URL"),
+            token_override: env_non_empty("OIDC_TOKEN_URL"),
+            logout_override: env_non_empty("OIDC_LOGOUT_URL"),
+        };
+        Ok(Some(Self::new(cfg, signing_secret)?))
     }
 
     /// Resolves OIDC endpoints via cached `/.well-known/openid-configuration` discovery
@@ -645,13 +722,10 @@ impl OidcClient {
             });
         }
 
+        if let Some((fetched_at, eps)) = self.discovery_cache.read().await.as_ref()
+            && fetched_at.elapsed() < JWKS_CACHE_TTL
         {
-            let guard = self.discovery_cache.read().await;
-            if let Some((fetched_at, eps)) = guard.as_ref()
-                && fetched_at.elapsed() < JWKS_CACHE_TTL
-            {
-                return Ok(eps.clone());
-            }
+            return Ok(eps.clone());
         }
 
         let well_known = format!(
@@ -667,47 +741,56 @@ impl OidcClient {
         if !resp.status().is_success() {
             anyhow::bail!("OIDC discovery returned HTTP {}", resp.status());
         }
-        let mut eps: OidcEndpoints = resp
+        let discovered: OidcEndpoints = resp
             .json()
             .await
             .context("invalid OIDC discovery JSON")?;
-        if let Some(a) = &self.cfg.authorize_override {
-            eps.authorization_endpoint = a.clone();
-        }
-        if let Some(t) = &self.cfg.token_override {
-            eps.token_endpoint = t.clone();
-        }
-        if let Some(l) = &self.cfg.logout_override {
-            eps.end_session_endpoint = Some(l.clone());
-        }
+        let eps = OidcEndpoints {
+            authorization_endpoint: self
+                .cfg
+                .authorize_override
+                .clone()
+                .unwrap_or(discovered.authorization_endpoint),
+            token_endpoint: self
+                .cfg
+                .token_override
+                .clone()
+                .unwrap_or(discovered.token_endpoint),
+            jwks_uri: discovered.jwks_uri,
+            end_session_endpoint: self
+                .cfg
+                .logout_override
+                .clone()
+                .or(discovered.end_session_endpoint),
+        };
 
-        let mut guard = self.discovery_cache.write().await;
-        *guard = Some((Instant::now(), eps.clone()));
+        *self.discovery_cache.write().await = Some((Instant::now(), eps.clone()));
         Ok(eps)
     }
 
     /// Starts an OIDC Authorization Code + PKCE (`S256`) login flow.
-    /// Returns `(authorize_redirect_url, set_cookie_header_for_oidc_tx)`.
-    pub async fn start_login(&self, return_to_raw: Option<&str>) -> Result<(String, String)> {
+    pub async fn start_login(&self, return_to_raw: Option<&str>) -> Result<OidcLoginRedirect> {
         let eps = self.discover().await?;
         let state = generate_random_b64url(&self.signing_secret, 24);
-        let code_verifier = generate_random_b64url(&self.signing_secret, 32);
-        let code_challenge = pkce_s256_challenge(&code_verifier);
-        let return_to = sanitize_return_to(return_to_raw.unwrap_or("/"));
+        let verifier = PkceVerifier::generate(&self.signing_secret);
+        let challenge = verifier.s256_challenge();
+        let return_to = SafeReturnPath::parse_or_root(return_to_raw);
 
-        let exp_unix = now_unix_secs() + OIDC_TX_TTL_SECS;
         let tx = OidcTxPayload {
             state: state.clone(),
-            code_verifier,
-            return_to,
-            exp_unix,
+            code_verifier: verifier.into_string(),
+            return_to: return_to.as_str().to_owned(),
+            exp_unix: now_unix_secs() + OIDC_TX_TTL_SECS,
         };
-        let signed_tx = sign_oidc_tx(&self.signing_secret, &tx)?;
-        let tx_cookie = format_cookie(
+        let signed_tx = self
+            .signing_secret
+            .sign_envelope(&tx)
+            .context("failed to sign OIDC transaction cookie")?;
+        let tx_set_cookie = format_cookie(
             OIDC_TX_COOKIE_NAME,
             &signed_tx,
             OIDC_TX_TTL_SECS,
-            self.cfg.secure_cookies,
+            self.cfg.cookie_security,
         );
 
         let sep = if eps.authorization_endpoint.contains('?') {
@@ -715,50 +798,64 @@ impl OidcClient {
         } else {
             "?"
         };
-        let auth_url = format!(
+        let authorize_url = format!(
             "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
             eps.authorization_endpoint,
             percent_encode_component(&self.cfg.client_id),
             percent_encode_component(&self.cfg.redirect_uri),
             percent_encode_component(&self.cfg.scopes),
             percent_encode_component(&state),
-            percent_encode_component(&code_challenge),
+            percent_encode_component(challenge.as_str()),
         );
-        Ok((auth_url, tx_cookie))
+        Ok(OidcLoginRedirect {
+            authorize_url,
+            tx_set_cookie,
+        })
     }
 
     /// Completes the OIDC `/auth/callback?code=...&state=...` exchange:
     /// verifies the signed `oidc_tx` cookie and CSRF `state`, exchanges `code` + PKCE
-    /// `code_verifier` at the IdP's `token_endpoint`, verifies the returned JWT via `authn`,
-    /// and returns `(return_to_path, set_auth_cookie, clear_tx_cookie, principal)`.
+    /// `code_verifier` at the IdP's `token_endpoint`, and verifies the returned JWT via `authn`.
     pub async fn finish_callback(
         &self,
         headers: &HeaderMap,
         code: &str,
         state: &str,
         authn: &JwtAuthenticator,
-    ) -> std::result::Result<(String, String, String, AuthenticatedPrincipal), StatusCode> {
+    ) -> std::result::Result<OidcCallbackOutcome, AuthError> {
         if code.trim().is_empty() || state.trim().is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AuthError::InvalidCallbackParams);
         }
-        let raw_tx = extract_cookie(headers, OIDC_TX_COOKIE_NAME).ok_or(StatusCode::UNAUTHORIZED)?;
-        let tx = verify_oidc_tx(&self.signing_secret, raw_tx).ok_or(StatusCode::UNAUTHORIZED)?;
-        if !constant_time_eq(tx.state.as_bytes(), state.as_bytes()) {
-            return Err(StatusCode::UNAUTHORIZED);
+        let raw_tx = extract_cookie(headers, OIDC_TX_COOKIE_NAME).ok_or(AuthError::Unauthorized)?;
+        let (tx, _): (OidcTxPayload, _) = self
+            .signing_secret
+            .verify_envelope(raw_tx)
+            .map_err(|_| AuthError::Unauthorized)?;
+        if tx.exp_unix < now_unix_secs() || !constant_time_eq(tx.state.as_bytes(), state.as_bytes())
+        {
+            return Err(AuthError::Unauthorized);
         }
 
-        let eps = self.discover().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut form_pairs: Vec<(&str, &str)> = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &self.cfg.redirect_uri),
-            ("client_id", &self.cfg.client_id),
-            ("code_verifier", &tx.code_verifier),
-        ];
-        if let Some(secret) = self.cfg.client_secret.as_deref() {
-            form_pairs.push(("client_secret", secret));
-        }
-        let form_body = encode_form_urlencoded(&form_pairs);
+        let eps = self
+            .discover()
+            .await
+            .map_err(|_| AuthError::UpstreamProvider)?;
+        let form_body = encode_form_urlencoded(
+            [
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", self.cfg.redirect_uri.as_str()),
+                ("client_id", self.cfg.client_id.as_str()),
+                ("code_verifier", tx.code_verifier.as_str()),
+            ]
+            .into_iter()
+            .chain(
+                self.cfg
+                    .client_secret
+                    .as_deref()
+                    .map(|secret| ("client_secret", secret)),
+            ),
+        );
 
         let resp = self
             .http
@@ -768,48 +865,59 @@ impl OidcClient {
             .body(form_body)
             .send()
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(|_| AuthError::UpstreamProvider)?;
         if !resp.status().is_success() {
-            return Err(StatusCode::UNAUTHORIZED);
+            return Err(AuthError::Unauthorized);
         }
-        let tok_res: TokenEndpointResponse =
-            resp.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let tok_res: TokenEndpointResponse = resp
+            .json()
+            .await
+            .map_err(|_| AuthError::UpstreamProvider)?;
         let raw_jwt = tok_res
             .id_token
             .or(tok_res.access_token)
             .filter(|s| !s.trim().is_empty())
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+            .ok_or(AuthError::Unauthorized)?;
 
         let principal = authn.verify_token(&raw_jwt).await?;
         let max_age = tok_res.expires_in.unwrap_or(3600).clamp(60, 86_400);
-        let auth_cookie = format_cookie(
+        let auth_set_cookie = format_cookie(
             &self.cfg.cookie_name,
             &raw_jwt,
             max_age,
-            self.cfg.secure_cookies,
+            self.cfg.cookie_security,
         );
-        let clear_tx = clear_cookie(OIDC_TX_COOKIE_NAME, self.cfg.secure_cookies);
-        Ok((tx.return_to, auth_cookie, clear_tx, principal))
+        let clear_tx_cookie = clear_cookie(OIDC_TX_COOKIE_NAME, self.cfg.cookie_security);
+        Ok(OidcCallbackOutcome {
+            return_to: SafeReturnPath::parse_or_root(Some(&tx.return_to)),
+            auth_set_cookie,
+            clear_tx_cookie,
+            principal,
+        })
     }
 
     /// Clears both `auth_token` and `oidc_tx` cookies and resolves the logout redirect target
     /// (`end_session_endpoint` when advertised by the IdP, else `/`).
-    pub async fn logout_redirect(&self) -> (String, String, String) {
-        let clear_auth = clear_cookie(&self.cfg.cookie_name, self.cfg.secure_cookies);
-        let clear_tx = clear_cookie(OIDC_TX_COOKIE_NAME, self.cfg.secure_cookies);
-        let target = self
+    pub async fn logout_redirect(&self) -> OidcLogoutRedirect {
+        let clear_auth_cookie = clear_cookie(&self.cfg.cookie_name, self.cfg.cookie_security);
+        let clear_tx_cookie = clear_cookie(OIDC_TX_COOKIE_NAME, self.cfg.cookie_security);
+        let target_url = self
             .discover()
             .await
             .ok()
             .and_then(|e| e.end_session_endpoint)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/".to_owned());
-        (target, clear_auth, clear_tx)
+        OidcLogoutRedirect {
+            target_url,
+            clear_auth_cookie,
+            clear_tx_cookie,
+        }
     }
 }
 
-pub fn clear_auth_cookie_header(cookie_name: &str, secure: bool) -> String {
-    clear_cookie(cookie_name, secure)
+pub fn clear_auth_cookie_header(cookie_name: &str, security: CookieSecurity) -> String {
+    clear_cookie(cookie_name, security)
 }
 
 fn now_unix_secs() -> u64 {
@@ -819,126 +927,102 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn generate_random_b64url(secret: &[u8], byte_len: usize) -> String {
-    let mut buf = vec![0u8; byte_len];
-    let mut filled = false;
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(&mut buf).is_ok()
+fn generate_random_b64url(secret: &HmacSecret, byte_len: usize) -> String {
+    let os_random = (|| -> Option<Vec<u8>> {
+        #[cfg(unix)]
         {
-            filled = true;
+            use std::io::Read;
+            let mut buf = vec![0u8; byte_len];
+            let mut f = std::fs::File::open("/dev/urandom").ok()?;
+            f.read_exact(&mut buf).ok()?;
+            Some(buf)
         }
-    }
-    if !filled {
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })();
+
+    let bytes = os_random.unwrap_or_else(|| {
         let seq = OIDC_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC key valid");
-        mac.update(&seq.to_le_bytes());
-        mac.update(&nanos.to_le_bytes());
-        mac.update(&std::process::id().to_le_bytes());
-        let digest = mac.finalize().into_bytes();
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = digest[i % digest.len()];
-        }
-    }
-    URL_SAFE_NO_PAD.encode(&buf)
+        let digest = secret.mac_bytes(&[
+            &seq.to_le_bytes(),
+            &nanos.to_le_bytes(),
+            &std::process::id().to_le_bytes(),
+        ]);
+        digest.into_iter().cycle().take(byte_len).collect()
+    });
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 pub(crate) fn pkce_s256_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest)
-}
-
-fn sign_oidc_tx(secret: &[u8], tx: &OidcTxPayload) -> Result<String> {
-    let json = serde_json::to_vec(tx)?;
-    let payload = URL_SAFE_NO_PAD.encode(json);
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC key valid");
-    mac.update(payload.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    Ok(format!("{payload}.{sig}"))
-}
-
-fn verify_oidc_tx(secret: &[u8], raw: &str) -> Option<OidcTxPayload> {
-    let (payload_b64, sig_b64) = raw.split_once('.')?;
-    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-    let mut mac = HmacSha256::new_from_slice(secret).ok()?;
-    mac.update(payload_b64.as_bytes());
-    mac.verify_slice(&sig_bytes).ok()?;
-    let json_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let tx: OidcTxPayload = serde_json::from_slice(&json_bytes).ok()?;
-    if tx.exp_unix < now_unix_secs() {
-        return None;
-    }
-    Some(tx)
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .fold(0u8, |diff, (&x, &y)| diff | (x ^ y))
+            == 0
 }
 
 fn extract_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
-    for part in cookie_hdr.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=')
-            && k.trim() == cookie_name
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim());
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k.trim() == cookie_name)
+                .then_some(v.trim())
+                .filter(|val| !val.is_empty())
+        })
+}
+
+fn format_cookie(name: &str, value: &str, max_age: u64, security: CookieSecurity) -> String {
+    match security {
+        CookieSecurity::Secure => {
+            format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}; Secure")
+        }
+        CookieSecurity::InsecureDev => {
+            format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
         }
     }
-    None
 }
 
-fn format_cookie(name: &str, value: &str, max_age: u64, secure: bool) -> String {
-    if secure {
-        format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}; Secure")
-    } else {
-        format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
-    }
-}
-
-fn clear_cookie(name: &str, secure: bool) -> String {
-    format_cookie(name, "", 0, secure)
-}
-
-fn sanitize_return_to(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains(['\r', '\n']) {
-        trimmed.to_owned()
-    } else {
-        "/".to_owned()
-    }
+fn clear_cookie(name: &str, security: CookieSecurity) -> String {
+    format_cookie(name, "", 0, security)
 }
 
 pub(crate) fn percent_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "%{b:02X}");
-        }
-    }
-    out
+    use std::fmt::Write as _;
+    raw.bytes()
+        .fold(String::with_capacity(raw.len()), |mut out, b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+            out
+        })
 }
 
-fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
+fn encode_form_urlencoded<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode_component(k), percent_encode_component(v)))
+        .into_iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                percent_encode_component(k),
+                percent_encode_component(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -948,7 +1032,6 @@ mod tests {
     use super::*;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde::Serialize;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[derive(Serialize)]
     struct TestClaims {
@@ -1002,8 +1085,9 @@ mod tests {
         let p = authn.authenticate(&h, "?role=admin").await.unwrap();
         assert_eq!(p.subject, "alice@desk.io");
         assert_eq!(p.role, "emea_desk");
-        assert!(p.role_locked);
-        assert_eq!(p.auth_method, "jwt");
+        assert!(p.is_role_locked());
+        assert_eq!(p.method, AuthMethod::Jwt);
+        assert_eq!(p.method.as_str(), "jwt");
 
         // 2. Cookie fallback succeeds
         let mut h_cookie = HeaderMap::new();
@@ -1015,13 +1099,13 @@ mod tests {
         assert_eq!(p2.subject, "alice@desk.io");
         assert_eq!(p2.role, "emea_desk");
 
-        // 3. Missing token -> 401
+        // 3. Missing token -> Unauthorized
         assert_eq!(
             authn.authenticate(&HeaderMap::new(), "?role=admin").await,
-            Err(StatusCode::UNAUTHORIZED)
+            Err(AuthError::Unauthorized)
         );
 
-        // 4. Wrong signature -> 401
+        // 4. Wrong signature -> Unauthorized
         let bad_tok = encode(
             &Header::new(Algorithm::HS256),
             &TestClaims {
@@ -1042,7 +1126,7 @@ mod tests {
         );
         assert_eq!(
             authn.authenticate(&h_bad, "").await,
-            Err(StatusCode::UNAUTHORIZED)
+            Err(AuthError::Unauthorized)
         );
 
         // 5. Missing role claim fails closed to "unassigned" (denied by Cedar)
@@ -1070,7 +1154,10 @@ mod tests {
 
     #[tokio::test]
     async fn oidc_pkce_discovery_login_callback_and_logout_flow() {
-        use axum::{Json, Router, routing::{get, post}};
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
         use std::sync::Mutex as StdMutex;
 
         let jwt_secret = "mock-oidc-hs256-secret";
@@ -1105,17 +1192,20 @@ mod tests {
                     let b = base_for_tok.clone();
                     let ch_lock = challenge_for_tok.clone();
                     async move {
-                        let mut form = std::collections::HashMap::<String, String>::new();
-                        for part in body.split('&') {
-                            if let Some((k, v)) = part.split_once('=') {
-                                form.insert(k.to_owned(), v.to_owned());
-                            }
-                        }
-                        assert_eq!(form.get("grant_type").map(String::as_str), Some("authorization_code"));
-                        assert_eq!(form.get("code").map(String::as_str), Some("auth-code-123"));
-                        let verifier = form.get("code_verifier").expect("PKCE code_verifier required");
+                        let form: std::collections::HashMap<&str, &str> =
+                            body.split('&').filter_map(|p| p.split_once('=')).collect();
+                        assert_eq!(form.get("grant_type").copied(), Some("authorization_code"));
+                        assert_eq!(form.get("code").copied(), Some("auth-code-123"));
+                        let verifier = form
+                            .get("code_verifier")
+                            .copied()
+                            .expect("PKCE code_verifier required");
                         let expected = ch_lock.lock().unwrap().clone().unwrap();
-                        assert_eq!(pkce_s256_challenge(verifier), expected, "PKCE S256 verifier mismatch");
+                        assert_eq!(
+                            pkce_s256_challenge(verifier),
+                            expected,
+                            "PKCE S256 verifier mismatch"
+                        );
 
                         let id_token = encode(
                             &Header::new(Algorithm::HS256),
@@ -1157,70 +1247,66 @@ mod tests {
                 redirect_uri: "http://127.0.0.1:3000/auth/callback".into(),
                 scopes: "openid profile email".into(),
                 cookie_name: "auth_token".into(),
-                secure_cookies: false,
+                cookie_security: CookieSecurity::InsecureDev,
                 authorize_override: None,
                 token_override: None,
                 logout_override: None,
             },
-            Arc::new(b"test-session-secret".to_vec()),
+            HmacSecret::try_new(b"test-session-secret".to_vec()).unwrap(),
         )
         .unwrap();
 
         // 1. Start login (discovers endpoints, emits S256 challenge & signed HttpOnly oidc_tx cookie)
-        let (auth_url, tx_set_cookie) = oidc.start_login(Some("/?view=trades")).await.unwrap();
-        assert!(auth_url.starts_with(&format!("{base_url}/authorize?")));
-        assert!(auth_url.contains("code_challenge_method=S256"));
-        assert!(tx_set_cookie.contains("HttpOnly"));
+        let login = oidc.start_login(Some("/?view=trades")).await.unwrap();
+        assert!(login.authorize_url.starts_with(&format!("{base_url}/authorize?")));
+        assert!(login.authorize_url.contains("code_challenge_method=S256"));
+        assert!(login.tx_set_cookie.contains("HttpOnly"));
 
         // Extract state & code_challenge from redirect URL
-        let query = auth_url.split_once('?').unwrap().1;
-        let mut params = std::collections::HashMap::new();
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                params.insert(k, v);
-            }
-        }
+        let query = login.authorize_url.split_once('?').unwrap().1;
+        let params: std::collections::HashMap<&str, &str> =
+            query.split('&').filter_map(|p| p.split_once('=')).collect();
         let state = params["state"];
         *expected_challenge.lock().unwrap() = Some(params["code_challenge"].to_owned());
-        let tx_cookie_kv = tx_set_cookie.split(';').next().unwrap();
+        let tx_cookie_kv = login.tx_set_cookie.split(';').next().unwrap();
 
-        // 2. Callback with tampered state -> 401 Unauthorized
+        // 2. Callback with tampered state -> Unauthorized
         let mut cb_headers = HeaderMap::new();
         cb_headers.insert(header::COOKIE, tx_cookie_kv.parse().unwrap());
-        assert_eq!(
+        assert!(matches!(
             oidc.finish_callback(&cb_headers, "auth-code-123", "wrong-state", &authn)
                 .await,
-            Err(StatusCode::UNAUTHORIZED)
-        );
+            Err(AuthError::Unauthorized)
+        ));
 
         // 3. Callback with valid state + PKCE verifier -> returns verified principal + auth_token cookie
-        let (return_to, auth_set_cookie, clear_tx_cookie, principal) = oidc
+        let cb = oidc
             .finish_callback(&cb_headers, "auth-code-123", state, &authn)
             .await
             .expect("valid OIDC PKCE callback");
-        assert_eq!(return_to, "/?view=trades");
-        assert_eq!(principal.subject, "alice@oidc.io");
-        assert_eq!(principal.role, "emea_desk");
-        assert!(principal.role_locked);
-        assert!(auth_set_cookie.starts_with("auth_token="));
-        assert!(auth_set_cookie.contains("HttpOnly"));
-        assert!(clear_tx_cookie.contains("Max-Age=0"));
+        assert_eq!(cb.return_to.as_str(), "/?view=trades");
+        assert_eq!(cb.principal.subject, "alice@oidc.io");
+        assert_eq!(cb.principal.role, "emea_desk");
+        assert!(cb.principal.is_role_locked());
+        assert!(cb.auth_set_cookie.starts_with("auth_token="));
+        assert!(cb.auth_set_cookie.contains("HttpOnly"));
+        assert!(cb.clear_tx_cookie.contains("Max-Age=0"));
 
         // 4. Subsequent request using the returned cookie authenticates cleanly!
         let mut authed_headers = HeaderMap::new();
         authed_headers.insert(
             header::COOKIE,
-            auth_set_cookie.split(';').next().unwrap().parse().unwrap(),
+            cb.auth_set_cookie.split(';').next().unwrap().parse().unwrap(),
         );
         let p2 = authn.authenticate(&authed_headers, "").await.unwrap();
         assert_eq!(p2.subject, "alice@oidc.io");
         assert_eq!(p2.role, "emea_desk");
 
         // 5. Logout clears cookie and redirects to discovered end_session_endpoint
-        let (logout_target, clear_auth, _) = oidc.logout_redirect().await;
-        assert_eq!(logout_target, format!("{base_url}/endsession"));
-        assert!(clear_auth.contains("auth_token=;"));
-        assert!(clear_auth.contains("Max-Age=0"));
+        let logout = oidc.logout_redirect().await;
+        assert_eq!(logout.target_url, format!("{base_url}/endsession"));
+        assert!(logout.clear_auth_cookie.contains("auth_token=;"));
+        assert!(logout.clear_auth_cookie.contains("Max-Age=0"));
 
         // 6. Auto-discovery resolves `jwks_uri` cleanly when advertised
         let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1244,9 +1330,15 @@ mod tests {
             let _ = axum::serve(jwks_listener, jwks_app).await;
         });
         let http = reqwest::Client::new();
-        let disc_cache = Arc::new(RwLock::new(None));
-        let discovered = resolve_jwks_url(None, Some(&jwks_base), &http, &disc_cache).await;
-        assert_eq!(discovered.as_deref(), Some(format!("{jwks_base}/keys").as_str()));
+        let source = JwksSource::OidcDiscovery {
+            issuer_url: jwks_base.clone(),
+            discovered_uri: Arc::new(RwLock::new(None)),
+        };
+        let discovered = source.resolve_url(&http).await;
+        assert_eq!(
+            discovered.as_deref(),
+            Some(format!("{jwks_base}/keys").as_str())
+        );
         jwks_task.abort();
 
         idp_task.abort();

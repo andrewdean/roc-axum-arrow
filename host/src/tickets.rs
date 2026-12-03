@@ -147,6 +147,17 @@ impl HmacSecret {
         let parsed: T = serde_json::from_slice(&payload_bytes)?;
         Ok((parsed, payload_bytes))
     }
+
+    /// Computes a keyed HMAC-SHA256 digest across the given byte slices without
+    /// exposing the underlying secret key material.
+    pub fn mac_bytes(&self, chunks: &[&[u8]]) -> [u8; 32] {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.0).expect("HMAC-SHA256 accepts any key length");
+        for chunk in chunks {
+            mac.update(chunk);
+        }
+        mac.finalize().into_bytes().into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +290,11 @@ pub struct TicketSigner {
 }
 
 impl TicketSigner {
+    pub fn from_secret(secret: HmacSecret) -> Self {
+        Self { secret }
+    }
+
+    #[cfg(test)]
     pub fn new(secret: impl Into<Vec<u8>>) -> Self {
         let bytes = secret.into();
         let secret = HmacSecret::try_new(bytes).expect("TICKET_SECRET must not be empty");

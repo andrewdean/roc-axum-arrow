@@ -3,7 +3,7 @@
 //!   returning `429 Too Many Requests` + `Retry-After` and incrementing Prometheus counters.
 //! - Defense-in-depth HTTP security headers middleware (strict air-gapped CSP, `X-Frame-Options`,
 //!   `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, HSTS in production)
-//!   plus `X-Request-Id` correlation header propagation.
+//!   plus validated `RequestId` (`X-Request-Id`) correlation header propagation.
 
 use axum::{
     extract::{Request, State},
@@ -30,53 +30,168 @@ pub const AIR_GAPPED_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-
 
 static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
+// ---------------------------------------------------------------------------
+// Boundary Newtypes & Deployment ADTs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DeployEnv {
+    Development,
+    Production,
+}
+
+impl DeployEnv {
+    pub const fn is_prod(self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AccessLogMode {
+    Disabled,
+    Json,
+}
+
+/// ASCII-validated request correlation ID guaranteeing infallible HTTP header conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestId(String);
+
+impl RequestId {
+    pub fn from_headers_or_mint(headers: &HeaderMap) -> Self {
+        let existing = headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+
+        Self(existing.unwrap_or_else(|| {
+            let seq = REQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("req-{}-{seq}", std::process::id())
+        }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn to_header_value(&self) -> HeaderValue {
+        HeaderValue::from_str(&self.0)
+            .expect("RequestId contains only ASCII alphanumeric, '-', '_', '.'")
+    }
+}
+
+/// Bounded client key extracted from forwarding headers for per-client rate limiting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClientKey(String);
+
+impl ClientKey {
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        let key = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_else(|| "local".to_owned());
+        Self(key)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token-Bucket Limiter ADT (Zero Allocation When Disabled)
+// ---------------------------------------------------------------------------
+
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
 }
 
-#[derive(Clone)]
-pub struct TokenBucketLimiter {
+struct ActiveLimiter {
     refill_per_sec: f64,
     capacity: f64,
-    buckets: Arc<Mutex<HashMap<String, Bucket>>>,
-    rejected_total: Arc<AtomicU64>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    rejected_total: AtomicU64,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RateLimitOutcome {
+    Allowed,
+    Throttled { retry_after: Duration },
+}
+
+#[derive(Clone)]
+enum LimiterKind {
+    Disabled,
+    Active(Arc<ActiveLimiter>),
+}
+
+#[derive(Clone)]
+pub struct TokenBucketLimiter(LimiterKind);
+
 impl TokenBucketLimiter {
-    /// Creates a token bucket limiter. Setting `refill_per_sec <= 0.0` disables limiting.
+    /// Creates an active limiter when `refill_per_sec` is finite and `> 0.0`,
+    /// or disabled otherwise (zero heap allocation).
     pub fn new(refill_per_sec: f64, capacity: f64) -> Self {
-        Self {
-            refill_per_sec: refill_per_sec.max(0.0),
-            capacity: capacity.max(1.0),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
-            rejected_total: Arc::new(AtomicU64::new(0)),
+        if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
+            return Self(LimiterKind::Disabled);
         }
+        let cap = if capacity.is_finite() {
+            capacity.max(1.0)
+        } else {
+            1.0
+        };
+        Self(LimiterKind::Active(Arc::new(ActiveLimiter {
+            refill_per_sec,
+            capacity: cap,
+            buckets: Mutex::new(HashMap::new()),
+            rejected_total: AtomicU64::new(0),
+        })))
     }
 
-    pub fn disabled() -> Self {
-        Self::new(0.0, 1.0)
+    #[cfg(test)]
+    pub const fn disabled() -> Self {
+        Self(LimiterKind::Disabled)
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.refill_per_sec > 0.0
+    pub const fn is_enabled(&self) -> bool {
+        matches!(self.0, LimiterKind::Active(_))
     }
 
     pub fn rejected_total(&self) -> u64 {
-        self.rejected_total.load(Ordering::Relaxed)
+        match &self.0 {
+            LimiterKind::Disabled => 0,
+            LimiterKind::Active(inner) => inner.rejected_total.load(Ordering::Relaxed),
+        }
     }
 
-    /// Consumes 1 token for `key`. Returns `Ok(())` if allowed, or `Err(retry_after_secs)` if throttled.
-    pub fn check(&self, key: &str) -> Result<(), u64> {
-        if !self.is_enabled() {
-            return Ok(());
-        }
+    /// Consumes 1 token for `key`.
+    pub fn check(&self, key: &str) -> RateLimitOutcome {
+        let LimiterKind::Active(inner) = &self.0 else {
+            return RateLimitOutcome::Allowed;
+        };
         let now = Instant::now();
-        let Ok(mut map) = self.buckets.lock() else {
-            return Ok(());
+        let Ok(mut map) = inner.buckets.lock() else {
+            return RateLimitOutcome::Allowed;
         };
 
-        // Bound memory under high-cardinality client keys.
         if map.len() >= MAX_TRACKED_KEYS {
             map.retain(|_, b| now.duration_since(b.last_refill) < STALE_BUCKET_TTL);
             if map.len() >= MAX_TRACKED_KEYS {
@@ -85,35 +200,43 @@ impl TokenBucketLimiter {
         }
 
         let bucket = map.entry(key.to_owned()).or_insert_with(|| Bucket {
-            tokens: self.capacity,
+            tokens: inner.capacity,
             last_refill: now,
         });
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        bucket.tokens = (bucket.tokens + elapsed * inner.refill_per_sec).min(inner.capacity);
         bucket.last_refill = now;
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            Ok(())
+            RateLimitOutcome::Allowed
         } else {
-            self.rejected_total.fetch_add(1, Ordering::Relaxed);
+            inner.rejected_total.fetch_add(1, Ordering::Relaxed);
             let deficit = 1.0 - bucket.tokens;
-            let retry_secs = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
-            Err(retry_secs)
+            let retry_secs = (deficit / inner.refill_per_sec).ceil().max(1.0) as u64;
+            RateLimitOutcome::Throttled {
+                retry_after: Duration::from_secs(retry_secs),
+            }
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lock-Free Telemetry (Single-Arc HttpMetrics + Iterator Scan Histogram)
+// ---------------------------------------------------------------------------
+
 pub const QUERY_LATENCY_BOUNDS_MS: [u64; 5] = [5, 25, 100, 500, 2000];
+
+struct LatencyInner {
+    buckets: [AtomicU64; 6],
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
 
 /// Lock-free Prometheus-compatible latency histogram in milliseconds (`le` buckets + `_sum` + `_count`).
 #[derive(Clone)]
 pub struct LatencyHistogram {
-    // 5 finite upper bounds + 1 `+Inf` bucket (stored as non-cumulative per-bucket counts,
-    // summed monotonically on Prometheus snapshot).
-    buckets: Arc<[AtomicU64; 6]>,
-    sum_us: Arc<AtomicU64>,
-    count: Arc<AtomicU64>,
+    inner: Arc<LatencyInner>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -133,16 +256,11 @@ impl Default for LatencyHistogram {
 impl LatencyHistogram {
     pub fn new() -> Self {
         Self {
-            buckets: Arc::new([
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ]),
-            sum_us: Arc::new(AtomicU64::new(0)),
-            count: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(LatencyInner {
+                buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+                sum_us: AtomicU64::new(0),
+                count: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -153,35 +271,43 @@ impl LatencyHistogram {
             .iter()
             .position(|&bound| ms <= bound as f64)
             .unwrap_or(QUERY_LATENCY_BOUNDS_MS.len());
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(us, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.inner.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.inner.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.inner.count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> LatencySnapshot {
-        let mut cumulative = Vec::with_capacity(6);
-        let mut running = 0u64;
-        for b in self.buckets.iter() {
-            running += b.load(Ordering::Relaxed);
-            cumulative.push(running);
-        }
+        let cumulative_counts: Vec<u64> = self
+            .inner
+            .buckets
+            .iter()
+            .scan(0u64, |running, b| {
+                *running += b.load(Ordering::Relaxed);
+                Some(*running)
+            })
+            .collect();
         LatencySnapshot {
             bounds_ms: QUERY_LATENCY_BOUNDS_MS.to_vec(),
-            cumulative_counts: cumulative,
-            count: self.count.load(Ordering::Relaxed),
-            sum_ms: (self.sum_us.load(Ordering::Relaxed) as f64) / 1_000.0,
+            cumulative_counts,
+            count: self.inner.count.load(Ordering::Relaxed),
+            sum_ms: (self.inner.sum_us.load(Ordering::Relaxed) as f64) / 1_000.0,
         }
     }
 }
 
-/// Lock-free RED (Rate/Errors) HTTP status counters + active WebSocket connection gauge.
+struct HttpMetricsInner {
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    active_ws: AtomicU64,
+}
+
+/// Lock-free RED (Rate/Errors) HTTP status counters + active WebSocket connection gauge
+/// packed into a single `Arc`.
 #[derive(Clone)]
 pub struct HttpMetrics {
-    status_2xx: Arc<AtomicU64>,
-    status_3xx: Arc<AtomicU64>,
-    status_4xx: Arc<AtomicU64>,
-    status_5xx: Arc<AtomicU64>,
-    active_ws: Arc<AtomicU64>,
+    inner: Arc<HttpMetricsInner>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -194,12 +320,12 @@ pub struct HttpMetricsSnapshot {
 }
 
 pub struct WsConnGuard {
-    active_ws: Arc<AtomicU64>,
+    inner: Arc<HttpMetricsInner>,
 }
 
 impl Drop for WsConnGuard {
     fn drop(&mut self) {
-        self.active_ws.fetch_sub(1, Ordering::Relaxed);
+        self.inner.active_ws.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -212,54 +338,49 @@ impl Default for HttpMetrics {
 impl HttpMetrics {
     pub fn new() -> Self {
         Self {
-            status_2xx: Arc::new(AtomicU64::new(0)),
-            status_3xx: Arc::new(AtomicU64::new(0)),
-            status_4xx: Arc::new(AtomicU64::new(0)),
-            status_5xx: Arc::new(AtomicU64::new(0)),
-            active_ws: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(HttpMetricsInner {
+                status_2xx: AtomicU64::new(0),
+                status_3xx: AtomicU64::new(0),
+                status_4xx: AtomicU64::new(0),
+                status_5xx: AtomicU64::new(0),
+                active_ws: AtomicU64::new(0),
+            }),
         }
     }
 
     pub fn record_status(&self, status: StatusCode) {
-        match status.as_u16() {
-            200..=299 => {
-                self.status_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                self.status_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                self.status_4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            500..=599 => {
-                self.status_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        let counter = match status.as_u16() {
+            200..=299 => &self.inner.status_2xx,
+            300..=399 => &self.inner.status_3xx,
+            400..=499 => &self.inner.status_4xx,
+            500..=599 => &self.inner.status_5xx,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn track_ws(&self) -> WsConnGuard {
-        self.active_ws.fetch_add(1, Ordering::Relaxed);
+        self.inner.active_ws.fetch_add(1, Ordering::Relaxed);
         WsConnGuard {
-            active_ws: self.active_ws.clone(),
+            inner: self.inner.clone(),
         }
     }
 
     pub fn snapshot(&self) -> HttpMetricsSnapshot {
         HttpMetricsSnapshot {
-            status_2xx: self.status_2xx.load(Ordering::Relaxed),
-            status_3xx: self.status_3xx.load(Ordering::Relaxed),
-            status_4xx: self.status_4xx.load(Ordering::Relaxed),
-            status_5xx: self.status_5xx.load(Ordering::Relaxed),
-            active_ws: self.active_ws.load(Ordering::Relaxed),
+            status_2xx: self.inner.status_2xx.load(Ordering::Relaxed),
+            status_3xx: self.inner.status_3xx.load(Ordering::Relaxed),
+            status_4xx: self.inner.status_4xx.load(Ordering::Relaxed),
+            status_5xx: self.inner.status_5xx.load(Ordering::Relaxed),
+            active_ws: self.inner.active_ws.load(Ordering::Relaxed),
         }
     }
 }
 
 #[derive(Clone)]
 pub struct SecurityConfig {
-    pub is_prod: bool,
-    pub access_log_json: bool,
+    pub deploy_env: DeployEnv,
+    pub access_log: AccessLogMode,
     pub global_limiter: TokenBucketLimiter,
     pub export_limiter: TokenBucketLimiter,
     pub query_latency: LatencyHistogram,
@@ -267,34 +388,31 @@ pub struct SecurityConfig {
 }
 
 impl SecurityConfig {
-    pub fn from_env(is_prod: bool) -> Self {
+    pub fn from_env(deploy_env: DeployEnv) -> Self {
         let global_rps: f64 = std::env::var("RATE_LIMIT_RPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0.0);
-        let global_limiter = if global_rps > 0.0 {
-            TokenBucketLimiter::new(global_rps, (global_rps * 2.0).max(10.0))
-        } else {
-            TokenBucketLimiter::disabled()
-        };
+        let global_limiter = TokenBucketLimiter::new(global_rps, (global_rps * 2.0).max(10.0));
 
         let export_rpm: f64 = std::env::var("EXPORT_RATE_LIMIT_RPM")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(60.0);
-        let export_limiter = if export_rpm > 0.0 {
-            TokenBucketLimiter::new(export_rpm / 60.0, 20.0_f64.max(export_rpm / 3.0))
+        let export_limiter =
+            TokenBucketLimiter::new(export_rpm / 60.0, 20.0_f64.max(export_rpm / 3.0));
+
+        let access_log = if std::env::var("ACCESS_LOG_JSON")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        {
+            AccessLogMode::Json
         } else {
-            TokenBucketLimiter::disabled()
+            AccessLogMode::Disabled
         };
 
-        let access_log_json = std::env::var("ACCESS_LOG_JSON")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
-
         Self {
-            is_prod,
-            access_log_json,
+            deploy_env,
+            access_log,
             global_limiter,
             export_limiter,
             query_latency: LatencyHistogram::new(),
@@ -305,8 +423,8 @@ impl SecurityConfig {
     #[cfg(test)]
     pub fn test_default() -> Self {
         Self {
-            is_prod: false,
-            access_log_json: false,
+            deploy_env: DeployEnv::Development,
+            access_log: AccessLogMode::Disabled,
             global_limiter: TokenBucketLimiter::disabled(),
             export_limiter: TokenBucketLimiter::new(1.0, 20.0),
             query_latency: LatencyHistogram::new(),
@@ -319,46 +437,9 @@ impl SecurityConfig {
     }
 }
 
-pub fn client_key_from_headers(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.chars().take(64).collect();
-    }
-    if let Some(xri) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xri.chars().take(64).collect();
-    }
-    "local".to_owned()
-}
-
-pub fn sanitize_or_mint_request_id(headers: &HeaderMap) -> String {
-    if let Some(raw) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
-        let cleaned: String = raw
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .take(64)
-            .collect();
-        if !cleaned.is_empty() {
-            return cleaned;
-        }
-    }
-    let seq = REQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("req-{}-{seq}", std::process::id())
-}
-
-pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
+pub fn too_many_requests_response(retry_after: Duration) -> Response {
     let mut headers = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+    if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
         headers.insert(header::RETRY_AFTER, val);
     }
     (
@@ -391,26 +472,29 @@ pub async fn security_headers_middleware(
     next: Next,
 ) -> Response {
     let t0 = Instant::now();
-    let req_id = sanitize_or_mint_request_id(req.headers());
+    let req_id = RequestId::from_headers_or_mint(req.headers());
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
-    let skip_rate_limit =
-        path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/metrics/prometheus";
+    let skip_rate_limit = matches!(
+        path.as_str(),
+        "/healthz" | "/readyz" | "/metrics" | "/metrics/prometheus"
+    );
 
     let mut resp = if !skip_rate_limit && sec.global_limiter.is_enabled() {
-        let key = client_key_from_headers(req.headers());
-        match sec.global_limiter.check(&key) {
-            Ok(()) => next.run(req).await,
-            Err(retry_after) => too_many_requests_response(retry_after),
+        let key = ClientKey::from_headers(req.headers());
+        match sec.global_limiter.check(key.as_str()) {
+            RateLimitOutcome::Allowed => next.run(req).await,
+            RateLimitOutcome::Throttled { retry_after } => too_many_requests_response(retry_after),
         }
     } else {
         next.run(req).await
     };
 
     let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&req_id) {
-        h.insert(HeaderName::from_static("x-request-id"), v);
-    }
+    h.insert(
+        HeaderName::from_static("x-request-id"),
+        req_id.to_header_value(),
+    );
     h.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -431,7 +515,7 @@ pub async fn security_headers_middleware(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(AIR_GAPPED_CSP),
     );
-    if sec.is_prod {
+    if sec.deploy_env.is_prod() {
         h.insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -443,7 +527,7 @@ pub async fn security_headers_middleware(
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
     sec.http_metrics.record_status(resp.status());
-    if sec.access_log_json {
+    if sec.access_log == AccessLogMode::Json {
         let ts_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -451,7 +535,7 @@ pub async fn security_headers_middleware(
         let latency_ms = (t0.elapsed().as_secs_f64() * 1_000.0 * 100.0).round() / 100.0;
         let line = serde_json::json!({
             "ts_unix_ms": ts_unix_ms,
-            "request_id": req_id,
+            "request_id": req_id.as_str(),
             "method": method,
             "path": path,
             "status": resp.status().as_u16(),
@@ -469,34 +553,41 @@ mod tests {
     #[test]
     fn token_bucket_allows_burst_throttles_excess_and_tracks_rejections() {
         let limiter = TokenBucketLimiter::new(10.0, 3.0);
-        assert!(limiter.check("10.0.0.1").is_ok());
-        assert!(limiter.check("10.0.0.1").is_ok());
-        assert!(limiter.check("10.0.0.1").is_ok());
-        // 4th immediate call exceeds burst capacity -> 429 retry-after >= 1s
-        let err = limiter.check("10.0.0.1").unwrap_err();
-        assert!(err >= 1);
+        assert_eq!(limiter.check("10.0.0.1"), RateLimitOutcome::Allowed);
+        assert_eq!(limiter.check("10.0.0.1"), RateLimitOutcome::Allowed);
+        assert_eq!(limiter.check("10.0.0.1"), RateLimitOutcome::Allowed);
+        assert!(matches!(
+            limiter.check("10.0.0.1"),
+            RateLimitOutcome::Throttled { retry_after } if retry_after >= Duration::from_secs(1)
+        ));
         assert_eq!(limiter.rejected_total(), 1);
-        // Distinct client has its own independent bucket
-        assert!(limiter.check("10.0.0.2").is_ok());
+        assert_eq!(limiter.check("10.0.0.2"), RateLimitOutcome::Allowed);
+        assert!(!TokenBucketLimiter::new(f64::NAN, 10.0).is_enabled());
     }
 
     #[test]
     fn request_id_sanitizes_incoming_or_mints_fresh() {
         let mut h = HeaderMap::new();
-        let minted = sanitize_or_mint_request_id(&h);
-        assert!(minted.starts_with("req-"));
+        let minted = RequestId::from_headers_or_mint(&h);
+        assert!(minted.as_str().starts_with("req-"));
 
         h.insert(
             HeaderName::from_static("x-request-id"),
             HeaderValue::from_static("trace-abc_123.45"),
         );
-        assert_eq!(sanitize_or_mint_request_id(&h), "trace-abc_123.45");
+        assert_eq!(
+            RequestId::from_headers_or_mint(&h).as_str(),
+            "trace-abc_123.45"
+        );
 
         h.insert(
             HeaderName::from_static("x-request-id"),
             HeaderValue::from_static("bad<script>inject"),
         );
-        assert_eq!(sanitize_or_mint_request_id(&h), "badscriptinject");
+        assert_eq!(
+            RequestId::from_headers_or_mint(&h).as_str(),
+            "badscriptinject"
+        );
     }
 
     #[test]
@@ -520,7 +611,10 @@ mod tests {
         assert_eq!(cache_control_for_path("/api/query"), Some("no-store"));
         assert_eq!(cache_control_for_path("/audit/recent"), Some("no-store"));
         assert_eq!(cache_control_for_path("/export"), Some("no-store"));
-        assert_eq!(cache_control_for_path("/session/s_1/stream"), Some("no-store"));
+        assert_eq!(
+            cache_control_for_path("/session/s_1/stream"),
+            Some("no-store")
+        );
         assert_eq!(cache_control_for_path("/healthz"), None);
     }
 
