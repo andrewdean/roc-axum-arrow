@@ -14,7 +14,7 @@ mod wire;
 
 use crate::{
     audit::AuditLogger,
-    authn::{AuthenticatedPrincipal, JwtAuthenticator},
+    authn::{AuthenticatedPrincipal, JwtAuthenticator, OidcClient, clear_auth_cookie_header},
     authz::{AuthzAction, CedarAuthorizer},
     catalog::DataCatalog,
     datafusion_engine::DataFusionEngine,
@@ -26,9 +26,9 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
-        Html as AxumHtml, IntoResponse,
+        Html as AxumHtml, IntoResponse, Redirect,
         sse::{Event as SseEvent, KeepAlive, Sse},
     },
     routing::{any, get},
@@ -106,6 +106,8 @@ pub(crate) struct AppState {
     pub(crate) sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
     pub(crate) signer: TicketSigner,
     pub(crate) authn: JwtAuthenticator,
+    pub(crate) oidc: Option<OidcClient>,
+    pub(crate) is_prod: bool,
     pub(crate) authz: CedarAuthorizer,
     pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
@@ -299,15 +301,23 @@ async fn serve() -> anyhow::Result<()> {
         authz.source_label()
     );
 
+    let session_secret = Arc::new(secret.clone().into_bytes());
     let authn = JwtAuthenticator::from_env()?;
-    println!("[authn] mode={}", authn.mode_label());
+    let oidc = OidcClient::from_env(session_secret.clone(), is_prod)?;
+    println!(
+        "[authn] mode={} oidc_pkce={}",
+        authn.mode_label(),
+        oidc.is_some()
+    );
 
     let state = AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
-        signer: TicketSigner::new(secret.clone()),
+        signer: TicketSigner::new(secret),
         authn,
+        oidc,
+        is_prod,
         authz,
-        session_secret: Arc::new(secret.into_bytes()),
+        session_secret,
         flight_channel,
         catalog,
         df_engine,
@@ -369,6 +379,9 @@ async fn serve() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/login", get(oidc_login))
+        .route("/auth/callback", get(oidc_callback))
+        .route("/logout", get(oidc_logout))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
@@ -424,7 +437,20 @@ async fn shutdown_signal() {
 
 /// Serves `static/index.html` with a freshly minted per-tab session ID injected into
 /// `__SESSION_ID__` so every open browser tab gets an isolated TEA session.
-async fn serve_index(State(app): State<AppState>) -> impl IntoResponse {
+/// When OIDC PKCE login is configured and the request is unauthenticated, redirects to `/login`.
+async fn serve_index(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> impl IntoResponse {
+    if app.oidc.is_some() && app.authn.authenticate(&headers, "").await.is_err() {
+        let next = match raw_query {
+            Some(q) if !q.is_empty() => format!("/?{q}"),
+            _ => "/".to_owned(),
+        };
+        let target = format!("/login?next={}", authn::percent_encode_component(&next));
+        return Redirect::temporary(&target).into_response();
+    }
     let template = match tokio::fs::read_to_string("static/index.html").await {
         Ok(html) => html,
         Err(err) => {
@@ -435,6 +461,83 @@ async fn serve_index(State(app): State<AppState>) -> impl IntoResponse {
     let session_id = app.mint_session_id();
     let rendered = template.replace("__SESSION_ID__", &session_id);
     AxumHtml(rendered).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+async fn oidc_login(
+    State(app): State<AppState>,
+    Query(q): Query<LoginQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let oidc = app.oidc.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let (auth_url, tx_cookie) = oidc
+        .start_login(q.next.as_deref())
+        .await
+        .map_err(|err| {
+            eprintln!("[oidc] login start failed: {err:#}");
+            StatusCode::BAD_GATEWAY
+        })?;
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&tx_cookie) {
+        headers.append(header::SET_COOKIE, val);
+    }
+    Ok((headers, Redirect::temporary(&auth_url)))
+}
+
+#[derive(serde::Deserialize)]
+struct CallbackQuery {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+}
+
+async fn oidc_callback(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let oidc = app.oidc.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let (return_to, auth_cookie, clear_tx, principal) = oidc
+        .finish_callback(&headers, &q.code, &q.state, &app.authn)
+        .await?;
+    println!(
+        "[oidc] signed in principal={} role={}",
+        principal.subject, principal.role
+    );
+    let mut out_headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&auth_cookie) {
+        out_headers.append(header::SET_COOKIE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&clear_tx) {
+        out_headers.append(header::SET_COOKIE, val);
+    }
+    Ok((out_headers, Redirect::temporary(&return_to)))
+}
+
+async fn oidc_logout(State(app): State<AppState>) -> impl IntoResponse {
+    let mut out_headers = HeaderMap::new();
+    let target = if let Some(oidc) = &app.oidc {
+        let (target, clear_auth, clear_tx) = oidc.logout_redirect().await;
+        if let Ok(val) = HeaderValue::from_str(&clear_auth) {
+            out_headers.append(header::SET_COOKIE, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&clear_tx) {
+            out_headers.append(header::SET_COOKIE, val);
+        }
+        target
+    } else {
+        let clear_auth = clear_auth_cookie_header(app.authn.cookie_name(), app.is_prod);
+        if let Ok(val) = HeaderValue::from_str(&clear_auth) {
+            out_headers.append(header::SET_COOKIE, val);
+        }
+        "/".to_owned()
+    };
+    (out_headers, Redirect::temporary(&target))
 }
 
 async fn sse_stream(
@@ -579,6 +682,7 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
         "live_subscribers": live_subscribers,
         "query_engine": if app.use_datafusion_paged { "datafusion" } else { "hybrid_datafusion_fast" },
         "authn_mode": app.authn.mode_label(),
+        "oidc_pkce_enabled": app.oidc.is_some(),
         "authz_engine": "cedar-4.15",
         "cedar_policies": app.authz.policy_count(),
         "cedar_source": app.authz.source_label(),
@@ -1238,6 +1342,8 @@ mod tests {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             signer: TicketSigner::new("test-secret"),
             authn: JwtAuthenticator::disabled(),
+            oidc: None,
+            is_prod: false,
             authz: CedarAuthorizer::load(None).expect("embedded cedar policies"),
             session_secret: Arc::new(b"test-secret".to_vec()),
             flight_channel: None,

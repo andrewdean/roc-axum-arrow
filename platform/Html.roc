@@ -15,6 +15,9 @@ Html :: [
     class : Str -> Attr
     class = |v| attr("class", v)
 
+    href : Str -> Attr
+    href = |v| attr("href", v)
+
     role : Str -> Attr
     role = |v| attr("role", v)
 
@@ -77,6 +80,9 @@ Html :: [
 
     button : List(Attr), List(Html) -> Html
     button = |attrs, children| element("button", attrs, children)
+
+    a : List(Attr), List(Html) -> Html
+    a = |attrs, children| element("a", attrs, children)
 
     escape : Str -> Str
     escape = |raw|

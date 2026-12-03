@@ -639,6 +639,25 @@
       font-size: 0.75rem;
       color: var(--muted);
     }
+
+    .auth-logout-link {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.22rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .auth-logout-link:hover {
+      background: #ffebe9;
+      border-color: #ff818266;
+      color: #82071e;
+    }
   </style>
 </head>
 <body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', sqlText: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">

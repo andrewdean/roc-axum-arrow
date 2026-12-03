@@ -977,6 +977,7 @@ view_header_node = |model| {
                         Html.span([Html.class("filter-label")], [Html.text("Principal")]),
                         Html.span([Html.class("auth-principal-pill")], [Html.text("JWT: ${principal_label}")]),
                         Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
+                        Html.a([Html.href("/logout"), Html.class("auth-logout-link")], [Html.text("Sign Out")]),
                     ]
                 } else {
                     [
@@ -1726,7 +1727,8 @@ expect {
 }
 
 expect {
-    # JWT-authenticated sessions lock role switching and display the verified principal badge.
+    # JWT-authenticated sessions lock role switching, display the verified principal badge,
+    # and render a Sign Out link pointing to /logout.
     (m0, _) = init("{\"session_id\":\"s_jwt1\",\"role\":\"emea_desk\",\"principal\":\"alice@desk.io\",\"role_locked\":\"true\"}")
     (m1, cmds1) = update(m0, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"admin\"}" }))
     hdr = view_header(m1)
@@ -1734,6 +1736,7 @@ expect {
         and m1.role == EmeaDesk
         and cmds1.is_empty()
         and hdr.contains("JWT: alice@desk.io")
+        and hdr.contains("href=\"/logout\"")
 }
 
 expect {

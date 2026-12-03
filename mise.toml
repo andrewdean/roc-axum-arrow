@@ -80,3 +80,7 @@ run = "roc build app/main.roc --output=data-explorer"
 description = "Ensure host staticlib is up-to-date, then start the Roc + Axum server"
 depends = ["host-build"]
 run = "roc run app/main.roc"
+
+[tasks.bench]
+description = "Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench, RSS)"
+run = "node scripts/bench.mjs"
