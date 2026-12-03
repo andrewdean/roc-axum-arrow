@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.4.0`)
+# roc-axum-arrow (`v1.5.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -21,7 +21,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
 3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
 4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
-5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + Admin-only live `audit_events` virtual table / `Cedar Audit Log` preset + `Explain Plan` + `Recent` query history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Schema Catalog` / `information_schema` + `GET /api/schema` + Admin-only live `audit_events` / `Cedar Audit Log` + `Explain Plan` + `Recent` history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
 
 ---
 
@@ -84,7 +84,7 @@ Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar
 ## Testing & Benchmarking
 
 ```bash
-# Run all 114 unit & integration tests (78 Roc + 35 Rust host + 1 Arrow Flight gRPC)
+# Run all 115 unit & integration tests (79 Roc + 35 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -129,7 +129,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 114 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 115 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |

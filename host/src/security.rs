@@ -213,7 +213,8 @@ pub async fn security_headers_middleware(
 ) -> Response {
     let req_id = sanitize_or_mint_request_id(req.headers());
     let path = req.uri().path();
-    let skip_rate_limit = path == "/healthz" || path == "/metrics" || path == "/metrics/prometheus";
+    let skip_rate_limit =
+        path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/metrics/prometheus";
 
     let mut resp = if !skip_rate_limit && sec.global_limiter.is_enabled() {
         let key = client_key_from_headers(req.headers());

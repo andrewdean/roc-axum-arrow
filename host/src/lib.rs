@@ -269,10 +269,16 @@ async fn serve() -> anyhow::Result<()> {
         .map(|v| v.eq_ignore_ascii_case("datafusion"))
         .unwrap_or(false);
 
+    let query_timeout_secs: u64 = std::env::var("QUERY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30);
+    let query_timeout = Duration::from_secs(query_timeout_secs.max(1));
+
     let flight_channel = match std::env::var("FLIGHT_ADDR") {
         Ok(addr) if !addr.trim().is_empty() => {
             let trimmed = addr.trim();
-            let ch = connect_flight_channel(trimmed).await?;
+            let ch = connect_flight_channel(trimmed, query_timeout)?;
             Some(ch)
         }
         _ => {
@@ -316,11 +322,6 @@ async fn serve() -> anyhow::Result<()> {
     );
 
     let security = SecurityConfig::from_env(is_prod);
-    let query_timeout_secs: u64 = std::env::var("QUERY_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(30);
-    let query_timeout = Duration::from_secs(query_timeout_secs.max(1));
 
     let state = AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -397,9 +398,11 @@ async fn serve() -> anyhow::Result<()> {
         .route("/auth/callback", get(oidc_callback))
         .route("/logout", get(oidc_logout))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/audit/recent", get(audit_recent))
+        .route("/api/schema", get(api_schema))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
@@ -429,11 +432,16 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn connect_flight_channel(addr: &str) -> anyhow::Result<Channel> {
+fn connect_flight_channel(addr: &str, query_timeout: Duration) -> anyhow::Result<Channel> {
     use anyhow::Context as _;
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
-    let mut ep = Endpoint::from_shared(addr.to_owned())?;
+    let mut ep = Endpoint::from_shared(addr.to_owned())?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(query_timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_while_idle(true);
     let ca_path = std::env::var("FLIGHT_TLS_CA_CERT")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -480,13 +488,13 @@ async fn connect_flight_channel(addr: &str) -> anyhow::Result<Channel> {
         };
         ep = ep.tls_config(tls)?;
         println!(
-            "Connecting to Arrow Flight server at {addr} ({})",
+            "Connecting to Arrow Flight server at {addr} ({}, auto-reconnect enabled)",
             if mtls { "mTLS" } else { "TLS" }
         );
     } else {
-        println!("Connecting to Arrow Flight server at {addr}");
+        println!("Connecting to Arrow Flight server at {addr} (auto-reconnect enabled)");
     }
-    Ok(ep.connect().await?)
+    Ok(ep.connect_lazy())
 }
 
 async fn shutdown_signal() {
@@ -656,6 +664,57 @@ async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// Kubernetes readiness probe (`GET /readyz`):
+/// Verifies Cedar policies are loaded and, when `FLIGHT_ADDR` is configured, confirms live
+/// connectivity to the Arrow Flight gRPC server (returning `503 Service Unavailable` if unreachable).
+async fn readyz(State(app): State<AppState>) -> impl IntoResponse {
+    let policies = app.authz.policy_count();
+    if policies == 0 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "reason": "no_cedar_policies",
+            })),
+        );
+    }
+    if let Some(ch) = app.flight_channel.clone() {
+        let probe = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut client = arrow_flight::FlightClient::new(ch);
+            let mut stream = client.list_flights(Vec::<u8>::new()).await?;
+            futures_util::TryStreamExt::try_next(&mut stream).await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        return match probe {
+            Ok(Ok(())) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ready",
+                    "flight": "connected",
+                    "cedar_policies": policies,
+                })),
+            ),
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "not_ready",
+                    "flight": "unreachable",
+                    "cedar_policies": policies,
+                })),
+            ),
+        };
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ready",
+            "flight": "embedded",
+            "cedar_policies": policies,
+        })),
+    )
+}
+
 async fn render_prometheus_text(app: &AppState) -> String {
     let _ = app.authz.reload_if_changed();
     let active_sessions = app.sessions.read().await.len();
@@ -809,6 +868,46 @@ async fn audit_recent(
     Ok(Json(serde_json::json!({
         "stats": app.authz.audit_stats(),
         "events": app.authz.recent_audit_events(limit),
+    })))
+}
+
+/// Cedar-scoped schema introspection endpoint (`GET /api/schema`).
+/// Requires `Action::"SqlQuery"` (`403 Forbidden` for unauthorized roles) and returns only the
+/// tables and columns visible to the authenticated principal after Cedar RLS + CLS enforcement.
+async fn api_schema(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query_str = raw_query.unwrap_or_default();
+    let principal = app.authn.authenticate(&headers, &query_str).await?;
+    let decision = app.authz.authorize_principal(
+        &principal.subject,
+        &principal.role,
+        AuthzAction::SqlQuery,
+        datafusion_engine::SQL_WORKBENCH_DATASET,
+        true,
+    );
+    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let scopes = app
+        .authz
+        .sql_table_scopes(&principal.subject, &principal.role);
+    let audit_tbl = if app.authz.can_view_audit(&principal.subject, &principal.role) {
+        app.authz.audit_record_batch().ok()
+    } else {
+        None
+    };
+    let tables = app
+        .df_engine
+        .introspect_scoped_schema(&app.catalog, &scopes, audit_tbl)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "principal": principal.subject,
+        "role": principal.role,
+        "tables": tables,
     })))
 }
 

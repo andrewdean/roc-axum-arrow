@@ -55,7 +55,7 @@ services:
       # Mount policies/ for zero-restart live AWS Cedar policy hot-reload:
       - ./policies:/app/policies:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/healthz"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/readyz"]
       interval: 15s
       timeout: 3s
       retries: 3

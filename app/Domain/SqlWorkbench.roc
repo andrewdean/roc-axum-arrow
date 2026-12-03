@@ -8,6 +8,7 @@ SqlWorkbench :: {}.{
         TopSymbols,
         AccountCurrencies,
         PreferredEquities,
+        SchemaCatalog,
         AuditSummary,
         Custom,
     ]
@@ -44,6 +45,7 @@ SqlWorkbench :: {}.{
         TopSymbols => "SELECT symbol, side, COUNT(*) AS trades, SUM(quantity) AS total_qty, ROUND(AVG(price), 2) AS avg_price FROM trades GROUP BY symbol, side ORDER BY trades DESC LIMIT 20"
         AccountCurrencies => "SELECT currency_code, account_type, COUNT(*) AS accounts FROM accounts GROUP BY currency_code, account_type ORDER BY accounts DESC"
         PreferredEquities => "SELECT instrument_id, share_class, voting_rights, par_value, shares_outstanding FROM equities WHERE share_class = 'PREFERRED' ORDER BY shares_outstanding DESC"
+        SchemaCatalog => "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position"
         AuditSummary => "SELECT role, action, dataset, decision, COUNT(*) AS decisions, ROUND(AVG(latency_us), 1) AS avg_us FROM audit_events GROUP BY role, action, dataset, decision ORDER BY decisions DESC"
         Custom => "SELECT v.venue_name, COUNT(*) AS trades FROM trades t JOIN venues v ON t.venue = v.venue GROUP BY v.venue_name ORDER BY trades DESC"
     }
@@ -106,6 +108,7 @@ SqlWorkbench :: {}.{
         "top_symbols" => Ok(TopSymbols)
         "account_currencies" => Ok(AccountCurrencies)
         "preferred_equities" => Ok(PreferredEquities)
+        "schema_catalog" => Ok(SchemaCatalog)
         "audit_summary" => Ok(AuditSummary)
         other => Err(UnknownFilter(other))
     }
@@ -116,6 +119,7 @@ SqlWorkbench :: {}.{
         TopSymbols => "top_symbols"
         AccountCurrencies => "account_currencies"
         PreferredEquities => "preferred_equities"
+        SchemaCatalog => "schema_catalog"
         AuditSummary => "audit_summary"
         Custom => "custom"
     }
@@ -126,6 +130,7 @@ SqlWorkbench :: {}.{
         TopSymbols => "Top Symbols"
         AccountCurrencies => "Accounts by Currency"
         PreferredEquities => "Preferred Equities"
+        SchemaCatalog => "Schema Catalog"
         AuditSummary => "Cedar Audit Log"
         Custom => "Custom SQL"
     }
@@ -173,6 +178,7 @@ SqlWorkbench :: {}.{
 }
 
 expect SqlWorkbench.parse_preset("venue_vwap") == Ok(VenueVwap)
+expect SqlWorkbench.parse_preset("schema_catalog") == Ok(SchemaCatalog)
 expect SqlWorkbench.parse_preset("audit_summary") == Ok(AuditSummary)
 expect SqlWorkbench.parse_preset("top_symbols") == Ok(TopSymbols)
 expect SqlWorkbench.parse_preset("bad") == Err(UnknownFilter("bad"))

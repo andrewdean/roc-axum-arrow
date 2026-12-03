@@ -120,9 +120,10 @@ pub async fn ws_flight_handler(
         }
     }
 
-    let uses_host_audit_table = claims.dataset == SQL_WORKBENCH_DATASET
-        && claims.filter.to_ascii_lowercase().contains("audit_events");
-    let flight_channel = if uses_host_audit_table {
+    let flt_lower = claims.filter.to_ascii_lowercase();
+    let uses_host_virtual_table = claims.dataset == SQL_WORKBENCH_DATASET
+        && (flt_lower.contains("audit_events") || flt_lower.contains("information_schema"));
+    let flight_channel = if uses_host_virtual_table {
         None
     } else {
         app.flight_channel.clone()

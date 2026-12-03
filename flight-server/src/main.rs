@@ -215,7 +215,9 @@ impl DataFusionFlightService {
         &self,
         claims: &FlightTicketClaims,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
-        let mut cfg = SessionConfig::new().with_batch_size(65_536);
+        let mut cfg = SessionConfig::new()
+            .with_batch_size(65_536)
+            .with_information_schema(true);
         // Emit standard Arrow Utf8 (not Utf8View / IPC type 24) for browser Arrow JS compatibility.
         cfg.options_mut().execution.parquet.schema_force_view_types = false;
         let ctx = SessionContext::new_with_config(cfg);

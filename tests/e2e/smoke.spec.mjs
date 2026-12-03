@@ -199,13 +199,29 @@ async function run() {
     return grid.includes('allow_rls') || grid.includes('allow') || grid.includes('deny');
   }, undefined, { timeout: 15000 });
 
-  // 7c. Cedar-gated `/audit/recent` JSON endpoint: 200 OK for Admin, 403 Forbidden for EMEA Desk
+  // Cedar-scoped `Schema Catalog` preset queries DataFusion `information_schema.columns`
+  await page.getByRole('button', { name: 'Schema Catalog' }).click();
+  await page.waitForFunction(() => {
+    const grid = document.querySelector('#live-grid')?.textContent || '';
+    return grid.includes('accounts') && grid.includes('currency_code');
+  }, undefined, { timeout: 15000 });
+
+  // 7c. Cedar-gated `/audit/recent` & `/api/schema` JSON endpoints
   const auditAdmin = await page.request.get(`${BASE_URL}/audit/recent?role=admin&limit=20`);
   assert.equal(auditAdmin.status(), 200);
   const auditJson = await auditAdmin.json();
   assert.ok(Array.isArray(auditJson.events) && auditJson.events.length > 0, 'expected non-empty recent Cedar audit events');
   const auditEmea = await page.request.get(`${BASE_URL}/audit/recent?role=emea_desk`);
   assert.equal(auditEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /audit/recent');
+
+  const schemaAdmin = await (await page.request.get(`${BASE_URL}/api/schema?role=admin`)).json();
+  assert.ok(schemaAdmin.tables.some((t) => t.name === 'audit_events'), 'Admin /api/schema must include audit_events');
+  const schemaEmea = await (await page.request.get(`${BASE_URL}/api/schema?role=emea_desk`)).json();
+  assert.ok(!schemaEmea.tables.some((t) => t.name === 'audit_events'), 'EMEA Desk /api/schema must hide audit_events');
+  const emeaAcct = schemaEmea.tables.find((t) => t.name === 'accounts');
+  assert.ok(emeaAcct && !emeaAcct.columns.some((c) => c.name === 'external_account_number'), 'EMEA Desk /api/schema must omit CLS-denied column');
+  const schemaIex = await page.request.get(`${BASE_URL}/api/schema?role=iex_trader`);
+  assert.equal(schemaIex.status(), 403, 'IEX Trader must receive 403 Forbidden on /api/schema');
 
   // 8. Pure-Roc Theme toggle (System -> Dark via CSS color-scheme + :has(), zero JS state)
   await page.locator('#theme-toggle-btn').click();
@@ -225,6 +241,10 @@ async function run() {
 
   const health = await page.request.get(`${BASE_URL}/healthz`);
   assert.equal(health.status(), 200);
+  const ready = await page.request.get(`${BASE_URL}/readyz`);
+  assert.equal(ready.status(), 200);
+  const readyJson = await ready.json();
+  assert.equal(readyJson.status, 'ready');
   const metricsRes = await page.request.get(`${BASE_URL}/metrics`);
   assert.equal(metricsRes.status(), 200);
   const metrics = await metricsRes.json();

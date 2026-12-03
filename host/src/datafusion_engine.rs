@@ -56,7 +56,9 @@ impl DataFusionEngine {
     }
 
     fn new_context(&self) -> SessionContext {
-        let mut cfg = SessionConfig::new().with_batch_size(65_536);
+        let mut cfg = SessionConfig::new()
+            .with_batch_size(65_536)
+            .with_information_schema(true);
         // Emit standard Arrow Utf8 (not Utf8View / IPC type 24) for full browser Arrow JS compatibility.
         cfg.options_mut().execution.parquet.schema_force_view_types = false;
         SessionContext::new_with_config(cfg)
@@ -460,6 +462,78 @@ impl DataFusionEngine {
             .execute_readonly_sql(catalog, raw_sql, scopes, audit_table)
             .await?;
         self.summarize_batches(schema, batches, None, None).await
+    }
+
+    /// Returns Cedar-scoped table & column schema metadata for `GET /api/schema`,
+    /// strictly honoring per-table RLS visibility and CLS column redactions.
+    pub async fn introspect_scoped_schema(
+        &self,
+        catalog: &DataCatalog,
+        scopes: &HashMap<String, SqlTableScope>,
+        audit_table: Option<(Arc<Schema>, RecordBatch)>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let ctx = self.new_context();
+        self.register_sql_catalog_scoped(&ctx, catalog, scopes)
+            .await?;
+        let has_audit = if let Some((audit_schema, audit_batch)) = audit_table {
+            let mem = MemTable::try_new(audit_schema, vec![vec![audit_batch]])?;
+            ctx.register_table("audit_events", Arc::new(mem))?;
+            true
+        } else {
+            false
+        };
+
+        let mut tables = Vec::new();
+        for &(alias, _) in SQL_LOGICAL_TABLES {
+            let Some(scope) = scopes.get(alias) else {
+                continue;
+            };
+            if !scope.allowed {
+                continue;
+            }
+            let Ok(df) = ctx.table(alias).await else {
+                continue;
+            };
+            let arrow_schema = df.schema().as_arrow();
+            let cols: Vec<serde_json::Value> = arrow_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name(),
+                        "data_type": format!("{}", f.data_type()),
+                        "nullable": f.is_nullable(),
+                    })
+                })
+                .collect();
+            tables.push(serde_json::json!({
+                "name": alias,
+                "rls_enforced": !scope.predicates.is_empty(),
+                "cls_hidden_count": scope.denied_columns.len(),
+                "columns": cols,
+            }));
+        }
+        if has_audit && let Ok(df) = ctx.table("audit_events").await {
+            let arrow_schema = df.schema().as_arrow();
+            let cols: Vec<serde_json::Value> = arrow_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name(),
+                        "data_type": format!("{}", f.data_type()),
+                        "nullable": f.is_nullable(),
+                    })
+                })
+                .collect();
+            tables.push(serde_json::json!({
+                "name": "audit_events",
+                "rls_enforced": false,
+                "cls_hidden_count": 0,
+                "columns": cols,
+            }));
+        }
+        Ok(tables)
     }
 }
 
@@ -1042,5 +1116,35 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // 5. Cedar-scoped `information_schema.columns` & `introspect_scoped_schema` omit CLS columns!
+        let (is_schema, is_batches) = engine
+            .execute_readonly_sql(
+                &catalog,
+                "SELECT table_name, column_name FROM information_schema.columns WHERE table_name = 'accounts'",
+                &emea_scopes,
+                None,
+            )
+            .await
+            .expect("emea information_schema");
+        let col_idx = is_schema.index_of("column_name").unwrap();
+        let mut emea_info_cols = Vec::new();
+        for b in &is_batches {
+            let arr = b.column(col_idx).as_any().downcast_ref::<StringArray>().unwrap();
+            for i in 0..b.num_rows() {
+                emea_info_cols.push(arr.value(i).to_owned());
+            }
+        }
+        assert!(emea_info_cols.contains(&"currency_code".to_owned()));
+        assert!(
+            !emea_info_cols.contains(&"external_account_number".to_owned()),
+            "information_schema.columns must hide CLS-denied column for EMEA Desk"
+        );
+
+        let emea_meta = engine
+            .introspect_scoped_schema(&catalog, &emea_scopes, None)
+            .await
+            .expect("introspect emea schema");
+        assert!(emea_meta.iter().all(|t| t["name"] != "audit_events"));
     }
 }

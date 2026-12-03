@@ -1364,6 +1364,7 @@ view_toolbar_node = |model| {
                                     filter_btn(sid, "sql_preset", "top_symbols", "Top Symbols", "", sw.preset == TopSymbols and !sw.explain),
                                     filter_btn(sid, "sql_preset", "account_currencies", "Accounts by Currency", "", sw.preset == AccountCurrencies and !sw.explain),
                                     filter_btn(sid, "sql_preset", "preferred_equities", "Preferred Equities", "", sw.preset == PreferredEquities and !sw.explain),
+                                    filter_btn(sid, "sql_preset", "schema_catalog", "Schema Catalog", "secondary", sw.preset == SchemaCatalog and !sw.explain),
                                 ]
                                     .concat(
                                         if model.role == Admin {
