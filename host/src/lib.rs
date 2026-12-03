@@ -677,7 +677,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.1.0",
+            "version": "2.2.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -717,7 +717,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -1064,6 +1064,27 @@ struct ApiQueryBody {
     sql: String,
 }
 
+fn attach_query_meta_headers(
+    resp: &mut axum::response::Response,
+    elapsed_ms: f64,
+    row_count: usize,
+    role: &str,
+) {
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&format!("{elapsed_ms:.2}")) {
+        h.insert(
+            axum::http::HeaderName::from_static("x-query-elapsed-ms"),
+            v,
+        );
+    }
+    if let Ok(v) = HeaderValue::from_str(&row_count.to_string()) {
+        h.insert(axum::http::HeaderName::from_static("x-row-count"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(role) {
+        h.insert(axum::http::HeaderName::from_static("x-authz-role"), v);
+    }
+}
+
 /// Stateless authenticated Read-Only DataFusion / Arrow Flight SQL API (`POST /api/query`).
 /// Enforces Origin CSRF guard, rate limiting, JWT/Header AuthN, AWS Cedar `Action::"SqlQuery"`,
 /// per-table Cedar RLS+CLS `ViewTable` scoping, read-only SQL validation, and `QUERY_TIMEOUT_SECS`.
@@ -1194,42 +1215,49 @@ async fn api_query(
     let elapsed = t0.elapsed();
     app.security.query_latency.observe(elapsed);
     let elapsed_ms = (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let total_batch_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     let format = q
         .format
         .as_deref()
         .unwrap_or("json")
         .to_ascii_lowercase();
 
-    match format.as_str() {
+    let (mut resp, reported_rows) = match format.as_str() {
         "csv" => {
             let data = DataCatalog::export_batches_to_csv(&batches)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((
-                [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
-                data,
+            (
+                ([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], data).into_response(),
+                total_batch_rows,
             )
-                .into_response())
         }
         "parquet" => {
             let data = DataCatalog::export_batches_to_parquet(schema, &batches)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((
-                [(header::CONTENT_TYPE, "application/vnd.apache.parquet")],
-                data,
+            (
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apache.parquet")],
+                    data,
+                )
+                    .into_response(),
+                total_batch_rows,
             )
-                .into_response())
         }
         "arrow" | "ipc" => {
             let data = DataCatalog::export_batches_to_arrow_ipc(schema, &batches)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((
-                [(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")],
-                data,
+            (
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")],
+                    data,
+                )
+                    .into_response(),
+                total_batch_rows,
             )
-                .into_response())
         }
         "ndjson" => {
             let rows = DataCatalog::export_batches_to_json_rows(&schema, &batches, max_rows);
+            let row_count = rows.len();
             let mut out = String::new();
             for row in rows {
                 if let Ok(line) = serde_json::to_string(&row) {
@@ -1237,11 +1265,14 @@ async fn api_query(
                     out.push('\n');
                 }
             }
-            Ok((
-                [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
-                out,
+            (
+                (
+                    [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+                    out,
+                )
+                    .into_response(),
+                row_count,
             )
-                .into_response())
         }
         _ => {
             let cols: Vec<serde_json::Value> = schema
@@ -1256,17 +1287,22 @@ async fn api_query(
                 .collect();
             let rows = DataCatalog::export_batches_to_json_rows(&schema, &batches, max_rows);
             let row_count = rows.len();
-            Ok(Json(serde_json::json!({
-                "principal": principal.subject,
-                "role": principal.role,
-                "row_count": row_count,
-                "elapsed_ms": elapsed_ms,
-                "columns": cols,
-                "rows": rows,
-            }))
-            .into_response())
+            (
+                Json(serde_json::json!({
+                    "principal": principal.subject,
+                    "role": principal.role,
+                    "row_count": row_count,
+                    "elapsed_ms": elapsed_ms,
+                    "columns": cols,
+                    "rows": rows,
+                }))
+                .into_response(),
+                row_count,
+            )
         }
-    }
+    };
+    attach_query_meta_headers(&mut resp, elapsed_ms, reported_rows, &principal.role);
+    Ok(resp)
 }
 
 #[derive(serde::Deserialize)]
@@ -1701,7 +1737,9 @@ async fn export_filtered(
         )
     };
 
-    app.security.query_latency.observe(t0.elapsed());
+    let elapsed = t0.elapsed();
+    app.security.query_latency.observe(elapsed);
+    let elapsed_ms = (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
@@ -1709,7 +1747,9 @@ async fn export_filtered(
         header::CONTENT_DISPOSITION,
         format!("attachment; filename=\"{filename}\"").parse().unwrap(),
     );
-    Ok((headers, bytes).into_response())
+    let mut resp = (headers, bytes).into_response();
+    attach_query_meta_headers(&mut resp, elapsed_ms, exported_rows, &claims.role);
+    Ok(resp)
 }
 
 async fn handle_action(
@@ -2350,7 +2390,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.1.0");
+        assert_eq!(spec["info"]["version"], "2.2.0");
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());
         assert!(spec["paths"]["/api/datasets"].is_object());

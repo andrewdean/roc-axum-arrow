@@ -527,6 +527,26 @@ model_to_url = |role, active_view| {
     }
 }
 
+model_url : Model -> Str
+model_url = |model| {
+    base = model_to_url(model.role, model.active_view)
+    match model.theme {
+        System => base
+        Dark =>
+            if base == "/" {
+                "/?theme=dark"
+            } else {
+                "${base}&theme=dark"
+            }
+        Light =>
+            if base == "/" {
+                "/?theme=light"
+            } else {
+                "${base}&theme=light"
+            }
+    }
+}
+
 enforce_live_cap : ActiveView, Bool -> ActiveView
 enforce_live_cap = |active_view, can_live_tape|
     if can_live_tape {
@@ -638,7 +658,10 @@ update = |model, event| match event {
         next = { ..model, theme: next_theme(model.theme) }
         (
             next,
-            [Cmd.PatchElements({ selector: "#app-header", html: view_header(next) })],
+            [
+                Cmd.PatchElements({ selector: "#app-header", html: view_header(next) }),
+                Cmd.ReplaceUrl(model_url(next)),
+            ],
         )
     }
 
@@ -693,7 +716,7 @@ update = |model, event| match event {
                         selected_row: Err(NoneSelected),
                         last_error: Ok({}),
                     }
-                    (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next_view))))
+                    (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
                 }
                 Err(err) => {
                     next = { ..model, last_error: Err(err) }
@@ -718,7 +741,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
             }
             "accounts" => {
                 next_view = AccountsView(Account.default_state)
@@ -729,7 +752,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
             }
             "trades" => {
                 next_view = TradesView(Trade.default_state)
@@ -740,7 +763,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
             }
             "venue_join" => {
                 next_view = VenueJoinView(VenueAnalytics.default_state)
@@ -751,7 +774,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
             }
             "sql" => {
                 next_view = SqlWorkbenchView(SqlWorkbench.default_state)
@@ -762,7 +785,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_url(next))))
             }
             other => {
                 next = { ..model, last_error: Err(UnknownView(other)) }
@@ -794,7 +817,7 @@ update = |model, event| match event {
                     [
                         Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
                         Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                        Cmd.ReplaceUrl(model_to_url(next.role, next_view)),
+                        Cmd.ReplaceUrl(model_url(next)),
                     ],
                 )
             }
@@ -903,7 +926,7 @@ update = |model, event| match event {
             [
                 Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
                 Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                Cmd.ReplaceUrl(model_to_url(next.role, reset_view)),
+                Cmd.ReplaceUrl(model_url(next)),
             ],
         )
     }
@@ -2073,9 +2096,11 @@ expect {
 }
 
 expect {
-    # SQL Workbench URL deep-link preserves preset & explain=on across hydration and model_to_url
-    (m0, _) = init("{\"session_id\":\"s_sql_url\",\"query\":\"view=sql&sql_preset=top_symbols&explain=on\",\"can_sql_query\":\"true\"}")
-    url = model_to_url(m0.role, m0.active_view)
-    url == "/?view=sql&sql_preset=top_symbols&explain=on"
+    # SQL Workbench URL deep-link preserves preset, explain=on, and theme across hydration & model_url
+    (m0, _) = init("{\"session_id\":\"s_sql_url\",\"query\":\"view=sql&sql_preset=top_symbols&explain=on&theme=dark\",\"can_sql_query\":\"true\"}")
+    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/cycle-theme", signals_json: "{}" }))
+    model_url(m0) == "/?view=sql&sql_preset=top_symbols&explain=on&theme=dark"
+        and model_url(m1) == "/?view=sql&sql_preset=top_symbols&explain=on&theme=light"
+        and cmds1.len() == 2
         and subscriptions(m0).len() == 2
 }

@@ -1,8 +1,8 @@
-# roc-axum-arrow (`v2.1.0`)
+# roc-axum-arrow (`v2.2.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
-See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, and [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.1.0`).
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, and [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.2.0`).
 
 ---
 

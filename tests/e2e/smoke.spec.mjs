@@ -248,6 +248,9 @@ async function run() {
     (qArrow.headers()['content-type'] || '').includes('application/vnd.apache.arrow.stream'),
     'expected Arrow IPC stream content-type',
   );
+  assert.equal(qArrow.headers()['x-row-count'], '4', 'expected X-Row-Count=4 on Arrow IPC query');
+  assert.equal(qArrow.headers()['x-authz-role'], 'admin', 'expected X-Authz-Role=admin');
+  assert.ok(Number(qArrow.headers()['x-query-elapsed-ms']) >= 0, 'expected numeric X-Query-Elapsed-Ms header');
   const arrowBuf = await qArrow.body();
   assert.ok(arrowBuf.length > 32 && arrowBuf[0] === 0xff && arrowBuf[1] === 0xff && arrowBuf[2] === 0xff && arrowBuf[3] === 0xff, 'expected Arrow IPC continuation marker');
 
@@ -361,7 +364,7 @@ async function run() {
   await page.locator('#theme-toggle-btn').click();
   await page.waitForFunction(() => {
     const hdr = document.querySelector('#app-header');
-    return hdr?.getAttribute('data-theme') === 'dark';
+    return hdr?.getAttribute('data-theme') === 'dark' && window.location.search.includes('theme=dark');
   }, undefined, { timeout: 5000 });
 
   // 8b. HTTP Security Headers, Gzip Compression, OpenAPI 3.1, Health/Readiness & Metrics
@@ -390,7 +393,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.1.0');
+  assert.equal(verJson.version, '2.2.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

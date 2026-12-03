@@ -2,6 +2,12 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.2.0] — Standard Arrow Flight `GetSchema`/`GetFlightInfo`, Query Metadata Headers & Theme URL Sync
+- **Standard Arrow Flight Metadata RPCs (`flight-server/`)**: Implemented `GetSchema`, `GetFlightInfo` (with IPC-encoded Arrow schema and file byte size), and deterministically sorted `ListFlights` for full compatibility with PyArrow, DuckDB, and third-party Arrow Flight clients.
+- **Query Execution Metadata Headers**: Attached `X-Query-Elapsed-Ms`, `X-Row-Count`, and `X-Authz-Role` response headers to all `POST /api/query` formats (JSON, NDJSON, CSV, Parquet, Arrow IPC) and `GET /export` downloads.
+- **Pure-Roc Theme URL Preservation (`app/main.roc`)**: Added `model_url` so cycling `Dark`/`Light` theme updates the URL via `Cmd.ReplaceUrl` and preserves `?theme=...` across view/filter transitions and `Copy Link`.
+- Bumped OpenAPI & `/api/version` to **`2.2.0`** and updated Kubernetes manifest tags.
+
 ## [v2.1.0] — Zero-Config Dynamic SQL Table Discovery, SQL Explain URL Sync & `/api/version`
 - **Zero-Config Dynamic `DATA_DIR` SQL Table Registration (Embedded + Arrow Flight)**: Dropping any new `.parquet` or `.csv` file into `DATA_DIR` automatically registers it as a Cedar-scoped DataFusion `ViewTable` across Embedded DataFusion, `flight-server`, SQL Workbench, `POST /api/query`, `GET /api/schema`, and `information_schema` — failing closed by default for non-admin roles until permitted by `.cedar` policies, with zero Rust changes and zero restarts.
 - **SQL `Explain Plan` URL Deep-Link Preservation**: `/?view=sql&sql_preset=...&explain=on` hydrates and roundtrips cleanly via pure-Roc `model_to_url` + `Copy Link`.

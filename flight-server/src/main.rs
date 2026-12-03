@@ -1202,25 +1202,53 @@ impl FlightService for DataFusionFlightService {
         &self,
         _request: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
-        let mut infos = Vec::new();
+        let mut names = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".csv") || name.ends_with(".parquet") {
-                    infos.push(Ok(FlightInfo::new().with_descriptor(
-                        FlightDescriptor::new_path(vec![name]),
-                    )));
+                    names.push(name);
                 }
             }
+        }
+        names.sort();
+        let mut infos = Vec::with_capacity(names.len());
+        for name in names {
+            infos.push(Ok(FlightInfo::new().with_descriptor(
+                FlightDescriptor::new_path(vec![name]),
+            )));
         }
         Ok(Response::new(Box::pin(futures::stream::iter(infos))))
     }
 
     async fn get_flight_info(
         &self,
-        _request: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        Err(Status::unimplemented("use do_get with signed claims ticket"))
+        let desc = request.into_inner();
+        let dataset = desc
+            .path
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Status::invalid_argument("FlightDescriptor.path must specify a dataset"))?;
+        let (path, _) = self
+            .resolve_source(dataset)
+            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        let total_bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(-1);
+        let mut cfg = SessionConfig::new();
+        cfg.options_mut().execution.parquet.schema_force_view_types = false;
+        let ctx = SessionContext::new_with_config(cfg);
+        let schema = self
+            .register_source(&ctx, "tbl", dataset)
+            .await
+            .map_err(|e| Status::not_found(format!("dataset not found or unreadable: {e:#}")))?;
+        let info = FlightInfo::new()
+            .try_with_schema(&schema)
+            .map_err(|e| Status::internal(format!("failed to encode Arrow schema: {e}")))?
+            .with_descriptor(desc)
+            .with_total_bytes(total_bytes);
+        Ok(Response::new(info))
     }
 
     async fn poll_flight_info(
@@ -1232,9 +1260,27 @@ impl FlightService for DataFusionFlightService {
 
     async fn get_schema(
         &self,
-        _request: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        Err(Status::unimplemented("get_schema not implemented"))
+        let desc = request.into_inner();
+        let dataset = desc
+            .path
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Status::invalid_argument("FlightDescriptor.path must specify a dataset"))?;
+        let mut cfg = SessionConfig::new();
+        cfg.options_mut().execution.parquet.schema_force_view_types = false;
+        let ctx = SessionContext::new_with_config(cfg);
+        let schema = self
+            .register_source(&ctx, "tbl", dataset)
+            .await
+            .map_err(|e| Status::not_found(format!("dataset not found or unreadable: {e:#}")))?;
+        let opts = datafusion::arrow::ipc::writer::IpcWriteOptions::default();
+        let schema_ipc = arrow_flight::SchemaAsIpc::new(&schema, &opts);
+        let result = SchemaResult::try_from(schema_ipc)
+            .map_err(|e| Status::internal(format!("failed to encode SchemaResult: {e}")))?;
+        Ok(Response::new(result))
     }
 
     async fn do_get(
@@ -1934,6 +1980,21 @@ mod tests {
         assert!(exp_schema.index_of("plan").is_ok());
         assert!(exp_batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= 1);
         assert!(validate_readonly_sql("EXPLAIN DROP TABLE equities").is_err());
+
+        // 6. Standard Arrow Flight metadata RPCs: `get_schema` & `get_flight_info`
+        let desc = FlightDescriptor::new_path(vec!["equity-000.csv".into()]);
+        let sr = svc
+            .get_schema(Request::new(desc.clone()))
+            .await
+            .expect("get_schema")
+            .into_inner();
+        assert!(!sr.schema.is_empty(), "SchemaResult must contain IPC schema bytes");
+        let fi = svc
+            .get_flight_info(Request::new(desc))
+            .await
+            .expect("get_flight_info")
+            .into_inner();
+        assert!(!fi.schema.is_empty() && fi.total_bytes > 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
