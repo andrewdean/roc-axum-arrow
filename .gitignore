@@ -1,5 +1,6 @@
 # Build artifacts
 /host/target/
+/flight-server/target/
 /platform/targets/*/*.a
 /platform/targets/*.a
 /platform/targets/.host-built
@@ -9,6 +10,7 @@
 
 # Generated large datasets
 /trades-10m.csv
+/trades-10m.parquet
 
 # Dev hot-reload replay log
 /.dev-replay.jsonl

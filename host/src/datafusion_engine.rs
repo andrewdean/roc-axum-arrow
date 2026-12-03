@@ -1,14 +1,15 @@
-//! Apache DataFusion 46 query engine for out-of-core Parquet scans, SQL-grade
-//! filter/sort/limit execution, and KPI / VWAP / Notional aggregations (`mode=summary`).
+//! Apache DataFusion 46 query engine for out-of-core Parquet scans, multi-table
+//! joins, SQL-grade filter/sort/limit execution, group-by aggregation, and KPI /
+//! VWAP / Notional summaries (`mode=summary`, `mode=aggregate`, `mode=paged`).
 
 use crate::catalog::{DataCatalog, QueryEnvelope};
 use anyhow::{Context, Result};
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
     datasource::MemTable,
     functions_aggregate::expr_fn::{avg, count, max, min, sum},
-    logical_expr::{Operator, binary_expr, col, lit},
+    logical_expr::{JoinType, Operator, binary_expr, col, lit},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, cast, lower},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -26,6 +27,19 @@ pub fn kpi_summary_schema() -> Arc<Schema> {
     ]))
 }
 
+pub fn aggregate_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("group", DataType::Utf8, false),
+        Field::new("count", DataType::Int64, false),
+        Field::new("total", DataType::Float64, false),
+    ]))
+}
+
+/// Returns true if the filter JSON requests a multi-table DataFusion join.
+pub fn filter_has_join(filter_json: &str) -> bool {
+    parse_envelope(filter_json).join.is_some()
+}
+
 #[derive(Clone)]
 pub struct DataFusionEngine {
     data_dir: PathBuf,
@@ -39,28 +53,29 @@ impl DataFusionEngine {
     }
 
     fn new_context(&self) -> SessionContext {
-        let cfg = SessionConfig::new().with_batch_size(65_536);
+        let mut cfg = SessionConfig::new().with_batch_size(65_536);
+        // Emit standard Arrow Utf8 (not Utf8View / IPC type 24) for full browser Arrow JS compatibility.
+        cfg.options_mut().execution.parquet.schema_force_view_types = false;
         SessionContext::new_with_config(cfg)
     }
 
-    /// Registers `source` in a DataFusion `SessionContext` using:
-    /// 1. Native out-of-core `register_parquet` when a `.parquet` file (or companion `.parquet`) exists,
-    ///    enabling Parquet predicate pushdown, row-group pruning, and column projection;
-    /// 2. Zero-copy `MemTable` backed by `DataCatalog`'s cached Arrow `RecordBatch`es otherwise.
-    async fn register_source(
+    async fn register_named_source(
         &self,
         ctx: &SessionContext,
         catalog: &DataCatalog,
+        table_name: &str,
         source: &str,
     ) -> Result<Arc<Schema>> {
         if let Some(pq_path) = catalog.resolve_parquet_path(source)? {
             let path_str = pq_path
                 .to_str()
                 .with_context(|| format!("non-UTF8 parquet path: {}", pq_path.display()))?;
-            ctx.register_parquet("dataset", path_str, ParquetReadOptions::default())
+            ctx.register_parquet(table_name, path_str, ParquetReadOptions::default())
                 .await
-                .with_context(|| format!("DataFusion failed to register Parquet {}", pq_path.display()))?;
-            let df = ctx.table("dataset").await?;
+                .with_context(|| {
+                    format!("DataFusion failed to register Parquet {}", pq_path.display())
+                })?;
+            let df = ctx.table(table_name).await?;
             return Ok(Arc::new(df.schema().as_arrow().clone()));
         }
 
@@ -69,11 +84,91 @@ impl DataFusionEngine {
         let (schema, batches) =
             tokio::task::spawn_blocking(move || cat.cached_schema_and_batches(&src)).await??;
         let mem = MemTable::try_new(schema.clone(), vec![batches])?;
-        ctx.register_table("dataset", Arc::new(mem))?;
+        ctx.register_table(table_name, Arc::new(mem))?;
         Ok(schema)
     }
 
-    /// Executes Roc's generic Query IR (`predicates`, `gridQuery.filter`, `sort`, `limit`)
+    /// Builds a DataFrame for `source`, applying any declarative multi-table `join`
+    /// first (dropping duplicate right join key columns cleanly so column names stay unique).
+    async fn open_base_df(
+        &self,
+        ctx: &SessionContext,
+        catalog: &DataCatalog,
+        source: &str,
+        envelope: &QueryEnvelope,
+    ) -> Result<(datafusion::prelude::DataFrame, Arc<Schema>)> {
+        let left_schema = self
+            .register_named_source(ctx, catalog, "left_tbl", source)
+            .await?;
+        let left_df = ctx.table("left_tbl").await?;
+
+        let Some(join_spec) = &envelope.join else {
+            return Ok((left_df, left_schema));
+        };
+
+        let right_schema = self
+            .register_named_source(ctx, catalog, "right_tbl", &join_spec.right_dataset)
+            .await?;
+        let mut right_df = ctx.table("right_tbl").await?;
+
+        let join_type = match join_spec.join_type.as_deref() {
+            Some("left") => JoinType::Left,
+            _ => JoinType::Inner,
+        };
+
+        // Prefix colliding right-table columns (or drop right join key when identical to left key)
+        // so downstream filters, sorts, and AG Grid columns have unambiguous names.
+        let same_key_name = join_spec.left_key == join_spec.right_key;
+        let right_key_alias = if same_key_name {
+            format!("__r_{}", join_spec.right_key)
+        } else {
+            join_spec.right_key.clone()
+        };
+
+        if same_key_name {
+            let right_exprs: Vec<datafusion::logical_expr::Expr> = right_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    let name = f.name();
+                    if name == &join_spec.right_key {
+                        typed_col(name).alias(&right_key_alias)
+                    } else if left_schema.index_of(name).is_ok() {
+                        typed_col(name).alias(format!("right_{name}"))
+                    } else {
+                        typed_col(name)
+                    }
+                })
+                .collect();
+            right_df = right_df.select(right_exprs)?;
+        }
+
+        let joined = left_df.join(
+            right_df,
+            join_type,
+            &[join_spec.left_key.as_str()],
+            &[right_key_alias.as_str()],
+            None,
+        )?;
+
+        let final_df = if same_key_name {
+            let keep: Vec<datafusion::logical_expr::Expr> = joined
+                .schema()
+                .fields()
+                .iter()
+                .filter(|f| f.name() != &right_key_alias)
+                .map(|f| typed_col(f.name()))
+                .collect();
+            joined.select(keep)?
+        } else {
+            joined
+        };
+
+        let out_schema = Arc::new(final_df.schema().as_arrow().clone());
+        Ok((final_df, out_schema))
+    }
+
+    /// Executes Roc's generic Query IR (`predicates`, `gridQuery.filter`, `join`, `sort`, `limit`)
     /// directly inside Apache DataFusion (Parquet pushdown or zero-copy Arrow MemTable).
     pub async fn query_batches(
         &self,
@@ -82,15 +177,16 @@ impl DataFusionEngine {
         filter_json: &str,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let ctx = self.new_context();
-        let schema = self.register_source(&ctx, catalog, source).await?;
-        let df = self.build_filtered_df(&ctx, &schema, filter_json, true).await?;
+        let envelope = parse_envelope(filter_json);
+        let (base_df, schema) = self.open_base_df(&ctx, catalog, source, &envelope).await?;
+        let df = apply_envelope_to_df(base_df, &schema, envelope, true)?;
         let out_schema = Arc::new(df.schema().as_arrow().clone());
         let batches = df.collect().await?;
         Ok((out_schema, batches))
     }
 
     /// Computes KPI / VWAP / Notional summary metrics using Apache DataFusion's vectorized
-    /// aggregate engine over the exact filtered (and optionally top-K limited) slice.
+    /// aggregate engine over the exact filtered (and optionally joined / top-K limited) slice.
     pub async fn summarize_kpi(
         &self,
         catalog: &DataCatalog,
@@ -100,15 +196,29 @@ impl DataFusionEngine {
         qty_col: Option<&str>,
     ) -> Result<RecordBatch> {
         let ctx = self.new_context();
-        let schema = self.register_source(&ctx, catalog, source).await?;
-        let envelope: QueryEnvelope = parse_envelope(filter_json);
+        let envelope = parse_envelope(filter_json);
         let has_limit = envelope.limit.is_some_and(|l| l > 0);
-        // Only apply sort when a row limit is active (otherwise sorting doesn't change aggregates).
-        let df = self
-            .build_filtered_df(&ctx, &schema, filter_json, has_limit)
-            .await?;
-
+        let (base_df, schema) = self.open_base_df(&ctx, catalog, source, &envelope).await?;
+        let df = apply_envelope_to_df(base_df, &schema, envelope, has_limit)?;
         execute_kpi_aggregate(df, &schema, price_col, qty_col).await
+    }
+
+    /// Computes group-by `(group: Utf8, count: Int64, total: Float64)` via DataFusion
+    /// (used for joined queries and Parquet out-of-core group-by).
+    pub async fn aggregate_by(
+        &self,
+        catalog: &DataCatalog,
+        source: &str,
+        filter_json: &str,
+        group_by: &str,
+        value_col: Option<&str>,
+    ) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
+        let ctx = self.new_context();
+        let envelope = parse_envelope(filter_json);
+        let has_limit = envelope.limit.is_some_and(|l| l > 0);
+        let (base_df, schema) = self.open_base_df(&ctx, catalog, source, &envelope).await?;
+        let df = apply_envelope_to_df(base_df, &schema, envelope, has_limit)?;
+        execute_group_aggregate(df, &schema, group_by, value_col).await
     }
 
     /// Runs the exact same DataFusion KPI aggregation on an in-memory batch stream
@@ -127,57 +237,20 @@ impl DataFusionEngine {
         execute_kpi_aggregate(df, &schema, price_col, qty_col).await
     }
 
-    async fn build_filtered_df(
+    /// Runs group-by `(group, count, total)` on an in-memory batch stream
+    /// (used for `FLIGHT_ADDR` `mode=aggregate` parity).
+    pub async fn aggregate_batches(
         &self,
-        ctx: &SessionContext,
-        schema: &Schema,
-        filter_json: &str,
-        apply_sort_and_limit: bool,
-    ) -> Result<datafusion::prelude::DataFrame> {
-        let envelope = parse_envelope(filter_json);
-        let mut df = ctx.table("dataset").await?;
-
-        let mut filter_exprs = Vec::new();
-        for p in &envelope.predicates {
-            if let Some(expr) = compile_predicate_expr(schema, &p.col, &p.op, &p.val) {
-                filter_exprs.push(expr);
-            }
-        }
-
-        let grid_query = envelope.grid_query.unwrap_or_default();
-        for (col_name, spec) in &grid_query.filter {
-            if let Some(expr) = compile_ag_grid_filter(schema, col_name, spec) {
-                filter_exprs.push(expr);
-            }
-        }
-
-        if let Some(combined) = filter_exprs.into_iter().reduce(|a, b| a.and(b)) {
-            df = df.filter(combined)?;
-        }
-
-        if apply_sort_and_limit {
-            let active_sort = if !grid_query.sort.is_empty() {
-                grid_query.sort
-            } else {
-                envelope.default_sort
-            };
-            let sort_exprs: Vec<datafusion::logical_expr::SortExpr> = active_sort
-                .iter()
-                .filter(|s| schema.index_of(&s.col).is_ok())
-                .map(|s| {
-                    let asc = !s.dir.eq_ignore_ascii_case("desc");
-                    col(format!("\"{}\"", s.col)).sort(asc, false)
-                })
-                .collect();
-            if !sort_exprs.is_empty() {
-                df = df.sort(sort_exprs)?;
-            }
-            if let Some(lim) = envelope.limit.filter(|&l| l > 0) {
-                df = df.limit(0, Some(lim))?;
-            }
-        }
-
-        Ok(df)
+        schema: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+        group_by: &str,
+        value_col: Option<&str>,
+    ) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
+        let ctx = self.new_context();
+        let mem = MemTable::try_new(schema.clone(), vec![batches])?;
+        ctx.register_table("dataset", Arc::new(mem))?;
+        let df = ctx.table("dataset").await?;
+        execute_group_aggregate(df, &schema, group_by, value_col).await
     }
 
     #[allow(dead_code)]
@@ -192,6 +265,123 @@ fn parse_envelope(filter_json: &str) -> QueryEnvelope {
     } else {
         serde_json::from_str(filter_json).unwrap_or_default()
     }
+}
+
+fn apply_envelope_to_df(
+    mut df: datafusion::prelude::DataFrame,
+    schema: &Schema,
+    envelope: QueryEnvelope,
+    apply_sort_and_limit: bool,
+) -> Result<datafusion::prelude::DataFrame> {
+    let mut filter_exprs = Vec::new();
+    for p in &envelope.predicates {
+        if let Some(expr) = compile_predicate_expr(schema, &p.col, &p.op, &p.val) {
+            filter_exprs.push(expr);
+        }
+    }
+
+    let grid_query = envelope.grid_query.unwrap_or_default();
+    for (col_name, spec) in &grid_query.filter {
+        if let Some(expr) = compile_ag_grid_filter(schema, col_name, spec) {
+            filter_exprs.push(expr);
+        }
+    }
+
+    if let Some(combined) = filter_exprs.into_iter().reduce(|a, b| a.and(b)) {
+        df = df.filter(combined)?;
+    }
+
+    if apply_sort_and_limit {
+        let active_sort = if !grid_query.sort.is_empty() {
+            grid_query.sort
+        } else {
+            envelope.default_sort
+        };
+        let sort_exprs: Vec<datafusion::logical_expr::SortExpr> = active_sort
+            .iter()
+            .filter(|s| schema.index_of(&s.col).is_ok())
+            .map(|s| {
+                let asc = !s.dir.eq_ignore_ascii_case("desc");
+                typed_col(&s.col).sort(asc, false)
+            })
+            .collect();
+        if !sort_exprs.is_empty() {
+            df = df.sort(sort_exprs)?;
+        }
+        if let Some(lim) = envelope.limit.filter(|&l| l > 0) {
+            df = df.limit(0, Some(lim))?;
+        }
+    }
+
+    Ok(df)
+}
+
+async fn execute_group_aggregate(
+    df: datafusion::prelude::DataFrame,
+    schema: &Schema,
+    group_by: &str,
+    value_col: Option<&str>,
+) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
+    let agg_schema = aggregate_schema();
+    if schema.index_of(group_by).is_err() {
+        return Ok((agg_schema, None, 0));
+    }
+
+    let g_expr = cast(typed_col(group_by), DataType::Utf8).alias("group");
+    let valid_val = value_col
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && schema.index_of(s).is_ok());
+
+    let mut aggs = vec![count(lit(1i64)).alias("count")];
+    if let Some(v) = valid_val {
+        aggs.push(sum(cast(typed_col(v), DataType::Float64)).alias("total"));
+    }
+
+    let batches = df.aggregate(vec![g_expr], aggs)?.collect().await?;
+    let mut entries: Vec<(String, i64, f64)> = Vec::new();
+    let mut total_rows = 0usize;
+
+    for b in batches {
+        for r in 0..b.num_rows() {
+            let g = if b.column(0).is_null(r) {
+                "(null)".to_owned()
+            } else if let Some(sa) = b.column(0).as_any().downcast_ref::<StringArray>() {
+                sa.value(r).to_owned()
+            } else {
+                "(other)".to_owned()
+            };
+            let c = extract_i64(b.column(1).as_ref(), r);
+            let t = if valid_val.is_some() {
+                extract_f64(b.column(2).as_ref(), r)
+            } else {
+                c as f64
+            };
+            total_rows += c.max(0) as usize;
+            entries.push((g, c, t));
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok((agg_schema, None, 0));
+    }
+
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if entries.len() > 20 {
+        let tail = entries.split_off(19);
+        let tail_c: i64 = tail.iter().map(|e| e.1).sum();
+        let tail_s: f64 = tail.iter().map(|e| e.2).sum();
+        entries.push(("Other".to_owned(), tail_c, tail_s));
+    }
+
+    let groups = StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
+    let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.1));
+    let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+
+    let out = RecordBatch::try_new(
+        agg_schema.clone(),
+        vec![Arc::new(groups), Arc::new(counts), Arc::new(totals)],
+    )?;
+    Ok((agg_schema, Some(out), total_rows))
 }
 
 async fn execute_kpi_aggregate(
@@ -211,7 +401,7 @@ async fn execute_kpi_aggregate(
 
     let qty_out_idx = if let Some(q) = valid_qty {
         let idx = agg_exprs.len();
-        let qf = cast(col(format!("\"{q}\"")), DataType::Float64);
+        let qf = cast(typed_col(q), DataType::Float64);
         agg_exprs.push(sum(qf).alias("total_qty"));
         Some(idx)
     } else {
@@ -221,7 +411,7 @@ async fn execute_kpi_aggregate(
     let primary_metric = valid_price.or(valid_qty);
     let metric_out_base = if let Some(m) = primary_metric {
         let idx = agg_exprs.len();
-        let mf = cast(col(format!("\"{m}\"")), DataType::Float64);
+        let mf = cast(typed_col(m), DataType::Float64);
         agg_exprs.push(avg(mf.clone()).alias("avg_val"));
         agg_exprs.push(min(mf.clone()).alias("min_val"));
         agg_exprs.push(max(mf).alias("max_val"));
@@ -232,8 +422,8 @@ async fn execute_kpi_aggregate(
 
     let notional_out_idx = if let (Some(p), Some(q)) = (valid_price, valid_qty) {
         let idx = agg_exprs.len();
-        let pf = cast(col(format!("\"{p}\"")), DataType::Float64);
-        let qf = cast(col(format!("\"{q}\"")), DataType::Float64);
+        let pf = cast(typed_col(p), DataType::Float64);
+        let qf = cast(typed_col(q), DataType::Float64);
         let prod = binary_expr(pf, Operator::Multiply, qf);
         agg_exprs.push(sum(prod).alias("notional"));
         Some(idx)
@@ -329,6 +519,19 @@ fn compile_predicate_expr(
     match op {
         "is_null" => return Some(c.is_null()),
         "is_not_null" => return Some(c.is_not_null()),
+        "in" => {
+            let lhs = lower(cast(c, DataType::Utf8));
+            let items: Vec<datafusion::logical_expr::Expr> = val
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .map(lit)
+                .collect();
+            if items.is_empty() {
+                return Some(lit(false));
+            }
+            return Some(lhs.in_list(items, false));
+        }
         _ => {}
     }
 
@@ -340,12 +543,9 @@ fn compile_predicate_expr(
         | DataType::UInt8
         | DataType::UInt16
         | DataType::UInt32
-        | DataType::UInt64 => {
-            let n: f64 = val.trim().parse().ok()?;
-            let lhs = cast(c, DataType::Float64);
-            numeric_op_expr(lhs, op, n)
-        }
-        DataType::Float32 | DataType::Float64 => {
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => {
             let n: f64 = val.trim().parse().ok()?;
             let lhs = cast(c, DataType::Float64);
             numeric_op_expr(lhs, op, n)
@@ -383,7 +583,6 @@ fn compile_ag_grid_filter(
     col_name: &str,
     spec: &serde_json::Value,
 ) -> Option<datafusion::logical_expr::Expr> {
-    // Support compound AG Grid filters (`{ operator: "AND" | "OR", condition1, condition2 }`)
     if let Some(op_str) = spec.get("operator").and_then(|v| v.as_str()) {
         let c1 = spec
             .get("condition1")
@@ -465,8 +664,8 @@ mod tests {
         let catalog = DataCatalog::new("..");
         let engine = DataFusionEngine::new("..");
 
-        // 1. Summarize Equity CSV via DataFusion MemTable
-        let filter = r#"{"predicates":[{"col":"share_class","op":"eq","val":"PREFERRED"}]}"#;
+        // 1. Summarize Equity CSV via DataFusion MemTable + IN predicate
+        let filter = r#"{"predicates":[{"col":"share_class","op":"in","val":"PREFERRED,A"}]}"#;
         let kpi = engine
             .summarize_kpi(&catalog, "equity-000.csv", filter, None, Some("shares_outstanding"))
             .await
@@ -478,9 +677,17 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap()
             .value(0);
-        assert_eq!(row_count, 6);
+        assert_eq!(row_count, 10); // 6 PREFERRED + 4 Class A
 
-        // 2. Export filtered slice to Parquet & query back out-of-core via DataFusion register_parquet!
+        // 2. Group-by aggregation via DataFusion
+        let (_, agg_opt, agg_total) = engine
+            .aggregate_by(&catalog, "equity-000.csv", filter, "share_class", Some("shares_outstanding"))
+            .await
+            .expect("datafusion aggregate_by");
+        assert_eq!(agg_total, 10);
+        assert_eq!(agg_opt.unwrap().num_rows(), 2);
+
+        // 3. Export filtered slice to Parquet & query back out-of-core via DataFusion register_parquet!
         let pq_bytes = catalog
             .export_filtered_parquet("equity-000.csv", filter)
             .expect("export parquet");
@@ -498,7 +705,7 @@ mod tests {
             .await
             .expect("query parquet with datafusion");
         let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total, 6);
+        assert_eq!(total, 10);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

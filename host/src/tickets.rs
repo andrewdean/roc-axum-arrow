@@ -7,9 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+fn default_role() -> String {
+    "admin".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlightTicketClaims {
     pub session_id: String,
+    #[serde(default = "default_role")]
+    pub role: String,
     pub dataset: String,
     pub filter: String,
     pub exp_unix: u64,
@@ -27,7 +33,8 @@ impl TicketSigner {
         }
     }
 
-    /// Mints `<base64url(json_claims)>.<base64url(hmac_sha256)>`.
+    /// Mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` for the default `"admin"` role.
+    #[allow(dead_code)]
     pub fn mint(
         &self,
         session_id: String,
@@ -35,9 +42,22 @@ impl TicketSigner {
         filter: String,
         ttl_secs: u64,
     ) -> Result<String> {
+        self.mint_for_role(session_id, "admin".to_owned(), dataset, filter, ttl_secs)
+    }
+
+    /// Mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` binding the principal's Cedar role.
+    pub fn mint_for_role(
+        &self,
+        session_id: String,
+        role: String,
+        dataset: String,
+        filter: String,
+        ttl_secs: u64,
+    ) -> Result<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let claims = FlightTicketClaims {
             session_id,
+            role,
             dataset,
             filter,
             exp_unix: now + ttl_secs,

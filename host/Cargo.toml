@@ -17,6 +17,7 @@ arrow-schema = "54"
 arrow-select = "54"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+cedar-policy = { version = "4.15", features = ["partial-eval"] }
 datafusion = { version = "46", default-features = false, features = ["parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
 datastar = { version = "0.4.2", features = ["axum"] }
 futures-util = "0.3"

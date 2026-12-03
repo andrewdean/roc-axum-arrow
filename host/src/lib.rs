@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(dead_code))]
 
+mod authz;
 mod catalog;
 mod datafusion_engine;
 mod ffi;
@@ -10,6 +11,7 @@ mod tickets;
 mod wire;
 
 use crate::{
+    authz::{AuthzAction, CedarAuthorizer},
     catalog::DataCatalog,
     datafusion_engine::DataFusionEngine,
     ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
@@ -63,6 +65,7 @@ pub(crate) struct ActiveIslandSub {
 
 pub(crate) struct SessionTeaState {
     model: Option<OwnedRocModel>,
+    role: String,
     active_subs: HashMap<String, ActiveIslandSub>,
     last_active: Instant,
 }
@@ -79,6 +82,7 @@ impl SessionHandle {
             sse_tx,
             tea: Mutex::new(SessionTeaState {
                 model: None,
+                role: "admin".to_owned(),
                 active_subs: HashMap::new(),
                 last_active: Instant::now(),
             }),
@@ -90,6 +94,7 @@ impl SessionHandle {
 pub(crate) struct AppState {
     pub(crate) sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
     pub(crate) signer: TicketSigner,
+    pub(crate) authz: CedarAuthorizer,
     pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
     pub(crate) catalog: DataCatalog,
@@ -268,9 +273,18 @@ async fn serve() -> anyhow::Result<()> {
             Arc::new(ReplayLog::open(path))
         });
 
+    let cedar_path = std::env::var("CEDAR_POLICY_FILE").ok();
+    let authz = CedarAuthorizer::load(cedar_path.as_deref())?;
+    println!(
+        "[cedar] loaded {} policies from {} (partial-eval RLS enabled)",
+        authz.policy_count(),
+        authz.source_label()
+    );
+
     let state = AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
         signer: TicketSigner::new(secret.clone()),
+        authz,
         session_secret: Arc::new(secret.into_bytes()),
         flight_channel,
         catalog,
@@ -328,6 +342,7 @@ async fn serve_index(State(app): State<AppState>) -> impl IntoResponse {
 
 async fn sse_stream(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, StatusCode> {
@@ -340,9 +355,21 @@ async fn sse_stream(
     let app_clone = app.clone();
     let sid_clone = session_id.clone();
     let query_clone = raw_query.unwrap_or_default();
+    let header_role = headers
+        .get("x-auth-role")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
     tokio::spawn(async move {
-        let _ = run_http_action_with_query(&app_clone, &sid_clone, "/init", "{}", &query_clone)
-            .await;
+        let _ = run_http_action_with_boot(
+            &app_clone,
+            &sid_clone,
+            "/init",
+            "{}",
+            &query_clone,
+            &header_role,
+        )
+        .await;
     });
 
     let stream = BroadcastStream::new(rx).filter_map(|res| res.ok().map(Ok));
@@ -368,6 +395,9 @@ async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
         "query_cache_misses": query_cache_misses,
         "live_subscribers": live_subscribers,
         "query_engine": if app.use_datafusion_paged { "datafusion" } else { "hybrid_datafusion_fast" },
+        "authz_engine": "cedar-4.15",
+        "cedar_policies": app.authz.policy_count(),
+        "cedar_source": app.authz.source_label(),
     }))
 }
 
@@ -378,16 +408,34 @@ struct ExportQuery {
     format: Option<String>,
 }
 
-/// Ticket-authenticated filtered export (`GET /export?ticket=...&format=csv|parquet`).
-/// Verifies HMAC-SHA256 signature & TTL before reading or exporting any rows.
+/// Ticket-authenticated + Cedar-authorized filtered export (`GET /export?ticket=...&format=csv|parquet`).
+/// Verifies HMAC-SHA256 signature & TTL AND evaluates AWS Cedar `Action::"Export"`
+/// (with partial-eval RLS predicate pushdown) before reading or exporting any rows.
 async fn export_filtered(
     State(app): State<AppState>,
     Query(q): Query<ExportQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let (claims, _) = app
+    let (mut claims, mut raw_ticket_bytes) = app
         .signer
         .verify(&q.ticket)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    // Authoritative AWS Cedar Export RBAC + RLS check (e.g. denies IEX Trader exporting 10M tape).
+    let hardened_filter = app
+        .authz
+        .enforce_filter_json(
+            &claims.role,
+            AuthzAction::Export,
+            &claims.dataset,
+            &claims.filter,
+        )
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    if hardened_filter != claims.filter {
+        claims.filter = hardened_filter;
+        if let Ok(re_encoded) = serde_json::to_vec(&claims) {
+            raw_ticket_bytes = re_encoded;
+        }
+    }
 
     let format = q
         .format
@@ -403,33 +451,88 @@ async fn export_filtered(
         .unwrap_or("export")
         .to_owned();
 
-    let (bytes, content_type, filename) = match format.as_str() {
-        "parquet" => {
-            let data = tokio::task::spawn_blocking(move || {
-                catalog.export_filtered_parquet(&dataset, &filter)
-            })
+    let (bytes, content_type, filename) = if let Some(ch) = app.flight_channel.clone() {
+        let mut client = arrow_flight::FlightClient::new(ch);
+        let mut stream = client
+            .do_get(arrow_flight::Ticket::new(raw_ticket_bytes))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let mut schema_opt = None;
+        let mut batches = Vec::new();
+        while let Some(b) = futures_util::TryStreamExt::try_next(&mut stream)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+        {
+            if schema_opt.is_none() {
+                schema_opt = Some(b.schema());
+            }
+            batches.push(b);
+        }
+        let schema = schema_opt.ok_or(StatusCode::NO_CONTENT)?;
+        if format == "parquet" {
+            let data = DataCatalog::export_batches_to_parquet(schema, &batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (
                 data,
                 "application/vnd.apache.parquet",
                 format!("{stem}-filtered.parquet"),
             )
-        }
-        _ => {
-            let data = tokio::task::spawn_blocking(move || {
-                catalog.export_filtered_csv(&dataset, &filter)
-            })
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        } else {
+            let data = DataCatalog::export_batches_to_csv(&batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (
                 data,
                 "text/csv; charset=utf-8",
                 format!("{stem}-filtered.csv"),
             )
         }
+    } else if datafusion_engine::filter_has_join(&filter) {
+        let (schema, batches) = app
+            .df_engine
+            .query_batches(&catalog, &dataset, &filter)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if format == "parquet" {
+            let data = DataCatalog::export_batches_to_parquet(schema, &batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                data,
+                "application/vnd.apache.parquet",
+                format!("{stem}-filtered.parquet"),
+            )
+        } else {
+            let data = DataCatalog::export_batches_to_csv(&batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                data,
+                "text/csv; charset=utf-8",
+                format!("{stem}-filtered.csv"),
+            )
+        }
+    } else if format == "parquet" {
+        let data = tokio::task::spawn_blocking(move || {
+            catalog.export_filtered_parquet(&dataset, &filter)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (
+            data,
+            "application/vnd.apache.parquet",
+            format!("{stem}-filtered.parquet"),
+        )
+    } else {
+        let data = tokio::task::spawn_blocking(move || {
+            catalog.export_filtered_csv(&dataset, &filter)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (
+            data,
+            "text/csv; charset=utf-8",
+            format!("{stem}-filtered.csv"),
+        )
     };
 
     let mut headers = HeaderMap::new();
@@ -455,7 +558,20 @@ async fn handle_action(
     }
     let signals_json = signals.to_string();
     let path_owned = format!("/{path}");
-    match run_http_action_with_query(&app, &session_id, &path_owned, &signals_json, "").await {
+    let header_role = headers
+        .get("x-auth-role")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match run_http_action_with_boot(
+        &app,
+        &session_id,
+        &path_owned,
+        &signals_json,
+        "",
+        header_role,
+    )
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(err) => {
             eprintln!("action {path_owned} error: {err:#}");
@@ -469,16 +585,29 @@ async fn handle_action(
 /// Different sessions run completely in parallel; same-session requests serialize cleanly
 /// with zero lost updates. The Roc `Model` stays opaque in RAM (`OwnedRocModel`) with zero
 /// per-request JSON serialization.
-async fn run_http_action_with_query(
+async fn run_http_action_with_boot(
     app: &AppState,
     session_id: &str,
     path: &str,
     signals_json: &str,
     boot_query: &str,
+    header_role: &str,
 ) -> anyhow::Result<()> {
     let session = app.get_or_create_session(session_id).await;
     let mut tea = session.tea.lock().await;
     tea.last_active = Instant::now();
+
+    // Keep host-tracked Cedar principal role synchronized with boot header/query & `/set-role`.
+    if tea.model.is_none() {
+        let boot_role = resolve_boot_role(header_role, boot_query);
+        tea.role = CedarAuthorizer::normalize_role(&boot_role);
+    }
+    if path == "/set-role"
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(signals_json)
+        && let Some(r) = v.get("role").and_then(|x| x.as_str())
+    {
+        tea.role = CedarAuthorizer::normalize_role(r);
+    }
 
     let force_resync = path == "/init" || path == "/refresh-tickets";
 
@@ -543,6 +672,7 @@ async fn run_http_action_with_query(
             let flags_owned = serde_json::json!({
                 "session_id": session_id,
                 "query": boot_query,
+                "role": header_role,
             })
             .to_string();
             let init_out =
@@ -612,8 +742,18 @@ fn reconcile_subscriptions(
             html_template,
         } = sub;
 
+        let Ok(hardened_filter) = app.authz.enforce_filter_json(
+            &tea.role,
+            AuthzAction::Query,
+            &dataset,
+            &filter,
+        ) else {
+            // Denied by Cedar policy: omit ticket so island cannot access unauthorized dataset.
+            continue;
+        };
+
         seen_ids.insert(id.clone());
-        let fingerprint = format!("{dataset}\0{filter}\0{render_key}");
+        let fingerprint = format!("{}\0{dataset}\0{hardened_filter}\0{render_key}", tea.role);
 
         let unchanged = tea
             .active_subs
@@ -624,14 +764,17 @@ fn reconcile_subscriptions(
             continue;
         }
 
-        let ticket_key = (dataset.clone(), filter.clone());
+        let ticket_key = (dataset.clone(), hardened_filter.clone());
         let ticket = if let Some(cached) = step_tickets.get(&ticket_key) {
             cached.clone()
         } else {
-            let Ok(minted) = app
-                .signer
-                .mint(session_id.to_owned(), dataset, filter, 300)
-            else {
+            let Ok(minted) = app.signer.mint_for_role(
+                session_id.to_owned(),
+                tea.role.clone(),
+                dataset,
+                hardened_filter,
+                300,
+            ) else {
                 continue;
             };
             step_tickets.insert(ticket_key, minted.clone());
@@ -706,6 +849,22 @@ async fn execute_cmds(
     }
 }
 
+fn resolve_boot_role(header_role: &str, boot_query: &str) -> String {
+    if !header_role.trim().is_empty() {
+        return header_role.trim().to_owned();
+    }
+    let stripped = boot_query.strip_prefix('?').unwrap_or(boot_query);
+    for pair in stripped.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "role"
+            && !v.trim().is_empty()
+        {
+            return v.trim().to_owned();
+        }
+    }
+    "admin".to_owned()
+}
+
 fn publish_patch(session: &SessionHandle, selector: String, html: String) {
     let ev = PatchElements::new(html)
         .selector(selector)
@@ -736,6 +895,7 @@ mod tests {
         AppState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             signer: TicketSigner::new("test-secret"),
+            authz: CedarAuthorizer::load(None).expect("embedded cedar policies"),
             session_secret: Arc::new(b"test-secret".to_vec()),
             flight_channel: None,
             catalog: DataCatalog::new("."),

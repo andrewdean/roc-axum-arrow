@@ -1,0 +1,22 @@
+[package]
+name = "roc-arrow-flight-server"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "flight-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "54"
+arrow-csv = "54"
+arrow-flight = "54"
+arrow-schema = "54"
+datafusion = { version = "46", default-features = false, features = ["parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
+futures = "0.3"
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd", "snap"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tonic = "0.12"

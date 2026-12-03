@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+
+      - name: Run Roc, Rust Host, and Arrow Flight unit tests
+        run: mise run test
+
+      - name: Build native data-explorer and standalone flight-server
+        run: |
+          mise run build
+          cargo build --release --manifest-path flight-server/Cargo.toml
+
+      - name: Verify embedded DataFusion server + Playwright E2E
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+          BIND_ADDR=127.0.0.1:3030 ./data-explorer &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3030/healthz && break
+            sleep 0.5
+          done
+          BASE_URL=http://127.0.0.1:3030 node tests/e2e/smoke.spec.mjs
+
+      - name: Verify External Arrow Flight gRPC mode (FLIGHT_ADDR)
+        run: |
+          FLIGHT_BIND_ADDR=127.0.0.1:8815 ./flight-server/target/release/flight-server &
+          FLIGHT_PID=$!
+          sleep 1
+          BIND_ADDR=127.0.0.1:3031 FLIGHT_ADDR=http://127.0.0.1:8815 ./data-explorer &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID $FLIGHT_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3031/healthz && break
+            sleep 0.5
+          done
+          BASE_URL=http://127.0.0.1:3031 node tests/e2e/smoke.spec.mjs

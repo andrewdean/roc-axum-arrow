@@ -1,7 +1,8 @@
 use crate::{
     AppState,
+    authz::AuthzAction,
     catalog::{DataCatalog, PagedQuery},
-    datafusion_engine::DataFusionEngine,
+    datafusion_engine::{DataFusionEngine, filter_has_join},
     live_feed::LiveFeed,
     tickets::FlightTicketClaims,
 };
@@ -85,10 +86,29 @@ pub async fn ws_flight_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let (claims, raw_ticket_bytes) = app
+    let (mut claims, mut raw_ticket_bytes) = app
         .signer
         .verify(&q.ticket)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let live = q.live.unwrap_or(false);
+    let cedar_action = if live {
+        AuthzAction::LiveTape
+    } else {
+        AuthzAction::Query
+    };
+
+    // Authoritative AWS Cedar RBAC + partial-eval RLS enforcement pre-upgrade.
+    let hardened_filter = app
+        .authz
+        .enforce_filter_json(&claims.role, cedar_action, &claims.dataset, &claims.filter)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    if hardened_filter != claims.filter {
+        claims.filter = hardened_filter;
+        if let Ok(re_encoded) = serde_json::to_vec(&claims) {
+            raw_ticket_bytes = re_encoded;
+        }
+    }
 
     let flight_channel = app.flight_channel.clone();
     let catalog = app.catalog.clone();
@@ -99,7 +119,6 @@ pub async fn ws_flight_handler(
     let group_by = q.group_by;
     let value_col = q.value_col;
     let price_col = q.price_col;
-    let live = q.live.unwrap_or(false);
 
     Ok(ws.on_upgrade(move |socket| async move {
         let res = match flight_channel {
@@ -110,6 +129,7 @@ pub async fn ws_flight_handler(
                     raw_ticket_bytes,
                     df_engine,
                     mode.as_deref(),
+                    group_by,
                     price_col,
                     value_col,
                 )
@@ -133,6 +153,7 @@ pub async fn ws_flight_handler(
                         socket,
                         claims,
                         catalog,
+                        df_engine,
                         live_feed,
                         group_by.unwrap_or_default(),
                         value_col,
@@ -154,13 +175,15 @@ pub async fn ws_flight_handler(
 }
 
 /// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
-/// supporting `mode=paged`, `mode=summary` (via DataFusion), and `mode=stream`.
+/// supporting all four modes: `paged`, `aggregate`, `summary` (via DataFusion), and `stream`.
+#[allow(clippy::too_many_arguments)]
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
     channel: Channel,
     ticket_bytes: Vec<u8>,
     df_engine: DataFusionEngine,
     mode: Option<&str>,
+    group_by: Option<String>,
     price_col: Option<String>,
     value_col: Option<String>,
 ) -> anyhow::Result<()> {
@@ -176,13 +199,19 @@ pub async fn bridge_flight_to_ws(
                 if schema_opt.is_none() {
                     schema_opt = Some(batch.schema());
                 }
-                batches.push(batch);
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
             }
+            let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             let Some(schema) = schema_opt else {
+                let ready_json = format!(
+                    r#"{{"type":"ready","totalRows":0,"queryMs":{query_ms:.2},"live":false}}"#
+                );
+                let _ = ws.send(Message::Text(ready_json.into())).await;
                 return Ok(());
             };
             let paged = Arc::new(PagedQuery::from_batches(schema.clone(), batches));
-            let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
             let schema_bytes = std::mem::take(writer.get_mut());
             if ws
@@ -208,6 +237,28 @@ pub async fn bridge_flight_to_ws(
             }
             Ok(())
         }
+        Some("aggregate") => {
+            let mut schema_opt: Option<Arc<Schema>> = None;
+            let mut batches: Vec<RecordBatch> = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                if schema_opt.is_none() {
+                    schema_opt = Some(batch.schema());
+                }
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
+            }
+            let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            let Some(schema) = schema_opt else {
+                let agg_schema = crate::datafusion_engine::aggregate_schema();
+                return send_aggregate_batch(&mut ws, &agg_schema, None, 0, query_ms).await;
+            };
+            let gb = group_by.unwrap_or_default();
+            let (agg_schema, batch_opt, total_rows) = df_engine
+                .aggregate_batches(schema, batches, &gb, value_col.as_deref())
+                .await?;
+            send_aggregate_batch(&mut ws, &agg_schema, batch_opt.as_ref(), total_rows, query_ms).await
+        }
         Some("summary") => {
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
@@ -215,16 +266,25 @@ pub async fn bridge_flight_to_ws(
                 if schema_opt.is_none() {
                     schema_opt = Some(batch.schema());
                 }
-                batches.push(batch);
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
             }
-            let Some(schema) = schema_opt else {
-                return Ok(());
-            };
-            let kpi_batch = df_engine
-                .summarize_batches(schema, batches, price_col.as_deref(), value_col.as_deref())
-                .await?;
             let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-            send_summary_batch(&mut ws, &kpi_batch, query_ms, "flight+datafusion").await
+            let kpi_batch = match schema_opt {
+                Some(schema) => {
+                    df_engine
+                        .summarize_batches(schema, batches, price_col.as_deref(), value_col.as_deref())
+                        .await?
+                }
+                None => {
+                    let empty = Arc::new(Schema::empty());
+                    df_engine
+                        .summarize_batches(empty, Vec::new(), None, None)
+                        .await?
+                }
+            };
+            send_summary_batch(&mut ws, &kpi_batch, query_ms, "Arrow Flight · DataFusion").await
         }
         _ => {
             let mut writer: Option<StreamWriter<Vec<u8>>> = None;
@@ -361,7 +421,7 @@ pub async fn serve_catalog_paged(
     let ds = claims.dataset.clone();
     let flt = claims.filter.clone();
 
-    let paged: Arc<PagedQuery> = if use_datafusion_paged {
+    let paged: Arc<PagedQuery> = if use_datafusion_paged || filter_has_join(&flt) {
         let (schema, batches) = df_engine.query_batches(&catalog, &ds, &flt).await?;
         Arc::new(PagedQuery::from_batches(schema, batches))
     } else {
@@ -477,15 +537,61 @@ async fn handle_page_ws_msg(
     }
 }
 
+async fn send_aggregate_batch(
+    ws: &mut WebSocket,
+    schema: &Arc<Schema>,
+    batch_opt: Option<&RecordBatch>,
+    total_rows: usize,
+    query_ms: f64,
+) -> anyhow::Result<()> {
+    let mut writer = StreamWriter::try_new(Vec::new(), schema)?;
+    let schema_bytes = std::mem::take(writer.get_mut());
+    if ws
+        .send(Message::Binary(
+            frame_with_op(FrameOp::Schema, &schema_bytes).into(),
+        ))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    if let Some(batch) = batch_opt {
+        writer.write(batch)?;
+        let batch_bytes = std::mem::take(writer.get_mut());
+        if ws
+            .send(Message::Binary(
+                frame_with_op(FrameOp::Add, &batch_bytes).into(),
+            ))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+    let ready_json = format!(
+        r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":false}}"#
+    );
+    let _ = ws.send(Message::Text(ready_json.into())).await;
+    while let Some(Ok(msg)) = ws.recv().await {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Computes a generic group-by aggregation over the exact filtered slice authorized by the
 /// HMAC ticket (`mode=aggregate&group_by=...&value_col=...`) and streams the summary as a
 /// standard Arrow IPC `RecordBatch` (`group: Utf8`, `count: Int64`, `total: Float64`).
+/// Routes multi-table joined queries through DataFusion automatically.
 /// When `live == true`, stays open and pushes incremental `[0x02 Upsert]` aggregate updates
 /// whenever filtered live ticks arrive!
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_catalog_aggregate(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
     catalog: DataCatalog,
+    df_engine: DataFusionEngine,
     live_feed: LiveFeed,
     group_by: String,
     value_col: Option<String>,
@@ -494,6 +600,16 @@ pub async fn serve_catalog_aggregate(
     let t0 = Instant::now();
     let ds = claims.dataset.clone();
     let flt = claims.filter.clone();
+
+    if filter_has_join(&flt) {
+        let (schema, batch_opt, total_rows) = df_engine
+            .aggregate_by(&catalog, &ds, &flt, &group_by, value_col.as_deref())
+            .await?;
+        let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        return send_aggregate_batch(&mut ws, &schema, batch_opt.as_ref(), total_rows, query_ms)
+            .await;
+    }
+
     let cat_for_agg = catalog.clone();
     let mut agg_state = tokio::task::spawn_blocking(move || {
         cat_for_agg.open_aggregate_state(&ds, &flt, &group_by, value_col.as_deref())

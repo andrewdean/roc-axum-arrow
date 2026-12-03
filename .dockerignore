@@ -1,0 +1,11 @@
+.git
+.DS_Store
+host/target
+flight-server/target
+platform/targets/*/*.a
+platform/targets/.host-built
+data-explorer
+equity-explorer
+trades-10m.csv
+trades-10m.parquet
+.dev-replay.jsonl

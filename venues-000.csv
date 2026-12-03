@@ -1,0 +1,5 @@
+venue,venue_name,region,mic_code,fee_bps,lit_market
+NYSE,New York Stock Exchange,US-East,XNYS,0.30,true
+NASDAQ,Nasdaq Global Select,US-East,XNAS,0.28,true
+IEX,Investors Exchange,US-Midwest,IEXG,0.09,true
+BATS,Cboe BZX Equities,US-Midwest,BATS,0.25,true

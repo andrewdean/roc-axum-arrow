@@ -9,25 +9,30 @@ import pf.Html
 import pf.WireJson
 import pf.Query
 import Domain/Grid
+import Domain/Auth
 import Domain/Equity
 import Domain/Account
 import Domain/Trade
+import Domain/VenueAnalytics
 
 ActiveView : [
     EquitiesView(Equity.State),
     AccountsView(Account.State),
     TradesView(Trade.State),
+    VenueJoinView(VenueAnalytics.State),
 ]
 
 AppError : [
     UnknownView(Str),
     UnknownFilter(Str),
+    UnknownRole(Str),
     EmptyRowId,
     InvalidRowId(Str),
 ]
 
 Model : {
     session_id : Str,
+    role : Auth.Role,
     active_view : ActiveView,
     grid_query_raw : Str,
     clear_seq : U64,
@@ -43,7 +48,23 @@ program = {
     view,
 }
 
-# --- Declarative Island Subscriptions (inspired by Joy's `subscriptions`) ---
+# --- Row-Level Security (RLS) + Declarative Island Subscriptions ---
+
+rls_predicates : Auth.Role, ActiveView -> List(Query.Predicate)
+rls_predicates = |role, active_view| match active_view {
+    EquitiesView(_) => Auth.equities_rls(role)
+    AccountsView(_) => Auth.accounts_rls(role)
+    TradesView(_) => Auth.trades_rls(role)
+    VenueJoinView(_) => Auth.trades_rls(role)
+}
+
+view_slug : ActiveView -> Str
+view_slug = |active_view| match active_view {
+    EquitiesView(_) => "equities"
+    AccountsView(_) => "accounts"
+    TradesView(_) => "trades"
+    VenueJoinView(_) => "venue_join"
+}
 
 chart_grid_filter_only : Str -> Str
 chart_grid_filter_only = |grid_query_raw|
@@ -59,60 +80,102 @@ chart_grid_filter_only = |grid_query_raw|
         Err(_) => ""
     }
 
-grid_query_spec : ActiveView, Str -> { dataset : Str, filter : Str }
-grid_query_spec = |active_view, grid_query_raw| match active_view {
-    EquitiesView(eq) => {
-        dataset: Equity.source_file,
-        filter: Query.encode_filter(Equity.to_predicates(eq), Equity.default_sort, grid_query_raw),
-    }
-    AccountsView(acc) => {
-        dataset: Account.source_file,
-        filter: Query.encode_filter(Account.to_predicates(acc), Account.default_sort, grid_query_raw),
-    }
-    TradesView(tr) => {
-        dataset: Trade.source_file,
-        filter: Query.encode_filter_with_opts(
-            Trade.to_predicates(tr),
-            Trade.default_sort,
-            grid_query_raw,
-            Trade.row_limit_to_u64(tr.row_limit),
-            Trade.chunk_size_to_u64(tr.chunk_size),
-        ),
+grid_query_spec : Auth.Role, ActiveView, Str -> { dataset : Str, filter : Str }
+grid_query_spec = |role, active_view, grid_query_raw| {
+    rls = rls_predicates(role, active_view)
+    match active_view {
+        EquitiesView(eq) => {
+            dataset: Equity.source_file,
+            filter: Query.encode_filter(rls.concat(Equity.to_predicates(eq)), Equity.default_sort, grid_query_raw),
+        }
+        AccountsView(acc) => {
+            dataset: Account.source_file,
+            filter: Query.encode_filter(rls.concat(Account.to_predicates(acc)), Account.default_sort, grid_query_raw),
+        }
+        TradesView(tr) => {
+            dataset: Trade.source_file,
+            filter: Query.encode_filter_with_opts(
+                rls.concat(Trade.to_predicates(tr)),
+                Trade.default_sort,
+                grid_query_raw,
+                Trade.row_limit_to_u64(tr.row_limit),
+                Trade.chunk_size_to_u64(tr.chunk_size),
+            ),
+        }
+        VenueJoinView(va) => {
+            dataset: VenueAnalytics.source_file,
+            filter: Query.encode_filter_with_join(
+                rls.concat(VenueAnalytics.to_predicates(va)),
+                VenueAnalytics.default_sort,
+                grid_query_raw,
+                VenueAnalytics.row_limit_to_u64(va.row_limit),
+                VenueAnalytics.join_spec,
+            ),
+        }
     }
 }
 
-# For unlimited datasets (limit == 0), sort order does NOT affect group-by totals,
-# so `#live-chart` strips sort clauses from its subscription identity. The Rust host
-# diffs subscriptions and skips redundant chart queries on pure table sorts.
-# When a row limit is active (e.g., Trades 250k top-K), sort order changes which rows
-# enter the top-K window, so the chart subscribes to the full sorted+limited slice.
-chart_query_spec : ActiveView, Str -> { dataset : Str, filter : Str }
-chart_query_spec = |active_view, grid_query_raw| match active_view {
-    EquitiesView(eq) => {
-        dataset: Equity.source_file,
-        filter: Query.encode_filter(Equity.to_predicates(eq), [], chart_grid_filter_only(grid_query_raw)),
-    }
-    AccountsView(acc) => {
-        dataset: Account.source_file,
-        filter: Query.encode_filter(Account.to_predicates(acc), [], chart_grid_filter_only(grid_query_raw)),
-    }
-    TradesView(tr) => {
-        limit = Trade.row_limit_to_u64(tr.row_limit)
-        if limit == 0 {
-            {
-                dataset: Trade.source_file,
-                filter: Query.encode_filter(Trade.to_predicates(tr), [], chart_grid_filter_only(grid_query_raw)),
+# For unlimited datasets (limit == 0), sort order does NOT affect group-by totals or KPI/VWAP,
+# so `#live-chart` and `#live-kpi` strip sort clauses from their subscription identity.
+# The Rust host diffs subscriptions and skips redundant queries on pure table sorts.
+chart_query_spec : Auth.Role, ActiveView, Str -> { dataset : Str, filter : Str }
+chart_query_spec = |role, active_view, grid_query_raw| {
+    rls = rls_predicates(role, active_view)
+    match active_view {
+        EquitiesView(eq) => {
+            dataset: Equity.source_file,
+            filter: Query.encode_filter(rls.concat(Equity.to_predicates(eq)), [], chart_grid_filter_only(grid_query_raw)),
+        }
+        AccountsView(acc) => {
+            dataset: Account.source_file,
+            filter: Query.encode_filter(rls.concat(Account.to_predicates(acc)), [], chart_grid_filter_only(grid_query_raw)),
+        }
+        TradesView(tr) => {
+            limit = Trade.row_limit_to_u64(tr.row_limit)
+            preds = rls.concat(Trade.to_predicates(tr))
+            if limit == 0 {
+                {
+                    dataset: Trade.source_file,
+                    filter: Query.encode_filter(preds, [], chart_grid_filter_only(grid_query_raw)),
+                }
+            } else {
+                {
+                    dataset: Trade.source_file,
+                    filter: Query.encode_filter_with_opts(
+                        preds,
+                        Trade.default_sort,
+                        grid_query_raw,
+                        limit,
+                        Trade.chunk_size_to_u64(tr.chunk_size),
+                    ),
+                }
             }
-        } else {
-            {
-                dataset: Trade.source_file,
-                filter: Query.encode_filter_with_opts(
-                    Trade.to_predicates(tr),
-                    Trade.default_sort,
-                    grid_query_raw,
-                    limit,
-                    Trade.chunk_size_to_u64(tr.chunk_size),
-                ),
+        }
+        VenueJoinView(va) => {
+            limit = VenueAnalytics.row_limit_to_u64(va.row_limit)
+            preds = rls.concat(VenueAnalytics.to_predicates(va))
+            if limit == 0 {
+                {
+                    dataset: VenueAnalytics.source_file,
+                    filter: Query.encode_filter_with_join(
+                        preds,
+                        [],
+                        chart_grid_filter_only(grid_query_raw),
+                        0,
+                        VenueAnalytics.join_spec,
+                    ),
+                }
+            } else {
+                {
+                    dataset: VenueAnalytics.source_file,
+                    filter: Query.encode_filter_with_join(
+                        preds,
+                        VenueAnalytics.default_sort,
+                        grid_query_raw,
+                        limit,
+                        VenueAnalytics.join_spec,
+                    ),
+                }
             }
         }
     }
@@ -126,11 +189,12 @@ is_live_view = |active_view| match active_view {
 
 grid_subscription : Model -> Sub
 grid_subscription = |model| {
-    { dataset, filter } = grid_query_spec(model.active_view, model.grid_query_raw)
+    { dataset, filter } = grid_query_spec(model.role, model.active_view, model.grid_query_raw)
     (row_id_col, col_config) = match model.active_view {
         EquitiesView(_) => (Equity.row_id_col, Equity.col_config_json)
         AccountsView(_) => (Account.row_id_col, Account.col_config_json)
         TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
+        VenueJoinView(_) => (VenueAnalytics.row_id_col, VenueAnalytics.col_config_json)
     }
     live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
@@ -147,11 +211,12 @@ kpi_subscription : Model -> Sub
 kpi_subscription = |model| {
     # Shares `chart_query_spec` so `#live-kpi` and `#live-chart` reuse one HMAC ticket
     # and both skip redundant recomputation on pure unlimited table sorts.
-    { dataset, filter } = chart_query_spec(model.active_view, model.grid_query_raw)
+    { dataset, filter } = chart_query_spec(model.role, model.active_view, model.grid_query_raw)
     kpi = match model.active_view {
         EquitiesView(_) => Equity.kpi_spec
         AccountsView(_) => Account.kpi_spec
         TradesView(_) => Trade.kpi_spec
+        VenueJoinView(_) => VenueAnalytics.kpi_spec
     }
     Sub.island({
         id: "live-kpi",
@@ -165,11 +230,12 @@ kpi_subscription = |model| {
 
 chart_subscription : Model -> Sub
 chart_subscription = |model| {
-    { dataset, filter } = chart_query_spec(model.active_view, model.grid_query_raw)
+    { dataset, filter } = chart_query_spec(model.role, model.active_view, model.grid_query_raw)
     spec = match model.active_view {
         EquitiesView(eq) => Equity.chart_spec(eq)
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
+        VenueJoinView(va) => VenueAnalytics.chart_spec(va)
     }
     live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
@@ -253,9 +319,27 @@ parse_query_pairs = |raw_query| {
     }
 }
 
-hydrate_view_from_query : Str -> ActiveView
-hydrate_view_from_query = |raw_query| {
+hydrate_from_query : Str, Str -> (Auth.Role, ActiveView)
+hydrate_from_query = |raw_query, header_role_raw| {
     pairs = parse_query_pairs(raw_query)
+
+    # Role priority: explicit `X-Auth-Role` header overrides query param (for gateway/JWT auth).
+    var $role = match Auth.parse_role(header_role_raw) {
+        Ok(r) => r
+        Err(_) => Admin
+    }
+    if header_role_raw.trim().is_empty() {
+        for { key, val } in pairs {
+            if key == "role" {
+                match Auth.parse_role(val) {
+                    Ok(r) => {
+                        $role = r
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
 
     # Pass 1: determine active dataset view
     var $view = EquitiesView(Equity.default_state)
@@ -264,6 +348,7 @@ hydrate_view_from_query = |raw_query| {
             $view = match val.trim() {
                 "accounts" => AccountsView(Account.default_state)
                 "trades" => TradesView(Trade.default_state)
+                "venue_join" => VenueJoinView(VenueAnalytics.default_state)
                 _ => EquitiesView(Equity.default_state)
             }
         }
@@ -271,7 +356,7 @@ hydrate_view_from_query = |raw_query| {
 
     # Pass 2: apply domain-validated filters via `apply_filter`
     for { key, val } in pairs {
-        if key != "view" {
+        if key != "view" and key != "role" {
             match apply_filter($view, key, val) {
                 Ok(next_v) => {
                     $view = next_v
@@ -281,12 +366,19 @@ hydrate_view_from_query = |raw_query| {
         }
     }
 
-    $view
+    ($role, $view)
 }
 
-model_to_url : ActiveView -> Str
-model_to_url = |active_view| {
-    params = match active_view {
+model_to_url : Auth.Role, ActiveView -> Str
+model_to_url = |role, active_view| {
+    role_params =
+        if role != Admin {
+            ["role=${Auth.role_to_str(role)}"]
+        } else {
+            []
+        }
+
+    view_params = match active_view {
         EquitiesView(eq) => {
             var $p = []
             if eq.share_class != AllClasses {
@@ -332,7 +424,22 @@ model_to_url = |active_view| {
             }
             $p
         }
+        VenueJoinView(va) => {
+            var $p = ["view=venue_join"]
+            if va.region != AllRegions {
+                $p = $p.append("region=${VenueAnalytics.region_to_str(va.region)}")
+            }
+            if va.side != AllSides {
+                $p = $p.append("side=${VenueAnalytics.side_to_str(va.side)}")
+            }
+            if va.row_limit != Limit5k {
+                $p = $p.append("row_limit=${VenueAnalytics.row_limit_to_str(va.row_limit)}")
+            }
+            $p
+        }
     }
+
+    params = view_params.concat(role_params)
     if params.is_empty() {
         "/"
     } else {
@@ -350,9 +457,14 @@ init = |flags| {
         Ok(q) => q
         Err(_) => ""
     }
-    initial_view = hydrate_view_from_query(boot_query)
+    header_role = match WireJson.get_str(flags, "role") {
+        Ok(r) => r
+        Err(_) => ""
+    }
+    (initial_role, initial_view) = hydrate_from_query(boot_query, header_role)
     model = {
         session_id,
+        role: initial_role,
         active_view: initial_view,
         grid_query_raw: "",
         clear_seq: 0,
@@ -370,6 +482,28 @@ update = |model, event| match event {
         patch_chrome(model),
     )
 
+    Event.HttpAction({ path: "/set-role", signals_json }) => {
+        raw_role = match WireJson.get_str(signals_json, "role") {
+            Ok(r) => r
+            Err(_) => signals_json
+        }
+        match Auth.parse_role(raw_role) {
+            Ok(next_role) => {
+                next = {
+                    ..model,
+                    role: next_role,
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next.active_view))))
+            }
+            Err(err) => {
+                next = { ..model, last_error: Err(err) }
+                (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
+            }
+        }
+    }
+
     Event.HttpAction({ path: "/switch-view", signals_json }) => {
         raw_view = match WireJson.get_str(signals_json, "view") {
             Ok(v) => v
@@ -385,7 +519,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
             }
             "accounts" => {
                 next_view = AccountsView(Account.default_state)
@@ -396,7 +530,7 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
             }
             "trades" => {
                 next_view = TradesView(Trade.default_state)
@@ -407,7 +541,18 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_view))))
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
+            }
+            "venue_join" => {
+                next_view = VenueJoinView(VenueAnalytics.default_state)
+                next = {
+                    ..model,
+                    active_view: next_view,
+                    grid_query_raw: "",
+                    selected_row: Err(NoneSelected),
+                    last_error: Ok({}),
+                }
+                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next.role, next_view))))
             }
             other => {
                 next = { ..model, last_error: Err(UnknownView(other)) }
@@ -438,7 +583,7 @@ update = |model, event| match event {
                     [
                         Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
                         Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                        Cmd.ReplaceUrl(model_to_url(next_view)),
+                        Cmd.ReplaceUrl(model_to_url(next.role, next_view)),
                     ],
                 )
             }
@@ -472,10 +617,13 @@ update = |model, event| match event {
     }
 
     Event.HttpAction({ path: "/clear-filters", signals_json: _ }) => {
+        # Note: Clearing filters resets user filters ONLY; `model.role` and its mandatory
+        # Row-Level Security predicates remain strictly enforced!
         reset_view = match model.active_view {
             EquitiesView(_) => EquitiesView(Equity.default_state)
             AccountsView(_) => AccountsView(Account.default_state)
             TradesView(tr) => TradesView({ ..Trade.default_state, row_limit: tr.row_limit, chunk_size: tr.chunk_size, live_tape: tr.live_tape })
+            VenueJoinView(va) => VenueJoinView({ ..VenueAnalytics.default_state, row_limit: va.row_limit })
         }
         next = {
             ..model,
@@ -490,7 +638,7 @@ update = |model, event| match event {
             [
                 Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
                 Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                Cmd.ReplaceUrl(model_to_url(reset_view)),
+                Cmd.ReplaceUrl(model_to_url(next.role, reset_view)),
             ],
         )
     }
@@ -575,11 +723,41 @@ apply_filter = |active_view, key, val| match active_view {
             }
             other => Err(UnknownFilter(other))
         }
+
+    VenueJoinView(va) =>
+        match key {
+            "region" => {
+                r = VenueAnalytics.parse_region(val)?
+                Ok(VenueJoinView({ ..va, region: r }))
+            }
+            "side" => {
+                s = VenueAnalytics.parse_side(val)?
+                Ok(VenueJoinView({ ..va, side: s }))
+            }
+            "row_limit" => {
+                l = VenueAnalytics.parse_row_limit(val)?
+                Ok(VenueJoinView({ ..va, row_limit: l }))
+            }
+            other => Err(UnknownFilter(other))
+        }
 }
 
-# Model stays opaque in RAM as `Box(Model)` on the Rust host (zero JSON state codec!).
-
 # --- Pure HTML Views (Typed Datastar Helpers) ---
+
+role_btn : Str, Str, Str, Bool -> Html
+role_btn = |session_id, role_val, label, is_active| {
+    cls = if is_active { "role-btn active" } else { "role-btn" }
+    post_expr = Html.ds_post_action(session_id, "set-role")
+    Html.button(
+        [
+            Html.type_button,
+            Html.class(cls),
+            Html.aria_pressed(is_active),
+            Html.ds_on("click", "\$role = '${role_val}'; ${post_expr}"),
+        ],
+        [Html.text(label)],
+    )
+}
 
 view_header_node : Model -> Html
 view_header_node = |model| {
@@ -587,15 +765,30 @@ view_header_node = |model| {
         EquitiesView(_) => ("Equity Explorer", Equity.source_file)
         AccountsView(_) => ("Account Explorer", Account.source_file)
         TradesView(_) => ("Trade Tape Explorer (10M Rows)", Trade.source_file)
+        VenueJoinView(_) => ("Venue Analytics (DataFusion SQL Join)", "trades-10m ⋈ venues-000.csv")
     }
+    rls_text = Auth.rls_badge_text(model.role, view_slug(model.active_view))
+    rls_cls = if model.role == Admin { "rls-pill" } else { "rls-pill enforced" }
+    sid = model.session_id
+
     Html.div(
         [Html.id("app-header")],
         [
             Html.h1([], [Html.text(title)]),
             Html.p([Html.class("subtitle")], [
-                Html.text("Roc 0.1.0 TEA control plane · Generic Rust/Axum Arrow IPC data plane · "),
+                Html.text("Roc 0.1.0 TEA control plane · Generic Rust/DataFusion/Flight data plane · "),
                 Html.code([], [Html.text(source_file)]),
             ]),
+            Html.div(
+                [Html.class("role-bar"), Html.role("group"), Html.aria_label("RBAC Role and Row-Level Security")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Role")]),
+                    role_btn(sid, "admin", "Admin", model.role == Admin),
+                    role_btn(sid, "emea_desk", "EMEA Desk", model.role == EmeaDesk),
+                    role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
+                    Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
+                ],
+            ),
         ],
     )
 }
@@ -621,17 +814,19 @@ tab_button = |session_id, view_key, label, is_active| {
 
 view_tabs_node : Model -> Html
 view_tabs_node = |model| {
-    (is_eq, is_acc, is_tr) = match model.active_view {
-        EquitiesView(_) => (True, False, False)
-        AccountsView(_) => (False, True, False)
-        TradesView(_) => (False, False, True)
+    (is_eq, is_acc, is_tr, is_vj) = match model.active_view {
+        EquitiesView(_) => (True, False, False, False)
+        AccountsView(_) => (False, True, False, False)
+        TradesView(_) => (False, False, True, False)
+        VenueJoinView(_) => (False, False, False, True)
     }
     Html.nav(
         [Html.id("view-tabs"), Html.class("view-tabs"), Html.role("tablist"), Html.aria_label("Datasets")],
         [
             tab_button(model.session_id, "equities", "Equities (equity-000.csv)", is_eq),
             tab_button(model.session_id, "accounts", "Accounts (account-000.csv)", is_acc),
-            tab_button(model.session_id, "trades", "Trades (trades-10m.csv)", is_tr),
+            tab_button(model.session_id, "trades", "Trades (10M)", is_tr),
+            tab_button(model.session_id, "venue_join", "Venue Analytics (trades ⋈ venues)", is_vj),
         ],
     )
 }
@@ -783,6 +978,37 @@ view_toolbar_node = |model| {
                 ],
             ),
         ]
+
+        VenueJoinView(va) => [
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Venue region filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Region")]),
+                    filter_btn(sid, "region", "all", "All Regions", "", va.region == AllRegions),
+                    filter_btn(sid, "region", "US-East", "US-East", "", va.region == UsEast),
+                    filter_btn(sid, "region", "US-Midwest", "US-Midwest", "", va.region == UsMidwest),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Side filter")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Side")]),
+                    filter_btn(sid, "side", "all", "All Sides", "secondary", va.side == AllSides),
+                    filter_btn(sid, "side", "BUY", "BUY", "secondary", va.side == Buy),
+                    filter_btn(sid, "side", "SELL", "SELL", "secondary", va.side == Sell),
+                ],
+            ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Row limit")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Limit")]),
+                    filter_btn(sid, "row_limit", "5000", "5k", "tertiary", va.row_limit == Limit5k),
+                    filter_btn(sid, "row_limit", "50000", "50k", "tertiary", va.row_limit == Limit50k),
+                    filter_btn(sid, "row_limit", "250000", "250k", "tertiary", va.row_limit == Limit250k),
+                    filter_btn(sid, "row_limit", "all", "All (10M)", "tertiary", va.row_limit == Unlimited),
+                ],
+            ),
+        ]
     }
     clear_post = Html.ds_post_action(sid, "clear-filters")
     clear_group = Html.div(
@@ -810,6 +1036,7 @@ view_grid_node_with_ticket = |model, ticket_str| {
         EquitiesView(_) => (Equity.row_id_col, Equity.col_config_json)
         AccountsView(_) => (Account.row_id_col, Account.col_config_json)
         TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
+        VenueJoinView(_) => (VenueAnalytics.row_id_col, VenueAnalytics.col_config_json)
     }
 
     ticket_attr =
@@ -860,6 +1087,7 @@ view_kpi_node_with_ticket = |model, ticket_str| {
         EquitiesView(_) => Equity.kpi_spec
         AccountsView(_) => Account.kpi_spec
         TradesView(_) => Trade.kpi_spec
+        VenueJoinView(_) => VenueAnalytics.kpi_spec
     }
     ticket_attr =
         if ticket_str.is_empty() {
@@ -903,6 +1131,7 @@ view_chart_node_with_ticket = |model, ticket_str| {
         EquitiesView(eq) => Equity.chart_spec(eq)
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
+        VenueJoinView(va) => VenueAnalytics.chart_spec(va)
     }
 
     ticket_attr =
@@ -954,6 +1183,7 @@ view_inspector_node = |model| {
         EquitiesView(eq) => ("Instrument", Equity.summary(eq))
         AccountsView(acc) => ("Account", Account.summary(acc))
         TradesView(tr) => ("Trade", Trade.summary(tr))
+        VenueJoinView(va) => ("Trade", VenueAnalytics.summary(va))
     }
 
     clear_post = Html.ds_post_action(model.session_id, "clear-selection")
@@ -988,6 +1218,9 @@ view_inspector_node = |model| {
         Err(UnknownFilter(bad)) => [
             Html.span([Html.class("inspector-error")], [Html.text("Unknown filter: ${bad}")]),
         ]
+        Err(UnknownRole(bad)) => [
+            Html.span([Html.class("inspector-error")], [Html.text("Unknown role: ${bad}")]),
+        ]
         Err(EmptyRowId) => [
             Html.span([Html.class("inspector-error")], [Html.text("Row ID cannot be empty.")]),
         ]
@@ -1004,7 +1237,7 @@ view_inspector_node = |model| {
         ],
         [
             Html.div([Html.class("inspector-left")], selection_nodes.concat(error_nodes)),
-            Html.span([Html.class("inspector-meta")], [Html.text("Slice: ${slice_summary}")]),
+            Html.span([Html.class("inspector-meta")], [Html.text("${Auth.role_label(model.role)} · ${slice_summary}")]),
         ],
     )
 }
@@ -1034,9 +1267,35 @@ expect {
     (m0, cmds0) = init("")
     subs0 = subscriptions(m0)
     m0.session_id == "default"
+        and m0.role == Admin
         and m0.active_view == EquitiesView(Equity.default_state)
         and cmds0.len() == 4
         and subs0.len() == 3
+}
+
+expect {
+    # RLS enforcement: EMEA Desk injects mandatory currency IN (EUR, GBP) on Accounts
+    # and CANNOT be cleared by `/clear-filters`!
+    (m0, _) = init("{\"session_id\":\"s_rls\",\"query\":\"view=accounts&currency=EUR\",\"role\":\"emea_desk\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/clear-filters", signals_json: "{}" }))
+    f_after = grid_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
+    m1.role == EmeaDesk
+        and f_after.contains("\"col\":\"currency_code\",\"op\":\"in\",\"val\":\"EUR,GBP\"")
+}
+
+expect {
+    # Header role (`X-Auth-Role`) takes strict precedence over query param `?role=admin`!
+    (m0, _) = init("{\"session_id\":\"s_gw\",\"query\":\"view=trades&role=admin\",\"role\":\"iex_trader\"}")
+    f = grid_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    m0.role == IexTrader and f.contains("\"col\":\"venue\",\"op\":\"eq\",\"val\":\"IEX\"")
+}
+
+expect {
+    # Multi-table DataFusion Join view emits generic JoinSpec in Query IR
+    (m0, _) = init("{\"session_id\":\"s_j\",\"query\":\"view=venue_join&region=US-East&side=BUY\"}")
+    f = grid_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    f.contains("\"rightDataset\":\"venues-000.csv\"")
+        and f.contains("\"col\":\"region\",\"op\":\"eq\",\"val\":\"US-East\"")
 }
 
 expect {
@@ -1051,8 +1310,8 @@ expect {
 }
 
 expect {
-    # Pure sort on unlimited dataset (Equities or Trades All 10M) changes #live-grid
-    # subscription identity while keeping #live-chart subscription identity unchanged!
+    # Pure sort on unlimited dataset (Trades All 10M) changes #live-grid
+    # subscription identity while keeping #live-chart / #live-kpi unchanged!
     (m0, _) = init("{\"session_id\":\"s1\",\"query\":\"view=trades&row_limit=all\"}")
     (m1, _) = update(
         m0,
@@ -1061,10 +1320,10 @@ expect {
             signals_json: "{\"gridQuery\":{\"sort\":[{\"col\":\"price\",\"dir\":\"desc\"}],\"filter\":{}}}",
         }),
     )
-    g0 = grid_query_spec(m0.active_view, m0.grid_query_raw).filter
-    g1 = grid_query_spec(m1.active_view, m1.grid_query_raw).filter
-    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
-    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    g0 = grid_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    g1 = grid_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
+    c0 = chart_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
     g0 != g1 and c0 == c1
 }
 
@@ -1078,10 +1337,10 @@ expect {
             signals_json: "{\"gridQuery\":{\"sort\":[],\"filter\":{\"share_class\":{\"filterType\":\"text\",\"type\":\"contains\",\"filter\":\"PREF\"}}}}",
         }),
     )
-    g0 = grid_query_spec(m0.active_view, m0.grid_query_raw).filter
-    g1 = grid_query_spec(m1.active_view, m1.grid_query_raw).filter
-    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
-    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    g0 = grid_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    g1 = grid_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
+    c0 = chart_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
     g0 != g1 and c0 != c1
 }
 
@@ -1096,8 +1355,8 @@ expect {
             signals_json: "{\"gridQuery\":{\"sort\":[{\"col\":\"price\",\"dir\":\"desc\"}],\"filter\":{}}}",
         }),
     )
-    c0 = chart_query_spec(m0.active_view, m0.grid_query_raw).filter
-    c1 = chart_query_spec(m1.active_view, m1.grid_query_raw).filter
+    c0 = chart_query_spec(m0.role, m0.active_view, m0.grid_query_raw).filter
+    c1 = chart_query_spec(m1.role, m1.active_view, m1.grid_query_raw).filter
     c0 != c1
 }
 
@@ -1105,7 +1364,7 @@ expect {
     (m0, _) = init("{\"session_id\":\"s_abc123\",\"query\":\"view=trades&side=BUY&venue=IEX&row_limit=50000\"}")
     m0.session_id == "s_abc123"
         and m0.active_view == TradesView({ symbol: AllSymbols, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk4k, live_tape: False })
-        and model_to_url(m0.active_view) == "/?view=trades&side=BUY&venue=IEX&row_limit=50000"
+        and model_to_url(m0.role, m0.active_view) == "/?view=trades&side=BUY&venue=IEX&row_limit=50000"
 }
 
 expect {
@@ -1139,7 +1398,7 @@ expect {
     (m4, cmds4) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"status\",\"filterVal\":\"open\"}" }))
     m4.active_view == AccountsView({ account_type: Cash, currency: Eur, status: OpenOnly })
         and cmds4.len() == 3
-        and model_to_url(m4.active_view) == "/?view=accounts&account_type=cash&currency=EUR&status=open"
+        and model_to_url(m4.role, m4.active_view) == "/?view=accounts&account_type=cash&currency=EUR&status=open"
 }
 
 expect {
@@ -1147,7 +1406,7 @@ expect {
     (m1, _) = update(m0, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"share_class\",\"filterVal\":\"preferred\"}" }))
     (m2, _) = update(m1, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"voting\",\"filterVal\":\"non_voting\"}" }))
     m2.active_view == EquitiesView({ share_class: Preferred, voting: NonVoting })
-        and model_to_url(m2.active_view) == "/?share_class=preferred&voting=non_voting"
+        and model_to_url(m2.role, m2.active_view) == "/?share_class=preferred&voting=non_voting"
 }
 
 expect {

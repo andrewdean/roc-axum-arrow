@@ -487,9 +487,49 @@
     .filter-btn.clear-all:hover {
       background: #ffebe9;
     }
+
+    .role-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      margin-top: 0.45rem;
+    }
+
+    .role-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      padding: 0.2rem 0.55rem;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .role-btn:hover { background: #eaeef2; color: var(--text); }
+    .role-btn.active { background: #1f2328; border-color: #1f2328; color: #ffffff; }
+
+    .rls-pill {
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: #f6f8fa;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.18rem 0.6rem;
+      margin-left: 0.25rem;
+    }
+
+    .rls-pill.enforced {
+      color: #9a6700;
+      background: #fff8c5;
+      border-color: #d4a72c;
+    }
   </style>
 </head>
-<body data-signals="{view: 'equities', filterKey: '', filterVal: '', selectedRow: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
+<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
   <main class="shell">
     <header class="page-header">
       <div id="app-header">

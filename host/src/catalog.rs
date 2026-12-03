@@ -82,6 +82,21 @@ pub(crate) struct QueryEnvelope {
     /// Optional chunk size in rows for Arrow IPC streaming frames (default 4_096).
     #[serde(default, rename = "batchSize")]
     pub(crate) batch_size: Option<usize>,
+    /// Optional schema-agnostic DataFusion multi-table join declared purely in Roc.
+    #[serde(default)]
+    pub(crate) join: Option<JoinSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct JoinSpec {
+    #[serde(rename = "rightDataset")]
+    pub(crate) right_dataset: String,
+    #[serde(rename = "leftKey")]
+    pub(crate) left_key: String,
+    #[serde(rename = "rightKey")]
+    pub(crate) right_key: String,
+    #[serde(default, rename = "joinType")]
+    pub(crate) join_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +127,7 @@ enum CompiledPredicate {
     IsNotNull(usize),
     StrEq { col: usize, needle_lower: String, raw: String },
     StrNe { col: usize, needle_lower: String, raw: String },
+    StrIn { col: usize, values_lower: Vec<String> },
     IntCmp { col: usize, op: CmpOp, target: i64 },
     FloatCmp { col: usize, op: CmpOp, target: f64 },
     BoolEq { col: usize, target: bool, negate: bool },
@@ -619,6 +635,56 @@ impl DataCatalog {
     pub fn cached_schema_and_batches(&self, source: &str) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let table = self.load_table(source)?;
         Ok((table.schema, (*table.batches).clone()))
+    }
+
+    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` (e.g. from DataFusion joins or Arrow Flight)
+    /// as CSV bytes (capped at `MAX_EXPORT_ROWS`).
+    pub fn export_batches_to_csv(batches: &[RecordBatch]) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow_csv::WriterBuilder::new()
+                .with_header(true)
+                .build(&mut buf);
+            let mut written = 0usize;
+            for b in batches {
+                if written >= MAX_EXPORT_ROWS {
+                    break;
+                }
+                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
+                if take > 0 {
+                    writer.write(&b.slice(0, take))?;
+                    written += take;
+                }
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` as Zstd-compressed Apache Parquet bytes.
+    pub fn export_batches_to_parquet(
+        schema: Arc<Schema>,
+        batches: &[RecordBatch],
+    ) -> Result<Vec<u8>> {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .build();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))?;
+            let mut written = 0usize;
+            for b in batches {
+                if written >= MAX_EXPORT_ROWS {
+                    break;
+                }
+                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
+                if take > 0 {
+                    writer.write(&b.slice(0, take))?;
+                    written += take;
+                }
+            }
+            writer.close()?;
+        }
+        Ok(buf)
     }
 
     /// Exports the exact authorized filtered/sorted slice as CSV bytes (capped at `MAX_EXPORT_ROWS`).
@@ -2105,6 +2171,15 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
     match pred.op.as_str() {
         "is_null" => return Some(CompiledPredicate::IsNull(col)),
         "is_not_null" => return Some(CompiledPredicate::IsNotNull(col)),
+        "in" => {
+            let values_lower: Vec<String> = pred
+                .val
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            return Some(CompiledPredicate::StrIn { col, values_lower });
+        }
         _ => {}
     }
 
@@ -2206,6 +2281,23 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
     match pred {
         CompiledPredicate::IsNull(c) => cols[*c].is_null(row),
         CompiledPredicate::IsNotNull(c) => !cols[*c].is_null(row),
+        CompiledPredicate::StrIn { col, values_lower } => match cols[*col] {
+            TypedCol::Utf8(a) => {
+                if a.is_null(row) {
+                    return false;
+                }
+                let s = a.value(row);
+                values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))
+            }
+            TypedCol::LargeUtf8(a) => {
+                if a.is_null(row) {
+                    return false;
+                }
+                let s = a.value(row);
+                values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))
+            }
+            _ => false,
+        },
         CompiledPredicate::StrEq { col, needle_lower, raw } => match cols[*col] {
             TypedCol::Utf8(a) => {
                 if a.is_null(row) {

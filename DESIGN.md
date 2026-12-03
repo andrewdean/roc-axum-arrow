@@ -10,8 +10,9 @@ The system splits every user interaction into three isolated planes so that **do
 
 | Plane | Language / Runtime | Primary Files | Responsibility | Transport |
 | :--- | :--- | :--- | :--- | :--- |
-| **Control Plane** | **Roc 0.1.0** (native machine code) | `app/main.roc`, `app/Domain/{Grid,Equity,Account,Trade}.roc`, `platform/{main,Event,Cmd,Sub,Html,Wire,WireJson,Query}.roc` | Domain ADTs, opaque IDs, pure TEA `init(flags)`/`update`/`subscriptions`, declarative `Query` IR, URL navigation codec (`Cmd.ReplaceUrl`), typed Datastar HTML rendering | Native C-ABI FFI (`roc_init`, `roc_update`, `roc_drop_model`) over opaque `Box(Model)` + type-tagged binary `Wire` ↔ Rust; Datastar HTTP `POST` + SSE ↔ Browser |
-| **Data Plane & Host** | **Rust** (`staticlib`, Axum 0.8, Tokio, Arrow 54, DataFusion 46, Parquet 54, Arrow Flight / Tonic 0.12) | `host/src/{lib,ffi,wire,replay,catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs` | HTTP/SSE server, per-tab HMAC session IDs, same-origin CSRF/CSWSH guard, `/healthz`, `/metrics`, `/export` (CSV/Parquet), per-session serialization + idle eviction (`roc_drop_model`), subscription diffing, optional dev SSE action-replay, HMAC-SHA256 ticket signing & pre-upgrade verification, schema-agnostic `DataCatalog` (CSV/Parquet + bounded `QueryCache`), Apache DataFusion SQL/KPI engine (`mode=summary`), schema-agnostic `LiveFeed` (`0x02 Upsert`/`0x03 Remove`), and multi-mode **Arrow Flight gRPC proxy (`FLIGHT_ADDR`)** | Native C-ABI ↔ Roc; gRPC (`arrow-flight`) ↔ external Flight server; Binary WebSocket (`/ws/flight`) + HTTP (`/export`) ↔ Browser |
+| **Control Plane** | **Roc 0.1.0** (native machine code) | `app/main.roc`, `app/Domain/{Auth,Grid,Equity,Account,Trade,VenueAnalytics}.roc`, `platform/{main,Event,Cmd,Sub,Html,Wire,WireJson,Query}.roc` | Domain ADTs, pure-Roc RBAC & Row-Level Security (`Auth.Role`), opaque IDs, pure TEA `init(flags)`/`update`/`subscriptions`, declarative `Query` IR (incl. `InList` & `JoinSpec`), URL navigation codec (`Cmd.ReplaceUrl`), typed Datastar HTML rendering | Native C-ABI FFI (`roc_init`, `roc_update`, `roc_drop_model`) over opaque `Box(Model)` + type-tagged binary `Wire` ↔ Rust; Datastar HTTP `POST` + SSE ↔ Browser |
+| **Data Plane & Host** | **Rust** (`staticlib`, Axum 0.8, Tokio, Arrow 54, DataFusion 46, Parquet 54, Arrow Flight / Tonic 0.12, AWS Cedar 4.15) | `host/src/{lib,authz,ffi,wire,replay,catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs`, `policies/authz.cedar` | HTTP/SSE server, authoritative **AWS Cedar 4.15 PDP** (`partial-eval` RBAC + RLS predicate pushdown), `X-Auth-Role` gateway header extraction, per-tab HMAC session IDs, same-origin CSRF/CSWSH guard, `/healthz`, `/metrics`, `/export` (CSV/Parquet, embedded + Flight), per-session serialization + idle eviction (`roc_drop_model`), subscription diffing, optional dev SSE action-replay, HMAC-SHA256 role-bound ticket signing & pre-upgrade verification, schema-agnostic `DataCatalog` (CSV/Parquet + bounded `QueryCache`), Apache DataFusion SQL/Join/KPI engine (`mode=summary`, `JoinSpec`), schema-agnostic `LiveFeed` (`0x02 Upsert`/`0x03 Remove`), and full 4-mode **Arrow Flight gRPC proxy (`FLIGHT_ADDR`)** | Native C-ABI ↔ Roc; gRPC (`arrow-flight`) ↔ external Flight server; Binary WebSocket (`/ws/flight`) + HTTP (`/export`) ↔ Browser |
+| **Arrow Flight Server** | **Rust** (`flight-server`, Tonic 0.12 + Arrow Flight 54 + DataFusion 46 + Parquet 54) | `flight-server/{Cargo.toml,src/main.rs}` | Standalone out-of-process Apache Arrow Flight gRPC server (`do_get`, `list_flights`) backed by DataFusion 46 + Parquet 54 (single-table + multi-table SQL joins + RLS predicates), plus `--convert-parquet` CSV → Zstd Parquet CLI | gRPC (`grpc://FLIGHT_BIND_ADDR`) ↔ `data-explorer` host (`FLIGHT_ADDR`) |
 | **Client Islands** | **JavaScript** (air-gapped vendored ESM in `static/vendor/`, zero CDN, zero bundler) | `static/{index.html,arrow-grid.js,arrow-chart.js,arrow-kpi.js}`, `static/vendor/*` | Three Light-DOM custom-element islands (`<arrow-grid>` AG Grid v33 `infinite` + live CDC overlay; `<arrow-chart>` React 19 + live CDC bars; `<arrow-kpi>` DataFusion VWAP/Notional strip + CSV/Parquet export) isolated via `data-ignore` + `data-ignore-morph` with automatic expired-ticket recovery | SSE (`EventSource`) + `fetch` (`@post`) + Binary WebSocket (`ArrayBuffer`) |
 
 ### System Topology
@@ -41,13 +42,13 @@ flowchart LR
         subgraph RocApp["Roc 0.1.0 Control Plane (Pure Functional)"]
             PF["platform/main.roc (roc_init / roc_update / roc_drop_model)"]
             TEA["app/main.roc (TEA init/update/subscriptions)"]
-            DOM["app/Domain/*.roc (Equity, Account, Trade, Grid)"]
-            QIR["platform/Query.roc + Sub.roc + Wire.roc"]
+            DOM["app/Domain/*.roc (Auth RBAC/RLS, Equity, Account, Trade, VenueAnalytics, Grid)"]
+            QIR["platform/Query.roc (Predicates + InList + JoinSpec) + Sub.roc + Wire.roc"]
         end
     end
 
-    DATAFILES["DATA_DIR/*.csv & *.parquet (equity-000, account-000, trades-10m, ...)"]
-    FLIGHT["Optional External Arrow Flight gRPC Server (FLIGHT_ADDR)"]
+    DATAFILES["DATA_DIR/*.parquet & *.csv (trades-10m.parquet, venues-000, equity-000, account-000)"]
+    FLIGHT["Standalone Arrow Flight gRPC Server (flight-server/ via FLIGHT_ADDR)"]
 
     DS -- "POST /session/:id/action/* (JSON Signals)" --> AX
     AX -- "SSE PatchElements + ExecuteScript(replaceState)" --> DS
@@ -86,11 +87,12 @@ flowchart LR
 
 ### Key Architectural Invariants
 
-1. **Zero Arrow bytes cross into Roc:** Raw columnar `RecordBatch` payloads never traverse the Rust ↔ Roc FFI boundary. Roc operates solely on typed domain metadata (`Equity.State`, `Account.State`, `Trade.State`, opaque `RowId`, opaque `FlightTicket`) and declarative `Query` IR.
-2. **Schema-agnostic Rust host (compile once):** Adding a new `.csv` or `.parquet` dataset—or adding a new synchronized UI island like `<arrow-kpi>`—requires **zero Rust changes and zero Cargo rebuilds**. All dataset-specific ADTs, query predicates, column display configs, chart specs, and KPI specs live purely in Roc.
-3. **Opaque `Box(Model)` + compiler-generated cleanup:** `Model` never gets serialized to JSON between requests; the Rust host holds an opaque `OwnedRocModel(Box(Model))` per session and invokes Roc's compiler-generated `roc_drop_model` on session eviction.
-4. **Pre-upgrade Origin + HMAC authentication:** Same-origin `Origin` checks (`403`) and constant-time HMAC-SHA256 ticket verification (`401`) run in `host/src/flight_ws.rs` **before** `ws.on_upgrade(...)` is called—and in `/export` before reading any dataset—regardless of whether data is served from embedded DataFusion/Parquet or an external Arrow Flight gRPC server.
-5. **Light-DOM island isolation (`data-ignore` + `data-ignore-morph`):** Every interactive client island mounts in Light DOM (no Shadow DOM) so global stylesheets apply directly, while its inner mount `<div>` carries **both** `data-ignore-morph` (protects mounted AG Grid / React / KPI roots from Datastar SSE morphing) and `data-ignore` (short-circuits Datastar's document-wide `MutationObserver` on high-frequency DOM mutations inside the island).
+1. **Zero Arrow bytes cross into Roc:** Raw columnar `RecordBatch` payloads never traverse the Rust ↔ Roc FFI boundary. Roc operates solely on typed domain metadata (`Auth.Role`, `Equity.State`, `Account.State`, `Trade.State`, `VenueAnalytics.State`, opaque `RowId`, opaque `FlightTicket`) and declarative `Query` IR.
+2. **Schema-agnostic Rust host (compile once):** Adding a new `.csv`, `.parquet`, or multi-table joined dataset—or adding a new synchronized UI island like `<arrow-kpi>`—requires **zero Rust changes and zero Cargo rebuilds**. All dataset-specific ADTs, RBAC/RLS policies, query predicates/joins, column display configs, chart specs, and KPI specs live purely in Roc.
+3. **Defense-in-Depth RBAC & Row-Level Security (AWS Cedar 4.15 PDP + Pure-Roc `Auth.roc`):** Authoritative policy enforcement runs in `host/src/authz.rs` using **AWS Cedar (`cedar-policy` 4.15)** partial evaluation (`is_authorized_partial` over `policies/authz.cedar` or `CEDAR_POLICY_FILE`) across actions (`Query`, `Export`, `LiveTape`) and datasets, compiling residual `.cedar` policies once per ticket/request into Arrow/DataFusion filter predicates (failing closed `403 Forbidden` on deny or unknown roles). Pure-Roc `app/Domain/Auth.roc` mirrors role state and RLS badges in the UI and strips only user predicates on `Clear Filters`; an authenticated reverse-proxy `X-Auth-Role` header takes strict precedence over `?role=`.
+4. **Opaque `Box(Model)` + compiler-generated cleanup:** `Model` never gets serialized to JSON between requests; the Rust host holds an opaque `OwnedRocModel(Box(Model))` per session and invokes Roc's compiler-generated `roc_drop_model` on session eviction.
+5. **Pre-upgrade Origin + HMAC authentication:** Same-origin `Origin` checks (`403`) and constant-time HMAC-SHA256 ticket verification (`401`) run in `host/src/flight_ws.rs` **before** `ws.on_upgrade(...)` is called—and in `/export` before reading any dataset—regardless of whether data is served from embedded DataFusion/Parquet or an external Arrow Flight gRPC server.
+6. **Light-DOM island isolation (`data-ignore` + `data-ignore-morph`):** Every interactive client island mounts in Light DOM (no Shadow DOM) so global stylesheets apply directly, while its inner mount `<div>` carries **both** `data-ignore-morph` (protects mounted AG Grid / React / KPI roots from Datastar SSE morphing) and `data-ignore` (short-circuits Datastar's document-wide `MutationObserver` on high-frequency DOM mutations inside the island).
 
 ---
 
@@ -225,78 +227,88 @@ Instead of JSON-escaping large HTML fragments across FFI, every `roc_init` and `
 
 ---
 
-## 5. Boundary 2: Roc Query IR → Rust Arrow Data Plane & Arrow Flight (`platform/Query.roc` ↔ `host/src/{catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs`)
+## 5. Boundary 2: Roc Query IR → Rust Arrow Data Plane & Arrow Flight (`platform/Query.roc` ↔ `host/src/{catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs` + `flight-server/`)
 
-### 5.1 Pure Roc Domain-to-IR Compilation
+### 5.1 Pure Roc Domain-to-IR Compilation, SQL Joins & AWS Cedar 4.15 RBAC / Row-Level Security
 
-Domain modules in `app/Domain/` (`Equity.roc`, `Account.roc`, `Trade.roc`) keep all validation, ADTs, column configs (`col_config_json`), chart specs (`chart_spec`), and KPI specs (`kpi_spec`) pure in Roc, compiling state into `pf.Query` JSON predicates/sort/limit/batchSize.
+Domain modules in `app/Domain/` (`Auth.roc`, `Equity.roc`, `Account.roc`, `Trade.roc`, `VenueAnalytics.roc`) keep all validation, ADTs, UI RBAC/RLS state, multi-table join definitions, column configs (`col_config_json`), chart specs (`chart_spec`), and KPI specs (`kpi_spec`) pure in Roc, compiling state into `pf.Query` JSON (`predicates` including `Eq`/`Contains`/`InList`, optional `join`, `defaultSort`, `gridQuery`, `limit`, `batchSize`):
 
-### 5.2 Pre-Upgrade HMAC-SHA256 Tickets & Security (`host/src/tickets.rs`, `host/src/lib.rs`, `host/src/flight_ws.rs`)
+* **Authoritative AWS Cedar 4.15 PDP (`host/src/authz.rs`, `policies/authz.cedar`) + Pure-Roc `Auth.roc`:**
+  * Externalizable Cedar policies (`CEDAR_POLICY_FILE`, defaulting to `policies/authz.cedar` with embedded fallback) define both **action-level RBAC** (`Action::"Query"`, `Action::"Export"`, `Action::"LiveTape"`) and **row-level security**:
+    * `Role::"admin"`: unrestricted `Query`, `Export`, and `LiveTape` across all datasets.
+    * `Role::"emea_desk"`: `Query` & `Export` with Cedar partial-eval RLS (`voting_rights == true` on Equities, `currency_code IN (EUR, GBP)` on Accounts, `venue IN (NYSE, BATS)` on Trades/Venue Analytics); **`LiveTape` denied (`403 Forbidden`)**.
+    * `Role::"iex_trader"`: Equities unrestricted; Accounts `currency_code == "USD"`; Trades `venue == "IEX"` for `Query` & `LiveTape`; **`Export` denied (`403 Forbidden`) on `trades-10m.csv`**.
+    * Any unknown or tampered role fails closed (`Deny` → `403 Forbidden`).
+  * `CedarAuthorizer::authorize_dataset` runs `Authorizer::is_authorized_partial` with known principal/action/`resource.dataset` and unknown row attributes (`RestrictedExpression::new_unknown`), compiling residual Cedar policies **once per ticket/request** into deduplicated Arrow/DataFusion filter predicates pushed straight into Parquet row-group pruning and vectorized scans.
+  * On boot (`init(flags)`), an authenticated gateway header (`X-Auth-Role`) takes strict precedence over `?role=`. Because RLS is enforced by Cedar inside every role-bound HMAC ticket at mint time AND re-verified pre-upgrade in `/ws/flight` and `/export`, `Clear Filters` resets only user predicates while keeping RLS un-bypassable across `<arrow-grid>`, `<arrow-chart>`, `<arrow-kpi>`, `/export`, and `FLIGHT_ADDR`.
+* **Declarative Multi-Table DataFusion SQL Joins (`Query.inner_join` / `JoinSpec`):** `app/Domain/VenueAnalytics.roc` declares an inner join (`trades-10m.csv` / `.parquet` ⋈ `venues-000.csv` on `venue = venue`) via `Query.encode_filter_with_join`. Neither `host/` nor `flight-server/` hardcodes any schema or table name—both execute the generic `JoinSpec` via DataFusion 46's `DataFrame::join(...)` and drop duplicate right-hand join keys cleanly.
 
-* **Ticket format:** `TicketSigner` mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` (300s TTL), where `json_claims` is:
+### 5.2 Pre-Upgrade HMAC-SHA256 Role-Bound Tickets & Security (`host/src/tickets.rs`, `host/src/authz.rs`, `host/src/lib.rs`, `host/src/flight_ws.rs`)
+
+* **Ticket format:** `TicketSigner::mint_for_role` mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` (300s TTL), binding the principal's normalized Cedar `role`, Cedar-hardened RLS predicates, user filters, and optional multi-table `join` specs:
   ```json
   {
     "session_id": "s_9971b1c4...",
+    "role": "iex_trader",
     "dataset": "trades-10m.csv",
-    "filter": "{\"predicates\":[{\"col\":\"side\",\"op\":\"eq\",\"val\":\"BUY\"}],\"defaultSort\":[],\"gridQuery\":{}}",
+    "filter": "{\"predicates\":[{\"col\":\"venue\",\"op\":\"eq\",\"val\":\"IEX\"}],\"join\":{\"rightDataset\":\"venues-000.csv\",\"leftKey\":\"venue\",\"rightKey\":\"venue\",\"joinType\":\"inner\"},\"defaultSort\":[],\"gridQuery\":{}}",
     "exp_unix": 1796260687
   }
   ```
-* **Pre-upgrade enforcement:** `ws_flight_handler` verifies the `Origin` header (`403 Forbidden` on cross-origin unless `ALLOWED_ORIGIN` matches) and HMAC signature + expiry in constant time (`401 Unauthorized` on failure) **before** calling `ws.on_upgrade(...)`. `GET /export` enforces the exact same ticket check before exporting CSV or Parquet bytes.
-* **Production secret guard & observability:** Setting `APP_ENV=production` refuses startup with the default `"dev-only-secret"`. `GET /healthz` and `GET /metrics` expose active sessions, cached datasets, `QueryCache` hit/miss counters, active live subscribers, and query engine mode.
+* **Pre-upgrade enforcement:** `ws_flight_handler` verifies the `Origin` header (`403 Forbidden`), constant-time HMAC signature + expiry (`401 Unauthorized`), and Cedar `Query` / `LiveTape` policy + RLS predicate injection (`403 Forbidden` on deny) **before** calling `ws.on_upgrade(...)`. `GET /export` enforces the exact same HMAC + Cedar `Action::"Export"` check before exporting CSV or Parquet bytes (embedded or over Arrow Flight).
+* **Production secret guard & observability:** Setting `APP_ENV=production` refuses startup with the default `"dev-only-secret"`. `GET /healthz` and `GET /metrics` expose active sessions, cached datasets, `QueryCache` hit/miss counters, active live subscribers, query engine mode, and Cedar PDP telemetry (`authz_engine: "cedar-4.15"`, `cedar_policies`, `cedar_source`).
 
-### 5.3 Embedded Data Plane: `DataCatalog`, Apache DataFusion 46, Parquet 54 & `LiveFeed`
+### 5.3 Embedded Data Plane: `DataCatalog`, Apache DataFusion 46, Out-of-Core Parquet 54 & `LiveFeed`
 
 When `FLIGHT_ADDR` is unset, `DataCatalog` + `DataFusionEngine` + `LiveFeed` execute verified ticket claims locally against any safe `.csv` or `.parquet` basename in `DATA_DIR`:
 
-* **Parquet + CSV auto-discovery & chunked caching:** Reads `.parquet` files directly (and automatically prefers a companion `<stem>.parquet` when present next to `<stem>.csv`) or streams CSVs into cached **65,536-row** Arrow `RecordBatch`es with per-file `load_locks` cold-load deduplication.
+* **Out-of-core Parquet conversion & auto-discovery:** `mise run convert-parquet` (via `flight-server --convert-parquet`) converts `trades-10m.csv` (**319.08 MB**, 10M rows) into Zstd-compressed **`trades-10m.parquet` (15.88 MB — 20.1× smaller)** in **`1.49 s`**. Both `DataCatalog` and `DataFusionEngine` automatically prefer `<stem>.parquet` when present alongside `<stem>.csv` and disable DataFusion 46's `execution.parquet.schema_force_view_types` (`false`) so Parquet string columns emit standard `DataType::Utf8` (full compatibility with `apache-arrow@18` JS, which does not decode IPC Type ID 24 `Utf8View`).
 * **Shared ticket-keyed `QueryCache`:** Bounded 32-entry / 60s TTL cache keyed by `(dataset, filter_json)` storing `Arc<PagedQuery>`, tracked via `/metrics` so repeated queries or multiple islands hit in **`<1 ms`**.
-* **Apache DataFusion 46 Engine (`host/src/datafusion_engine.rs`):** Registers out-of-core Parquet tables via `register_parquet` (predicate pushdown, row-group pruning, column projection) or zero-copy cached `MemTable`s. Compiles Roc `Query` IR + compound AG Grid `AND`/`OR`/`inRange` filters into type-safe DataFusion `Expr` trees (zero SQL string interpolation). Powers `mode=summary` (`<arrow-kpi>`: `row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), full `QUERY_ENGINE=datafusion` paging, and `FLIGHT_ADDR` summary parity.
-* **Schema-agnostic `LiveFeed` CDC (`host/src/live_feed.rs`):** Samples 512 evenly strided rows across any dataset's full range and broadcasts realistic `[0x02 Upsert]` and `[0x03 Remove]` Arrow `RecordBatch` deltas (~400 ms) **only while at least one subscriber is connected** (`0` background tasks when idle). Every tick is filtered through the exact verified ticket predicates before reaching `<arrow-grid>` or `<arrow-chart>`.
-* **Ticket-authenticated CSV & Zstd Parquet export (`GET /export?ticket=...&format=csv|parquet`):** Streams the exact authorized filtered/sorted slice (up to 500,000 rows) as CSV or Zstd-compressed Apache Parquet.
+* **Apache DataFusion 46 Engine (`host/src/datafusion_engine.rs`):** Registers out-of-core Parquet tables via `register_parquet` (predicate pushdown, row-group pruning, column projection) or zero-copy cached `MemTable`s. Compiles Roc `Query` IR (`Eq`, `Contains`, `InList`), `JoinSpec` multi-table joins (`trades-10m ⋈ venues-000`), and compound AG Grid `AND`/`OR`/`inRange` filters into type-safe DataFusion `Expr` trees (zero SQL string interpolation). Powers `mode=summary` (`<arrow-kpi>`: `row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), joined queries (`paged`/`aggregate`/`summary`/`/export`), full `QUERY_ENGINE=datafusion` paging, and `FLIGHT_ADDR` parity.
+* **Schema-agnostic `LiveFeed` CDC (`host/src/live_feed.rs`):** Samples 512 evenly strided rows across any dataset's full range and broadcasts realistic `[0x02 Upsert]` and `[0x03 Remove]` Arrow `RecordBatch` deltas (~400 ms) **only while at least one subscriber is connected** (`0` background tasks when idle). Every tick is filtered through the exact verified ticket predicates (including RLS!) before reaching `<arrow-grid>` or `<arrow-chart>`.
+* **Ticket-authenticated CSV & Zstd Parquet export (`GET /export?ticket=...&format=csv|parquet`):** Streams the exact authorized filtered/joined/RLS-enforced slice (up to 500,000 rows) as CSV or Zstd-compressed Apache Parquet—working identically against embedded DataCatalog, DataFusion joins, and `FLIGHT_ADDR`.
 * **Pre-sorted `O(1)` sorts, parallel Top-K & parallel group-by:** Retains `detect_sorted_asc_columns` (`<0.1 ms`), parallel `std::thread::scope` key-packed Top-K (`select_nth_unstable`), low-cardinality `Utf8` bucket counting sort (`13–29 ms`), and parallel group-by aggregation (`11 ms` across 10M rows).
 
-### 5.4 External Apache Arrow Flight gRPC Capability (`FLIGHT_ADDR`)
+### 5.4 Standalone Apache Arrow Flight gRPC Server (`flight-server/`) & Full Mode Parity (`FLIGHT_ADDR`)
 
-Because the Rust host decouples authorization and transport from storage, **pointing `FLIGHT_ADDR` (e.g., `FLIGHT_ADDR=http://127.0.0.1:8815`) to any external Apache Arrow Flight gRPC server requires zero changes to Roc (`app/`, `platform/`) or the browser islands (`static/`)**.
+Because the Rust host decouples authorization and transport from storage, **pointing `FLIGHT_ADDR` (e.g., `FLIGHT_ADDR=http://127.0.0.1:8815`) to our standalone `flight-server` binary—or any external Apache Arrow Flight gRPC server—requires zero changes to Roc (`app/`, `platform/`) or the browser islands (`static/`)**.
 
 ```mermaid
 flowchart LR
-    B["Browser Islands (arrow-grid / arrow-kpi / streaming client)"]
-    WS["Axum /ws/flight (Origin Guard + Pre-Upgrade HMAC Verify)"]
+    B["Browser Islands (arrow-grid / arrow-chart / arrow-kpi) + /export"]
+    WS["Axum /ws/flight & /export (Origin Guard + Pre-Upgrade HMAC Verify)"]
     FC["arrow_flight::FlightClient::do_get (Tonic gRPC Channel)"]
-    EXT["External Arrow Flight Server (DuckDB / DataFusion / Ballista / Python pyarrow.flight)"]
-    DFB["DataFusionEngine::summarize_batches & PagedQuery::from_batches"]
+    EXT["Standalone flight-server/ (Tonic + Arrow Flight 54 + DataFusion 46 + Parquet 54)"]
+    DFB["Host Adapters: PagedQuery / DataFusion summarize & aggregate / CSV+Parquet Export"]
 
-    B -- "WS /ws/flight?ticket=HMAC_T&mode=paged|summary|stream" --> WS
-    WS -- "1. Verify HMAC & TTL pre-upgrade" --> WS
+    B -- "WS /ws/flight?ticket=HMAC_T&mode=paged|aggregate|summary|stream" --> WS
+    B -- "GET /export?ticket=HMAC_T&format=csv|parquet" --> WS
+    WS -- "1. Verify HMAC & TTL pre-upgrade (with Roc RLS + JoinSpec inside claims)" --> WS
     WS -- "2. Forward raw verified JSON claims as Flight Ticket" --> FC
     FC -- "3. gRPC DoGet(Ticket)" --> EXT
-    EXT -- "4. Stream Arrow FlightData RecordBatches" --> FC
+    EXT -- "4. Out-of-core Parquet / SQL Join RecordBatches (incl. empty-schema 0-row batch)" --> FC
     FC -- "mode=stream: zero-copy IPC + grid_op metadata" --> B
-    FC -- "mode=paged / mode=summary" --> DFB
-    DFB -- "500-row 0x04 pages or 1-row DataFusion VWAP/KPI batch" --> B
+    FC -- "mode=paged / aggregate / summary / /export" --> DFB
+    DFB -- "500-row 0x04 pages, grouped bars, 1-row VWAP/KPI batch, or CSV/Parquet download" --> B
 ```
 
-#### How the Arrow Flight Bridge Works (`host/src/lib.rs`, `host/src/flight_ws.rs`)
+#### How the Arrow Flight Server & Bridge Work (`flight-server/src/main.rs`, `host/src/{lib,flight_ws}.rs`)
 
-1. **Startup Connection (`host/src/lib.rs`):** When `FLIGHT_ADDR` is non-empty, Axum opens a multiplexed `tonic::transport::Channel` at startup and stores it in `AppState.flight_channel`.
-2. **Zero-Trust Ticket Forwarding:** The browser **never** talks directly to the Flight server and cannot forge a `Ticket`. `ws_flight_handler` verifies the HMAC-SHA256 signature and `exp_unix` TTL first, extracts the verified raw `json_claims` bytes (`{ session_id, dataset, filter, exp_unix }`), and passes them as `arrow_flight::Ticket::new(raw_ticket_bytes)` into `FlightClient::do_get(...)`.
-3. **Multi-Mode Bridging (`bridge_flight_to_ws` in `host/src/flight_ws.rs`):**
-   * **`mode=stream` *(zero-copy streaming)*:** Streams each incoming Flight `RecordBatch` directly over WebSocket using schema-once Arrow IPC (`0x00 Schema` sent once on the first batch, then one binary frame per batch). Honors optional Arrow schema metadata key `grid_op`:
-     * `"add"` → `0x01 Add`
-     * `"remove"` → `0x03 Remove`
-     * `"upsert"` *(or omitted)* → `0x02 Upsert`
-   * **`mode=paged` *(AG Grid `infinite` parity)*:** Collects the Flight `do_get` stream into `PagedQuery::from_batches(schema, batches)`, sends `[0x00 Schema]` + `{"type":"ready","totalRows":N,"queryMs":...}`, and serves random-access `{reqId, start, end}` viewport blocks (`0x04 Page`) cleanly to `<arrow-grid>`.
-   * **`mode=summary` *(DataFusion `<arrow-kpi>` parity)*:** Collects the Flight `do_get` stream and evaluates `DataFusionEngine::summarize_batches` (`row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), streaming the 1-row summary batch to `<arrow-kpi>` (`engine: "flight+datafusion"`).
-   * **Note on `mode=aggregate` over `FLIGHT_ADDR`:** Currently `bridge_flight_to_ws` routes `paged`, `summary`, and `stream` explicitly; extending it to `mode=aggregate` (either via local group-by over Flight batches or by forwarding `group_by`/`value_col` inside Flight SQL / ticket claims) is a drop-in arm in `bridge_flight_to_ws`.
+1. **Standalone Flight Server (`flight-server/`):** Ships as a dedicated Rust crate (`mise run flight-server`, listening on `FLIGHT_BIND_ADDR`, default `127.0.0.1:8815`). Implements `FlightService::list_flights` and `FlightService::do_get`, executing every verified `FlightTicketClaims` payload (single-table scans, RLS `Eq`/`Contains`/`InList` predicates, multi-table `JoinSpec` SQL joins, sorting, and limits) via Apache DataFusion 46 + Parquet 54 (`schema_force_view_types = false`). When a filtered query matches 0 rows, `do_get` emits a schema-carrying empty `RecordBatch` so downstream clients always receive valid Arrow schema + `0` rows without hanging.
+2. **Startup Connection & Zero-Trust Forwarding (`host/src/lib.rs`):** When `FLIGHT_ADDR` is non-empty, Axum opens a multiplexed `tonic::transport::Channel` at startup. The browser **never** talks directly to the Flight server and cannot forge a `Ticket`; `ws_flight_handler` and `export_filtered` verify the HMAC-SHA256 signature and `exp_unix` TTL first, then forward the raw verified `json_claims` bytes as `arrow_flight::Ticket`.
+3. **Full 4-Mode Bridging + `/export` Parity (`bridge_flight_to_ws` in `host/src/flight_ws.rs`, `export_filtered` in `host/src/lib.rs`):**
+   * **`mode=stream` *(zero-copy streaming)*:** Streams each incoming Flight `RecordBatch` directly over WebSocket using schema-once Arrow IPC (`0x00 Schema` sent once on the first batch, then one binary frame per batch). Honors optional Arrow schema metadata key `grid_op` (`"add"` → `0x01`, `"remove"` → `0x03`, `"upsert"` / default → `0x02`).
+   * **`mode=paged` *(AG Grid `infinite` parity)*:** Collects the Flight `do_get` stream into `PagedQuery::from_batches`, sends `[0x00 Schema]` + `{"type":"ready","totalRows":N,"queryMs":...}` (including clean 0-row settlement), and serves random-access `{reqId, start, end}` viewport blocks (`0x04 Page`) to `<arrow-grid>`.
+   * **`mode=aggregate` *(React 19 `<arrow-chart>` parity)*:** Collects the Flight `do_get` stream and evaluates `DataFusionEngine::aggregate_batches(group_by, value_col)`, streaming `(group, count, total)` batches cleanly to `<arrow-chart>` (including clean 0-row empty charts).
+   * **`mode=summary` *(DataFusion `<arrow-kpi>` parity)*:** Collects the Flight `do_get` stream and evaluates `DataFusionEngine::summarize_batches` (`row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), streaming the 1-row summary batch to `<arrow-kpi>` (`engine: "Arrow Flight · DataFusion"`).
+   * **`GET /export?ticket=...&format=csv|parquet`:** Streams Flight `do_get` batches directly into CSV or Zstd Parquet downloads so exported files stay 100% consistent with RLS and joined views.
 
-#### Contract for Implementing a Compatible External Flight Server
+#### Contract for Plugging In Any External Flight Server
 
-Any external Arrow Flight server (Rust `arrow-flight`, Python `pyarrow.flight`, DuckDB/DataFusion Flight service) plugs directly into `roc-axum-arrow` by implementing `DoGet(Ticket)`:
+Any external Arrow Flight server (our `flight-server/`, DuckDB, Ballista, Python `pyarrow.flight`, or a cloud warehouse Flight endpoint) plugs directly into `roc-axum-arrow` by implementing `DoGet(Ticket)`:
 1. Parse `ticket.ticket` as UTF-8 JSON matching `FlightTicketClaims` (`session_id`, `dataset`, `filter`, `exp_unix`).
-2. Parse `filter` JSON (`predicates`, `defaultSort`, `gridQuery.{sort,filter}`, `limit`, `batchSize`) and execute against the backing warehouse/engine.
-3. Stream Arrow `RecordBatch`es back over gRPC (optionally tagging schema metadata `"grid_op": "add" | "upsert" | "remove"` for streaming CDC).
+2. Parse `filter` JSON (`predicates`, optional `join`, `defaultSort`, `gridQuery.{sort,filter}`, `limit`, `batchSize`) and execute against the backing warehouse/engine.
+3. Stream Arrow `RecordBatch`es (standard `Utf8` strings; emit an empty schema-bearing batch on 0 matches; optionally tag schema metadata `"grid_op": "add" | "upsert" | "remove"` for streaming CDC).
 
 ---
 
@@ -329,11 +341,13 @@ All client libraries (`datastar.js`, `ag-grid-community.mjs`, `ag-grid.css`, `ag
 
 ---
 
-## 7. Developer Workflow & Build Architecture (`mise.toml`)
+## 7. Developer Workflow, Containerization & CI (`mise.toml`, `Dockerfile`, `.github/workflows/ci.yml`)
 
 * **Bootstrapping:** `mise.toml` pins `"github:roc-lang/roc" = "0.1.0"` and `rust = "stable"`.
-* **Compile Rust once, iterate in Roc (~2–3s):** `mise run host-build` caches `libhost.a` via `sources`/`outputs` (`platform/targets/.host-built`), so `mise run build` and `mise run run` skip Cargo automatically when `host/` is unchanged. `mise run dev` runs with `DEV_REPLAY_FILE=.dev-replay.jsonl` and never invokes Cargo; `mise run test` executes all **48 Roc unit tests** (~3 ms) and **23 Rust host tests** (~1.2 s).
-* **Adding a new CSV or Parquet dataset (pure Roc):** Drop `<name>.csv` or `<name>.parquet` into `DATA_DIR`, create `app/Domain/<Name>.roc` (ADTs, `to_predicates`, `col_config_json`, `chart_spec`, `kpi_spec`), add a variant to `ActiveView` in `app/main.roc`, and run `mise run dev`.
+* **Compile Rust once, iterate in Roc (~2–3s):** `mise run host-build` caches `libhost.a` via `sources`/`outputs` (`platform/targets/.host-built`), so `mise run build` and `mise run run` skip Cargo automatically when `host/` is unchanged. `mise run dev` runs with `DEV_REPLAY_FILE=.dev-replay.jsonl` and never invokes Cargo; `mise run convert-parquet` converts `trades-10m.csv` → Zstd `trades-10m.parquet`; `mise run flight-server` launches the standalone Arrow Flight gRPC server.
+* **Testing & Automated E2E:** `mise run test` executes all **63 Roc unit tests** (~11 ms), **25 Rust host tests** (incl. AWS Cedar partial-eval RBAC & RLS compilation, ~1.2 s), and **1 Arrow Flight gRPC integration test** (~0.05 s). `tests/e2e/smoke.spec.mjs` runs automated Playwright browser verification (zero-CDN air-gapped check, 3-island sync, `Clear Filters`, un-clearable `EMEA Desk` RLS, `/healthz`, `/metrics`).
+* **Production Container & GitHub Actions CI:** Multi-stage non-root `Dockerfile` ships both `data-explorer` and `flight-server` on `debian:bookworm-slim` with a built-in `/healthz` `HEALTHCHECK`. `.github/workflows/ci.yml` builds and tests every push/PR across unit tests, release builds, and Playwright E2E against **both** embedded DataFusion mode and external Arrow Flight gRPC mode (`FLIGHT_ADDR`).
+* **Adding a new CSV, Parquet, or Joined dataset (pure Roc):** Drop `<name>.csv` or `<name>.parquet` into `DATA_DIR`, create `app/Domain/<Name>.roc` (ADTs, RLS rules in `Auth.roc`, `to_predicates`, optional `JoinSpec`, `col_config_json`, `chart_spec`, `kpi_spec`), add a variant to `ActiveView` in `app/main.roc`, and run `mise run dev`.
 
 ---
 
@@ -344,11 +358,14 @@ All client libraries (`datastar.js`, `ag-grid-community.mjs`, `ag-grid.css`, `ag
 | **Control Plane throughput** (64 workers, 3,840 POSTs → FFI → HMAC → SSE) | **`15,867 RPS`** (`p50=3.94 ms`, `p99=5.65 ms`, `0` errors) |
 | **Same-session concurrent actions** (per-session mutex) | **`0/10` lost updates** |
 | **Pre-upgrade invalid ticket flood & Origin CSRF guard** | **`300/300` HTTP `401`** before WS upgrade; **`403`** on cross-origin `POST`/WS; **`401`** on tampered `/export` |
+| **AWS Cedar 4.15 PDP + Pure-Roc RBAC/RLS & `X-Auth-Role`** | `X-Auth-Role` strictly overrides `?role=`; Cedar partial-eval compiles residual `.cedar` RLS once per query/ticket; enforces action-level RBAC (`403` on `EMEA Desk` `LiveTape` & `IEX Trader` `trades-10m` `Export`); RLS persists across `Clear Filters`, all 3 islands, Arrow Flight gRPC, and `/export` |
+| **10M-row CSV → Zstd Parquet conversion (`mise run convert-parquet`)** | **`319.08 MB` → `15.88 MB` (20.1× smaller)** in **`1.49 s`** |
 | **10M-row CSV cold load** (16-way thundering herd, deduplicated single parse) | **`0.77 s`**, `501 MB` cached columnar RSS |
 | **Concurrent zero-copy Arrow streaming** (16 × 250k = 4.0M rows in 16k chunks) | **`85.5M rows/s`** (`3.96 GB/s` wire+decode) |
 | **Concurrent 10M-row filtered scans** (16 × 10M = 160M rows scanned) | **`2.87B rows scanned/s`** (`56 ms` wall) |
 | **`250k` & `10M` parallel sorts (`mode=paged`) + `QueryCache`** | `trade_id DESC`: **`0.02–0.05 ms`**; `Symbol`: **`12–29 ms`**; `Price`: **`29–50 ms`** (`250k`) / **`90–177 ms`** (`10M`); cached slice hit: **`<1 ms`** |
 | **10M-row React chart group-by (`mode=aggregate`)** | **`11 ms`** (all 10M rows), **`4 ms`** (`BUY + IEX` = 1.25M rows); **`0 ms`** (skipped via subscription diffing on pure unlimited sorts) |
 | **Apache DataFusion 46 KPI / VWAP / Notional (`mode=summary`)** | Equities (`255` rows): **`2–7 ms`**; Trades `BUY + IEX` (`1.25M` rows): **`651 ms`** (`VWAP: $238.50`, `Notional: $76.02B`) |
+| **Standalone Arrow Flight gRPC + DataFusion SQL Join (`trades-10m.parquet ⋈ venues-000.csv`)** | Grid `paged`: **`14–35 ms`**, KPI `summary`: **`35–61 ms`**, Chart `aggregate`: **`56–73 ms`** over `FLIGHT_ADDR`; `data-explorer` host peak RSS: **`27.0 MB`** |
 | **Live CDC Tape (`0x02 Upsert` / `0x03 Remove`) + Air-Gapped Offline UI** | Filtered `BUY \| IEX` live ticks streamed to both AG Grid & React 19; **`0` external CDN requests**, **`0` console errors**, **`0` idle live tasks** |
-| **Memory correctness (`macOS leaks`)** | **`0 leaks for 0 total leaked bytes`** across opaque `Box(Model)` evictions (`roc_drop_model`), binary `Wire` FFI, DataFusion 10M-row VWAP, Live CDC, and CSV/Parquet exports |
+| **Memory correctness (`macOS leaks`)** | **`0 leaks for 0 total leaked bytes`** across opaque `Box(Model)` evictions (`roc_drop_model`), binary `Wire` FFI, Arrow Flight gRPC joins, DataFusion 10M-row VWAP, Live CDC, and CSV/Parquet exports |

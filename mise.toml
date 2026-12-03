@@ -12,7 +12,7 @@ run = "cargo check --manifest-path host/Cargo.toml"
 
 [tasks.host-build]
 description = "Build the generic Rust Axum host staticlib (cached via sources/outputs when host/ is unchanged)"
-sources = ["host/Cargo.toml", "host/Cargo.lock", "host/src/**/*.rs"]
+sources = ["host/Cargo.toml", "host/Cargo.lock", "host/src/**/*.rs", "policies/**/*.cedar"]
 outputs = ["platform/targets/.host-built"]
 run = """
 set -euo pipefail
@@ -55,9 +55,21 @@ run = "DEV_REPLAY_FILE=.dev-replay.jsonl roc run app/main.roc"
 description = "Run Rust and Roc type checks"
 depends = ["host-check", "roc-check"]
 
+[tasks.flight-test]
+description = "Run standalone Arrow Flight gRPC server unit tests"
+run = "cargo test --manifest-path flight-server/Cargo.toml"
+
+[tasks.flight-server]
+description = "Run standalone Apache DataFusion Arrow Flight gRPC server on 127.0.0.1:8815"
+run = "cargo run --release --manifest-path flight-server/Cargo.toml"
+
+[tasks.convert-parquet]
+description = "Convert trades-10m.csv to Zstd-compressed trades-10m.parquet for out-of-core DataFusion pushdown"
+run = "cargo run --release --manifest-path flight-server/Cargo.toml -- --convert-parquet trades-10m.csv trades-10m.parquet"
+
 [tasks.test]
-description = "Run Rust host tests and Roc unit tests"
-depends = ["host-test", "roc-test"]
+description = "Run Rust host tests, Arrow Flight server tests, and Roc unit tests"
+depends = ["host-test", "flight-test", "roc-test"]
 
 [tasks.build]
 description = "Ensure host staticlib is up-to-date, then compile the Roc executable"
