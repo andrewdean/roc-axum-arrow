@@ -139,6 +139,7 @@
         <button type="button" id="btn-explain-sql">Explain SQL</button>
         <button type="button" id="btn-datasets">GET /api/datasets</button>
         <button type="button" id="btn-cedar-check">Simulate Cedar</button>
+        <button type="button" id="btn-cedar-matrix">Cedar Matrix</button>
         <button type="button" id="btn-version">GET /api/version</button>
       </div>
       <textarea id="try-sql" aria-label="Read-only SQL query">SELECT venue, venue_name, region FROM venues ORDER BY venue</textarea>
@@ -249,6 +250,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ role: roleEl.value, action: 'Query', dataset: 'account-000.csv' }),
       });
+    });
+    document.getElementById('btn-cedar-matrix').addEventListener('click', () => {
+      runRequest('/api/cedar/matrix?role=admin');
     });
     document.getElementById('btn-version').addEventListener('click', () => {
       runRequest('/api/version');

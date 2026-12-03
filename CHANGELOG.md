@@ -2,6 +2,11 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.7.0] — Admin Live Cedar Compliance Matrix (`GET /api/cedar/matrix`) & Native `flight-server --health-check` gRPC Probe
+- **Admin Live Cedar Governance Matrix (`GET /api/cedar/matrix`)**: Evaluates the live active Cedar policy set across all dynamically discovered `DATA_DIR` datasets × roles (`admin`, `emea_desk`, `iex_trader`), returning machine-verifiable RBAC capabilities, compiled RLS predicates, and CLS hidden columns (gated by `Action::"ViewAudit"`, `403` for non-admin). Added `Cedar Matrix` button in `/docs`.
+- **Native Arrow Flight gRPC Health Probe (`flight-server --health-check` & `--version`)**: Added a zero-dependency native gRPC `ListFlights` readiness/healthcheck CLI flag to `flight-server` for container and Kubernetes probes.
+- Bumped OpenAPI (`ETag: "openapi-2.7.0"`), `/api/version`, and Kubernetes tags to **`2.7.0`**.
+
 ## [v2.6.0] — Full Prometheus RED + WebSocket Saturation Telemetry, `POST /api/query?explain=true` & Enhanced `/docs`
 - **Complete Prometheus RED & Saturation Metrics (`host/src/security.rs`, `host/src/flight_ws.rs`, `host/src/lib.rs`)**: Added lock-free `roc_arrow_http_requests_total{status_class="2xx|3xx|4xx|5xx"}` counters and an RAII-tracked `roc_arrow_active_ws_connections` gauge (plus `http_metrics` JSON snapshot on `/metrics`).
 - **REST SQL Explain Mode (`POST /api/query?explain=true`)**: Allows REST clients and CI pipelines to inspect Cedar-scoped DataFusion logical & physical query plans directly via `?explain=true`.

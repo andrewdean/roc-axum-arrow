@@ -412,6 +412,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
         .route("/api/cedar/policies", get(api_cedar_policies))
+        .route("/api/cedar/matrix", get(api_cedar_matrix))
         .route("/api/cedar/check", post(api_cedar_check))
         .route("/api/cedar/validate", post(api_cedar_validate))
         .route("/api/cedar/reload", post(api_cedar_reload))
@@ -686,7 +687,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.6.0",
+            "version": "2.7.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -700,6 +701,7 @@ fn build_openapi_spec() -> serde_json::Value {
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }, { "name": "explain", "in": "query", "schema": { "type": "boolean", "default": false } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } } },
+            "/api/cedar/matrix": { "get": { "summary": "Admin-only live RBAC x RLS x CLS compliance matrix across all discovered DATA_DIR datasets (Action::ViewAudit)", "responses": { "200": { "description": "Full role x dataset governance matrix" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/validate": { "post": { "summary": "Admin-only AWS Cedar policy syntax validator & role permissions preview matrix (Action::ViewAudit)", "responses": { "200": { "description": "Candidate policy valid + preview matrix" }, "400": { "description": "Syntax error in candidate Cedar policy" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/reload": { "post": { "summary": "Admin-only immediate AWS Cedar policy file reload & SSE capability fanout (Action::ViewAudit)", "responses": { "200": { "description": "Reload outcome and active policy count" }, "403": { "description": "Denied by Cedar" } } } },
@@ -715,7 +717,7 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-const OPENAPI_ETAG: &str = "\"openapi-2.6.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.7.0\"";
 
 async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
     if headers
@@ -747,7 +749,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.6.0",
+        "version": "2.7.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -1544,42 +1546,16 @@ async fn api_cedar_validate(
         }
     };
 
-    let roles = ["admin", "emea_desk", "iex_trader"];
-    let datasets = [
+    let datasets: Vec<String> = [
         "equity-000.csv",
         "account-000.csv",
         "trades-10m.csv",
         "venues-000.csv",
-    ];
-    let mut preview = Vec::with_capacity(roles.len() * datasets.len());
-    for role in roles {
-        for ds in datasets {
-            let caps = candidate.capabilities_for_principal(role, role, ds);
-            let denied_cols = candidate
-                .denied_columns_partial(role, role, ds)
-                .unwrap_or_default();
-            let rls_count = match candidate.authorize_principal(
-                role,
-                role,
-                AuthzAction::Query,
-                ds,
-                false,
-            ) {
-                crate::authz::AuthzDecision::AllowWithRls(preds) => preds.len(),
-                _ => 0,
-            };
-            preview.push(serde_json::json!({
-                "role": role,
-                "dataset": ds,
-                "can_query": caps.can_query,
-                "can_export": caps.can_export,
-                "can_live_tape": caps.can_live_tape,
-                "can_sql_query": caps.can_sql_query,
-                "rls_predicate_count": rls_count,
-                "denied_columns": denied_cols,
-            }));
-        }
-    }
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let preview = build_cedar_matrix(&candidate, &datasets);
 
     Ok(Json(serde_json::json!({
         "valid": true,
@@ -1587,6 +1563,77 @@ async fn api_cedar_validate(
         "preview": preview,
     }))
     .into_response())
+}
+
+fn build_cedar_matrix(authz: &CedarAuthorizer, datasets: &[String]) -> Vec<serde_json::Value> {
+    let roles = ["admin", "emea_desk", "iex_trader"];
+    let mut matrix = Vec::with_capacity(roles.len() * datasets.len());
+    for role in roles {
+        for ds in datasets {
+            let caps = authz.capabilities_for_principal(role, role, ds);
+            let denied_cols = authz
+                .denied_columns_partial(role, role, ds)
+                .unwrap_or_default();
+            let rls_predicates = match authz.authorize_principal(
+                role,
+                role,
+                AuthzAction::Query,
+                ds,
+                false,
+            ) {
+                crate::authz::AuthzDecision::AllowWithRls(preds) => preds,
+                _ => Vec::new(),
+            };
+            matrix.push(serde_json::json!({
+                "role": role,
+                "dataset": ds,
+                "can_query": caps.can_query,
+                "can_export": caps.can_export,
+                "can_live_tape": caps.can_live_tape,
+                "can_sql_query": caps.can_sql_query,
+                "rls_predicate_count": rls_predicates.len(),
+                "rls_predicates": rls_predicates,
+                "denied_columns": denied_cols,
+            }));
+        }
+    }
+    matrix
+}
+
+/// Admin-only live RBAC × RLS × CLS governance matrix across all discovered `DATA_DIR` datasets
+/// (`GET /api/cedar/matrix`, gated by `Action::"ViewAudit"`).
+async fn api_cedar_matrix(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query_str = raw_query.unwrap_or_default();
+    let caller = app.authn.authenticate(&headers, &query_str).await?;
+    let gate = app.authz.authorize_principal(
+        &caller.subject,
+        &caller.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let datasets: Vec<String> = app
+        .catalog
+        .sql_logical_tables()
+        .into_iter()
+        .map(|(_, ds)| ds)
+        .collect();
+    let matrix = build_cedar_matrix(&app.authz, &datasets);
+    Ok(Json(serde_json::json!({
+        "source": app.authz.source_label(),
+        "policy_count": app.authz.policy_count(),
+        "reload_count": app.authz.reload_count(),
+        "roles": ["admin", "emea_desk", "iex_trader"],
+        "datasets": datasets,
+        "matrix": matrix,
+    })))
 }
 
 /// Admin-only read-only inspection of the active AWS Cedar policy set (`GET /api/cedar/policies`).
@@ -2497,7 +2544,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.6.0");
+        assert_eq!(spec["info"]["version"], "2.7.0");
         assert!(spec["paths"]["/docs"].is_object());
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());
@@ -2505,6 +2552,7 @@ mod tests {
         assert!(spec["paths"]["/api/schema"].is_object());
         assert!(spec["paths"]["/api/query"].is_object());
         assert!(spec["paths"]["/api/cedar/policies"].is_object());
+        assert!(spec["paths"]["/api/cedar/matrix"].is_object());
         assert!(spec["paths"]["/api/cedar/validate"].is_object());
         assert!(spec["paths"]["/api/cedar/reload"].is_object());
         assert!(spec["paths"]["/audit/recent"].is_object());

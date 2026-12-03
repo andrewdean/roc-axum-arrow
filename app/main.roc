@@ -1137,9 +1137,8 @@ view_header_node = |model| {
                 Html.div([Html.class("ops-popover-label")], [Html.text("REST SQL & Cedar Admin Endpoints")]),
                 Html.div([Html.class("ops-code-list")], [
                     Html.code([], [Html.text("POST /api/query?format=json|ndjson|csv|parquet|arrow")]),
-                    Html.code([], [Html.text("GET  /api/cedar/policies   · POST /api/cedar/reload")]),
-                    Html.code([], [Html.text("POST /api/cedar/check      · POST /api/cedar/validate")]),
-                    Html.code([], [Html.text("GET  /audit/recent?limit=100")]),
+                    Html.code([], [Html.text("GET  /api/cedar/{policies,matrix} · POST /api/cedar/reload")]),
+                    Html.code([], [Html.text("POST /api/cedar/{check,validate}  · GET /audit/recent")]),
                 ]),
             ]),
             Html.div([Html.class("ops-popover-foot")], [

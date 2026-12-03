@@ -1647,6 +1647,36 @@ fn compile_ag_grid_filter(schema: &Schema, col_name: &str, spec: &serde_json::Va
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("roc-arrow-flight-server 2.7.0");
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--health-check") {
+        let target = args
+            .get(2)
+            .cloned()
+            .or_else(|| std::env::var("FLIGHT_ADDR").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:8815".into());
+        let ep = tonic::transport::Endpoint::from_shared(target.clone())
+            .context("invalid --health-check endpoint URL")?
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(3));
+        let ch = ep
+            .connect()
+            .await
+            .with_context(|| format!("failed to connect to Arrow Flight server at {target}"))?;
+        let mut client = arrow_flight::FlightClient::new(ch);
+        let mut stream = client
+            .list_flights(Vec::<u8>::new())
+            .await
+            .context("Arrow Flight ListFlights probe failed")?;
+        let mut count = 0usize;
+        while stream.try_next().await?.is_some() {
+            count += 1;
+        }
+        println!("ok ({count} flights)");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--convert-parquet") {
         let input = args
             .get(2)

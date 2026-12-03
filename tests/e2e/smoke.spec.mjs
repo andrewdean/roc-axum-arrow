@@ -343,6 +343,16 @@ async function run() {
   const relEmea = await page.request.post(`${BASE_URL}/api/cedar/reload?role=emea_desk`);
   assert.equal(relEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/reload');
 
+  // Admin-only live RBAC x RLS x CLS compliance matrix (`GET /api/cedar/matrix`)
+  const matAdmin = await page.request.get(`${BASE_URL}/api/cedar/matrix?role=admin`);
+  assert.equal(matAdmin.status(), 200);
+  const matJson = await matAdmin.json();
+  assert.ok(Array.isArray(matJson.matrix) && matJson.matrix.length >= 12);
+  const matEmeaAcct = matJson.matrix.find((c) => c.role === 'emea_desk' && c.dataset === 'account-000.csv');
+  assert.ok(matEmeaAcct && matEmeaAcct.denied_columns.includes('external_account_number') && matEmeaAcct.rls_predicate_count >= 1);
+  const matEmeaDenied = await page.request.get(`${BASE_URL}/api/cedar/matrix?role=emea_desk`);
+  assert.equal(matEmeaDenied.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/matrix');
+
   // Verify pure-Roc zero-JS API & Ops popover toggles open & closed cleanly
   await page.locator('#api-guide-btn').click();
   await page.waitForFunction(
@@ -403,7 +413,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.6.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.7.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -432,7 +442,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.6.0');
+  assert.equal(verJson.version, '2.7.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();
