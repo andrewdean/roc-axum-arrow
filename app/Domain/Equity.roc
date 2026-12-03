@@ -123,6 +123,14 @@ Equity :: {}.{
             active_value: active,
         }
     }
+
+    kpi_spec : { price_col : Str, value_col : Str, value_label : Str, price_label : Str }
+    kpi_spec = {
+        price_col: "",
+        value_col: "shares_outstanding",
+        value_label: "Shares Outstanding",
+        price_label: "",
+    }
 }
 
 expect Equity.parse_share_class("preferred") == Ok(Preferred)

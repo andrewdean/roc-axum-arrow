@@ -20,6 +20,7 @@ Trade :: {}.{
         venue : Venue,
         row_limit : RowLimit,
         chunk_size : ChunkSize,
+        live_tape : Bool,
     }
 
     source_file : Str
@@ -38,6 +39,7 @@ Trade :: {}.{
         venue: AllVenues,
         row_limit: Limit5k,
         chunk_size: Chunk4k,
+        live_tape: False,
     }
 
     # Empty default_sort preserves natural trade_id order so DataCatalog uses its
@@ -225,8 +227,20 @@ Trade :: {}.{
         sym_preds.concat(side_preds).concat(venue_preds)
     }
 
+    parse_live_tape : Str -> Try(Bool, [UnknownFilter(Str)])
+    parse_live_tape = |raw| match raw.trim() {
+        "on" => Ok(True)
+        "true" => Ok(True)
+        "off" => Ok(False)
+        "false" => Ok(False)
+        other => Err(UnknownFilter(other))
+    }
+
     summary : State -> Str
-    summary = |st| "${symbol_label(st.symbol)} · ${side_label(st.side)} · ${venue_label(st.venue)} · Limit ${row_limit_label(st.row_limit)} · Chunk ${chunk_size_label(st.chunk_size)}"
+    summary = |st| {
+        live_tag = if st.live_tape { " · LIVE" } else { "" }
+        "${symbol_label(st.symbol)} · ${side_label(st.side)} · ${venue_label(st.venue)} · Limit ${row_limit_label(st.row_limit)} · Chunk ${chunk_size_label(st.chunk_size)}${live_tag}"
+    }
 
     chart_spec : State -> { title : Str, group_by : Str, value_col : Str, value_label : Str, filter_key : Str, active_value : Str }
     chart_spec = |st| {
@@ -248,6 +262,14 @@ Trade :: {}.{
             active_value: active,
         }
     }
+
+    kpi_spec : { price_col : Str, value_col : Str, value_label : Str, price_label : Str }
+    kpi_spec = {
+        price_col: "price",
+        value_col: "quantity",
+        value_label: "Share Volume",
+        price_label: "Price",
+    }
 }
 
 expect Trade.parse_symbol("BRK") == Ok(Brk)
@@ -256,5 +278,7 @@ expect Trade.parse_side("BUY") == Ok(Buy)
 expect Trade.parse_venue("IEX") == Ok(Iex)
 expect Trade.parse_row_limit("50000") == Ok(Limit50k)
 expect Trade.parse_chunk_size("16384") == Ok(Chunk16k)
-expect Trade.to_predicates({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit5k, chunk_size: Chunk4k }).len() == 3
+expect Trade.to_predicates({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit5k, chunk_size: Chunk4k, live_tape: False }).len() == 3
+expect Trade.parse_live_tape("on") == Ok(True)
+expect Trade.parse_live_tape("off") == Ok(False)
 expect Trade.to_predicates(Trade.default_state).len() == 0

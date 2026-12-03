@@ -1,22 +1,26 @@
 #![cfg_attr(test, allow(dead_code))]
 
 mod catalog;
+mod datafusion_engine;
 mod ffi;
 mod flight_ws;
+mod live_feed;
 mod replay;
 mod tickets;
 mod wire;
 
 use crate::{
     catalog::DataCatalog,
+    datafusion_engine::DataFusionEngine,
     ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
+    live_feed::LiveFeed,
     replay::ReplayLog,
     tickets::TicketSigner,
 };
 use axum::{
-    Router,
-    extract::{Path, RawQuery, State},
-    http::StatusCode,
+    Json, Router,
+    extract::{Path, Query, RawQuery, State},
+    http::{HeaderMap, StatusCode, header},
     response::{
         Html as AxumHtml, IntoResponse,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -89,6 +93,9 @@ pub(crate) struct AppState {
     pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
     pub(crate) catalog: DataCatalog,
+    pub(crate) df_engine: DataFusionEngine,
+    pub(crate) use_datafusion_paged: bool,
+    pub(crate) live_feed: LiveFeed,
     pub(crate) replay: Option<Arc<ReplayLog>>,
 }
 
@@ -175,6 +182,33 @@ fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Same-origin CSRF / CSWSH guard for `POST /session/*` and `/ws/flight`.
+/// Allows non-browser requests without an `Origin` header; when `Origin` is present,
+/// verifies it matches either `ALLOWED_ORIGIN` or the request's `Host` header.
+pub(crate) fn is_allowed_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    if let Ok(allowed) = std::env::var("ALLOWED_ORIGIN")
+        && !allowed.trim().is_empty()
+    {
+        return allowed
+            .split(',')
+            .any(|a| a.trim().eq_ignore_ascii_case(origin_raw.trim()));
+    }
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_host = origin_raw
+        .strip_prefix("http://")
+        .or_else(|| origin_raw.strip_prefix("https://"))
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host_raw.trim())
+}
+
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
@@ -187,7 +221,17 @@ pub extern "C" fn main() -> i32 {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    let secret = std::env::var("TICKET_SECRET").unwrap_or_else(|_| "dev-only-secret".into());
+    let is_prod = std::env::var("APP_ENV")
+        .map(|v| v.eq_ignore_ascii_case("production"))
+        .unwrap_or(false);
+    let secret = match std::env::var("TICKET_SECRET") {
+        Ok(s) if !s.trim().is_empty() => s,
+        _ if is_prod => anyhow::bail!("TICKET_SECRET must be set when APP_ENV=production"),
+        _ => "dev-only-secret".into(),
+    };
+    if is_prod && secret == "dev-only-secret" {
+        anyhow::bail!("refusing to run in production with default dev-only-secret");
+    }
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into());
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let idle_ttl_secs: u64 = std::env::var("SESSION_IDLE_TTL_SECS")
@@ -197,6 +241,10 @@ async fn serve() -> anyhow::Result<()> {
     let idle_ttl = Duration::from_secs(idle_ttl_secs.max(1));
 
     let catalog = DataCatalog::new(&data_dir);
+    let df_engine = DataFusionEngine::new(&data_dir);
+    let use_datafusion_paged = std::env::var("QUERY_ENGINE")
+        .map(|v| v.eq_ignore_ascii_case("datafusion"))
+        .unwrap_or(false);
 
     let flight_channel = match std::env::var("FLIGHT_ADDR") {
         Ok(addr) if !addr.trim().is_empty() => {
@@ -226,6 +274,9 @@ async fn serve() -> anyhow::Result<()> {
         session_secret: Arc::new(secret.into_bytes()),
         flight_channel,
         catalog,
+        df_engine,
+        use_datafusion_paged,
+        live_feed: LiveFeed::new(),
         replay,
     };
 
@@ -245,6 +296,9 @@ async fn serve() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
         .route("/ws/flight", get(flight_ws::ws_flight_handler))
@@ -295,11 +349,107 @@ async fn sse_stream(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+async fn healthz() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
+    let active_sessions = app.sessions.read().await.len();
+    let cached_datasets = app.catalog.cached_dataset_count();
+    let (query_cache_entries, query_cache_hits, query_cache_misses) =
+        app.catalog.query_cache_stats();
+    let live_subscribers = app.live_feed.active_subscriber_count();
+
+    Json(serde_json::json!({
+        "active_sessions": active_sessions,
+        "cached_datasets": cached_datasets,
+        "query_cache_entries": query_cache_entries,
+        "query_cache_hits": query_cache_hits,
+        "query_cache_misses": query_cache_misses,
+        "live_subscribers": live_subscribers,
+        "query_engine": if app.use_datafusion_paged { "datafusion" } else { "hybrid_datafusion_fast" },
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct ExportQuery {
+    ticket: String,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// Ticket-authenticated filtered export (`GET /export?ticket=...&format=csv|parquet`).
+/// Verifies HMAC-SHA256 signature & TTL before reading or exporting any rows.
+async fn export_filtered(
+    State(app): State<AppState>,
+    Query(q): Query<ExportQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let (claims, _) = app
+        .signer
+        .verify(&q.ticket)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let format = q
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let catalog = app.catalog.clone();
+    let dataset = claims.dataset.clone();
+    let filter = claims.filter.clone();
+    let stem = dataset
+        .strip_suffix(".csv")
+        .or_else(|| dataset.strip_suffix(".parquet"))
+        .unwrap_or("export")
+        .to_owned();
+
+    let (bytes, content_type, filename) = match format.as_str() {
+        "parquet" => {
+            let data = tokio::task::spawn_blocking(move || {
+                catalog.export_filtered_parquet(&dataset, &filter)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                data,
+                "application/vnd.apache.parquet",
+                format!("{stem}-filtered.parquet"),
+            )
+        }
+        _ => {
+            let data = tokio::task::spawn_blocking(move || {
+                catalog.export_filtered_csv(&dataset, &filter)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                data,
+                "text/csv; charset=utf-8",
+                format!("{stem}-filtered.csv"),
+            )
+        }
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{filename}\"").parse().unwrap(),
+    );
+    Ok((headers, bytes))
+}
+
 async fn handle_action(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path((session_id, path)): Path<(String, String)>,
     ReadSignals(signals): ReadSignals<serde_json::Value>,
 ) -> StatusCode {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
     if !is_valid_session_id(&session_id) {
         return StatusCode::BAD_REQUEST;
     }
@@ -330,7 +480,7 @@ async fn run_http_action_with_query(
     let mut tea = session.tea.lock().await;
     tea.last_active = Instant::now();
 
-    let force_resync = path == "/init";
+    let force_resync = path == "/init" || path == "/refresh-tickets";
 
     let (cmds, subs) = if let Some(current_model) = tea.model.take() {
         let path_owned = path.to_owned();
@@ -589,8 +739,24 @@ mod tests {
             session_secret: Arc::new(b"test-secret".to_vec()),
             flight_channel: None,
             catalog: DataCatalog::new("."),
+            df_engine: DataFusionEngine::new("."),
+            use_datafusion_paged: false,
+            live_feed: LiveFeed::new(),
             replay: None,
         }
+    }
+
+    #[test]
+    fn origin_guard_enforces_same_origin() {
+        let mut h = HeaderMap::new();
+        assert!(is_allowed_origin(&h)); // non-browser curl/load-test client
+
+        h.insert(header::HOST, "127.0.0.1:3000".parse().unwrap());
+        h.insert(header::ORIGIN, "http://127.0.0.1:3000".parse().unwrap());
+        assert!(is_allowed_origin(&h));
+
+        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!is_allowed_origin(&h));
     }
 
     #[test]

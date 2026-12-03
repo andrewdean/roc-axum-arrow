@@ -11,8 +11,8 @@ The system splits every user interaction into three isolated planes so that **do
 | Plane | Language / Runtime | Primary Files | Responsibility | Transport |
 | :--- | :--- | :--- | :--- | :--- |
 | **Control Plane** | **Roc 0.1.0** (native machine code) | `app/main.roc`, `app/Domain/{Grid,Equity,Account,Trade}.roc`, `platform/{main,Event,Cmd,Sub,Html,Wire,WireJson,Query}.roc` | Domain ADTs, opaque IDs, pure TEA `init(flags)`/`update`/`subscriptions`, declarative `Query` IR, URL navigation codec (`Cmd.ReplaceUrl`), typed Datastar HTML rendering | Native C-ABI FFI (`roc_init`, `roc_update`, `roc_drop_model`) over opaque `Box(Model)` + type-tagged binary `Wire` ↔ Rust; Datastar HTTP `POST` + SSE ↔ Browser |
-| **Data Plane & Host** | **Rust** (`staticlib`, Axum 0.8, Tokio, Arrow 54) | `host/src/{lib,ffi,wire,replay,catalog,tickets,flight_ws}.rs` | HTTP/SSE server, per-tab HMAC session IDs, per-session serialization + idle eviction (`roc_drop_model`), subscription diffing, optional dev SSE action-replay, Roc runtime allocator, HMAC-SHA256 ticket signing & pre-upgrade verification, schema-agnostic chunked Arrow `DataCatalog` (paged Top-K/sort, parallel group-by aggregation, streaming, or optional Arrow Flight gRPC proxy) | Native C-ABI ↔ Roc; gRPC (`arrow-flight`) ↔ external Flight server; Binary WebSocket (`/ws/flight`) ↔ Browser |
-| **Client Islands** | **JavaScript** (native browser ESM, zero bundler) | `static/index.html`, `static/arrow-grid.js`, `static/arrow-chart.js` | Multiple Light-DOM custom-element islands (`<arrow-grid>` with AG Grid v33 `infinite` paging; `<arrow-chart>` mounting a React 19 component) isolated via `data-ignore` + `data-ignore-morph`, decoding Arrow IPC synchronously and bubbling interaction events to Datastar | SSE (`EventSource`) + `fetch` (`@post`) + Binary WebSocket (`ArrayBuffer`) |
+| **Data Plane & Host** | **Rust** (`staticlib`, Axum 0.8, Tokio, Arrow 54, DataFusion 46, Parquet 54) | `host/src/{lib,ffi,wire,replay,catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs` | HTTP/SSE server, per-tab HMAC session IDs, same-origin CSRF/CSWSH guard, `/healthz`, `/metrics`, `/export` (CSV/Parquet), per-session serialization + idle eviction (`roc_drop_model`), subscription diffing, optional dev SSE action-replay, HMAC-SHA256 ticket signing & pre-upgrade verification, schema-agnostic `DataCatalog` (CSV/Parquet + bounded `QueryCache`), Apache DataFusion SQL/KPI engine (`mode=summary`), schema-agnostic `LiveFeed` (`0x02 Upsert`/`0x03 Remove`), and multi-mode Arrow Flight gRPC proxy | Native C-ABI ↔ Roc; gRPC (`arrow-flight`) ↔ external Flight server; Binary WebSocket (`/ws/flight`) ↔ Browser |
+| **Client Islands** | **JavaScript** (air-gapped vendored ESM in `static/vendor/`, zero CDN, zero bundler) | `static/{index.html,arrow-grid.js,arrow-chart.js,arrow-kpi.js}`, `static/vendor/*` | Three Light-DOM custom-element islands (`<arrow-grid>` AG Grid v33 `infinite` + live CDC overlay; `<arrow-chart>` React 19 + live CDC bars; `<arrow-kpi>` DataFusion VWAP/Notional strip + CSV/Parquet export) isolated via `data-ignore` + `data-ignore-morph` with automatic expired-ticket recovery | SSE (`EventSource`) + `fetch` (`@post`) + Binary WebSocket (`ArrayBuffer`) |
 
 ### System Topology
 
@@ -112,6 +112,7 @@ Instead of imperative multi-hop `MintFlightTicket` → `TicketMinted` fan-out or
 subscriptions : Model -> List(Sub)
 subscriptions = |model| [
     grid_subscription(model),
+    kpi_subscription(model),
     chart_subscription(model),
 ]
 ```
@@ -218,17 +219,18 @@ Domain modules in `app/Domain/` (`Equity.roc`, `Account.roc`, `Trade.roc`) keep 
 
 `TicketSigner` mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` (300s TTL). `ws_flight_handler` verifies signature and expiry in constant time **before** `ws.on_upgrade(...)`, returning HTTP `401 Unauthorized` on invalid/expired tickets.
 
-### 5.3 Generic 10M-Row Arrow `DataCatalog` (`host/src/catalog.rs`)
+### 5.3 Generic 10M-Row Arrow `DataCatalog`, Apache DataFusion 46 & Parquet 54 (`host/src/{catalog,datafusion_engine,live_feed}.rs`)
 
-When `FLIGHT_ADDR` is unset, `DataCatalog` executes verified ticket claims against any safe `.csv` basename in `DATA_DIR`:
+When `FLIGHT_ADDR` is unset, `DataCatalog` + `DataFusionEngine` execute verified ticket claims against any safe `.csv` or `.parquet` basename in `DATA_DIR`:
 
-* **Chunked caching + cold-load deduplication:** Loads CSVs via `arrow_csv::ReaderBuilder` into chunked **65,536-row** Arrow `RecordBatch`es (coercing all-null columns to nullable `Utf8`, avoiding full-table `concat_batches` copies). Per-filename mutexes (`load_locks`) ensure a cold-start thundering herd parses each CSV exactly once.
-* **Pre-sorted column detection (`O(1)` sorts):** On load, `detect_sorted_asc_columns` identifies monotonically non-decreasing scalar columns (`trade_id`, `instrument_id`). Unfiltered `ASC`/`DESC` sorts on those columns execute in **`<0.1 ms`**.
-* **Parallel key-packed Top-K & full sorts (`std::thread::scope`):**
-  * **Scalar columns (`Int*`, `UInt*`, `Float*`, `Boolean`, `Date32`):** Order-preserving `u64` keys (IEEE-754 sign-aware bit-flip for floats) packed inline with `u64` `(batch_idx << 32 | row_idx)`. Uses $O(N/P)$ `select_nth_unstable(K)` when `limit = K` is active, or parallel per-shard sort + pairwise parallel merge for full-table sorts.
-  * **Low-cardinality `Utf8` columns (`<= 4,096` distinct values, e.g., `symbol`, `share_class`, `currency_code`):** Parallel per-shard dictionary bucket counting sort finishes 10M rows in **~13–29 ms**.
-* **Parallel group-by aggregation (`aggregate_by`):** Computes `(group: Utf8, count: Int64, total: Float64)` over the exact same filtered/limited/sorted slice using parallel per-shard hash aggregation across CPU cores (scanning 10M rows in **~11 ms**), capping to top 19 groups + `"Other"`.
-* **External Arrow Flight compatibility (`FLIGHT_ADDR`):** Setting `FLIGHT_ADDR` forwards verified raw claims bytes via `FlightClient::do_get`.
+* **Parquet + CSV auto-discovery & chunked caching:** Reads `.parquet` files directly (and automatically prefers a companion `<stem>.parquet` when present next to `<stem>.csv`) or streams CSVs into cached **65,536-row** Arrow `RecordBatch`es with per-file `load_locks` cold-load deduplication.
+* **Shared ticket-keyed `QueryCache`:** Bounded 32-entry / 60s TTL cache keyed by `(dataset, filter_json)` storing `Arc<PagedQuery>`, tracked via `/metrics` (`query_cache_hits` / `query_cache_misses`) so multiple islands or tabs sharing a filtered slice hit in `<1 ms`.
+* **Apache DataFusion 46 Engine (`host/src/datafusion_engine.rs`):** Registers out-of-core Parquet tables via `register_parquet` (predicate pushdown, row-group pruning, column projection) or zero-copy cached `MemTable`s. Compiles Roc `Query` IR + compound AG Grid `AND`/`OR`/`inRange` filters into type-safe DataFusion `Expr` trees (zero SQL string interpolation). Powers `mode=summary` (`<arrow-kpi>`: `row_count`, `total_qty`, `avg`, `min`, `max`, **VWAP**, **Total Notional**), full `QUERY_ENGINE=datafusion` paging, and `FLIGHT_ADDR` summary parity.
+* **Schema-agnostic `LiveFeed` CDC (`host/src/live_feed.rs`):** Samples 512 evenly strided rows across any dataset's full range and broadcasts realistic `[0x02 Upsert]` and `[0x03 Remove]` Arrow `RecordBatch` deltas (~400 ms) **only while at least one subscriber is connected** (`0` background tasks when idle). Every tick is filtered through the exact verified ticket predicates before reaching `<arrow-grid>` or `<arrow-chart>`.
+* **Ticket-authenticated CSV & Zstd Parquet export (`GET /export?ticket=...&format=csv|parquet`):** Verifies the same HMAC-SHA256 ticket before exporting the exact authorized filtered/sorted slice.
+* **Pre-sorted `O(1)` sorts, parallel Top-K & parallel group-by:** Retains `detect_sorted_asc_columns` (`<0.1 ms`), parallel `std::thread::scope` key-packed Top-K (`select_nth_unstable`), low-cardinality `Utf8` bucket counting sort (`13–29 ms`), and parallel group-by aggregation (`11 ms` across 10M rows).
+* **External Arrow Flight parity (`FLIGHT_ADDR`):** Supports `mode=paged`, `mode=summary` (via DataFusion), and `mode=stream` over gRPC `FlightClient::do_get`.
+* **Production hardening (`host/src/lib.rs`):** Same-origin `Origin` CSRF/CSWSH guard (`403` on cross-origin unless `ALLOWED_ORIGIN` matches), mandatory non-default `TICKET_SECRET` when `APP_ENV=production`, `/healthz`, `/metrics`, automatic `ticket-expired` → `/action/refresh-tickets` recovery, and `tokio::select!` early-disconnect cancellation in `mode=stream`.
 
 ---
 
@@ -246,14 +248,18 @@ When `FLIGHT_ADDR` is unset, `DataCatalog` executes verified ticket claims again
 
 | Mode (`?mode=`) | Binary Opcodes & Control Frames | Consumer |
 | :--- | :--- | :--- |
-| **`paged`** | Server→Client: `[0x00 \| Arrow Schema]`, then text `{"type":"ready","totalRows":N,"queryMs":...}`.<br>Client→Server: `{"reqId":1,"start":0,"end":500}`.<br>Server→Client: `[0x04 \| reqId:u32le \| Arrow RecordBatch IPC]`. | `<arrow-grid>` (AG Grid `infinite` row model) |
-| **`aggregate`** | Server→Client: `[0x00 \| Arrow Schema]`, `[0x01 \| Arrow RecordBatch (group, count, total)]`, then text `{"type":"ready","totalRows":N,"queryMs":...}`. | `<arrow-chart>` (React 19 chart island) |
-| **`stream`** *(default)* | Server→Client: `[0x00 \| Arrow Schema]`, then chunked `[0x01 Add \| 0x02 Upsert \| 0x03 Remove \| Arrow RecordBatch IPC]`. | Streaming clients, benchmarks, `FLIGHT_ADDR` |
+| **`paged`** *(+ `&live=true`)* | Server→Client: `[0x00 \| Arrow Schema]`, `{"type":"ready","totalRows":N,"queryMs":...}`, optional live `[0x02 Upsert]` & `[0x03 Remove]` Arrow IPC.<br>Client→Server: `{"reqId":1,"start":0,"end":500}` → Server→Client: `[0x04 \| reqId:u32le \| Arrow RecordBatch IPC]`. | `<arrow-grid>` (AG Grid `infinite` + live CDC overlay) |
+| **`aggregate`** *(+ `&live=true`)* | Server→Client: `[0x00 \| Arrow Schema]`, `[0x01 \| Arrow RecordBatch (group, count, total)]`, `{"type":"ready",...}`, optional live `[0x02 Upsert]` + `{"type":"tick",...}`. | `<arrow-chart>` (React 19 chart island) |
+| **`summary`** | Server→Client: `[0x00 \| Arrow Schema]`, `[0x01 \| 1-row DataFusion KPI Arrow RecordBatch (row_count, total_qty, avg, min, max, vwap, notional)]`, `{"type":"ready","engine":"DataFusion · ..."}`. | `<arrow-kpi>` (DataFusion KPI/VWAP & export strip) |
+| **`stream`** *(default)* | Server→Client: `[0x00 \| Arrow Schema]`, chunked `[0x01 Add \| 0x02 Upsert \| 0x03 Remove \| Arrow RecordBatch IPC]` with `tokio::select!` early-close cancellation. | Streaming clients, benchmarks, `FLIGHT_ADDR` |
 
-### 6.3 Island 1: `<arrow-grid>` (`static/arrow-grid.js`) & Island 2: React 19 `<arrow-chart>` (`static/arrow-chart.js`)
+### 6.3 Three Air-Gapped Light-DOM Islands (`static/vendor/` + `static/arrow-{grid,chart,kpi}.js`)
 
-* **`<arrow-grid>`:** AG Grid Community v33 `infinite` row model (`cacheBlockSize: 500`, `maxBlocksInCache: 20`, `rowBuffer: 25`, `checkboxes: false`), keeping browser memory flat (`<10 MB`) across 10M rows; strict block-loader slot cleanup (`#failPendingPages()` + `failCallback()`); direct columnar `materializeRows` over `apache-arrow@18`.
-* **`<arrow-chart>`:** Zero-bundler React 19 ESM (`https://esm.sh/react@19` + `https://esm.sh/react-dom@19/client`), preserving local `useState('count')` metric toggles across Datastar SSE morphs, and bubbling `chart-slice-selected` events back into TEA.
+All client libraries (`datastar.js`, `ag-grid-community.mjs`, `ag-grid.css`, `ag-theme-quartz.css`, `apache-arrow.mjs` + `fb/*.mjs`, `react.mjs`, `react-dom-client.mjs`) are vendored locally under `static/vendor/` for **zero-CDN offline operation**:
+
+* **`<arrow-grid>`:** AG Grid Community v33 `infinite` row model (`cacheBlockSize: 500`, `maxBlocksInCache: 20`, `rowBuffer: 25`, `checkboxes: false`), live CDC overlay (`0x02 Upsert`/`0x03 Remove`), `clear-seq` synchronized filter reset (`Clear Filters`), and expired-ticket auto-recovery.
+* **`<arrow-chart>`:** Zero-bundler singleton React 19 ESM preserving local `useState('count')` metric toggles across Datastar morphs and live CDC tick updates, bubbling `chart-slice-selected` events back into TEA.
+* **`<arrow-kpi>`:** Pure-Roc 3rd subscribed island sharing `#live-chart`'s HMAC ticket, rendering Apache DataFusion KPI/VWAP/Notional summaries (`mode=summary`) and ticket-authenticated `Export CSV` / `Export Parquet` links.
 
 ---
 

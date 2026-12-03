@@ -150,6 +150,14 @@ Account :: {}.{
             active_value: active,
         }
     }
+
+    kpi_spec : { price_col : Str, value_col : Str, value_label : Str, price_label : Str }
+    kpi_spec = {
+        price_col: "",
+        value_col: "",
+        value_label: "",
+        price_label: "",
+    }
 }
 
 expect Account.parse_account_type("custody") == Ok(Custody)

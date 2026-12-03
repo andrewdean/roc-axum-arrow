@@ -1,21 +1,25 @@
 use crate::{
     AppState,
-    catalog::DataCatalog,
+    catalog::{DataCatalog, PagedQuery},
+    datafusion_engine::DataFusionEngine,
+    live_feed::LiveFeed,
     tickets::FlightTicketClaims,
 };
+use arrow_array::RecordBatch;
 use arrow_flight::{FlightClient, Ticket};
 use arrow_ipc::writer::StreamWriter;
+use arrow_schema::Schema;
 use axum::{
     extract::{
         Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use futures_util::TryStreamExt;
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tonic::transport::Channel;
 
 const MAX_PAGE_ROWS: usize = 16_384;
@@ -29,6 +33,10 @@ pub struct TicketQuery {
     pub group_by: Option<String>,
     #[serde(default)]
     pub value_col: Option<String>,
+    #[serde(default)]
+    pub price_col: Option<String>,
+    #[serde(default)]
+    pub live: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -65,13 +73,18 @@ fn frame_page(req_id: u32, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// WebSocket upgrade endpoint for `/ws/flight?ticket=...&mode=paged|stream`.
-/// Always verifies the HMAC-signed ticket *before* calling `ws.on_upgrade(...)`.
+/// WebSocket upgrade endpoint for `/ws/flight?ticket=...&mode=paged|aggregate|summary|stream&live=true|false`.
+/// Always verifies Origin and the HMAC-signed ticket *before* calling `ws.on_upgrade(...)`.
 pub async fn ws_flight_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     Query(q): Query<TicketQuery>,
     State(app): State<AppState>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    if !crate::is_allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let (claims, raw_ticket_bytes) = app
         .signer
         .verify(&q.ticket)
@@ -79,24 +92,57 @@ pub async fn ws_flight_handler(
 
     let flight_channel = app.flight_channel.clone();
     let catalog = app.catalog.clone();
+    let df_engine = app.df_engine.clone();
+    let use_df_paged = app.use_datafusion_paged;
+    let live_feed = app.live_feed.clone();
     let mode = q.mode;
     let group_by = q.group_by;
     let value_col = q.value_col;
+    let price_col = q.price_col;
+    let live = q.live.unwrap_or(false);
 
     Ok(ws.on_upgrade(move |socket| async move {
         let res = match flight_channel {
-            Some(ch) => bridge_flight_to_ws(socket, ch, raw_ticket_bytes).await,
+            Some(ch) => {
+                bridge_flight_to_ws(
+                    socket,
+                    ch,
+                    raw_ticket_bytes,
+                    df_engine,
+                    mode.as_deref(),
+                    price_col,
+                    value_col,
+                )
+                .await
+            }
             None => match mode.as_deref() {
-                Some("paged") => serve_catalog_paged(socket, claims, catalog).await,
+                Some("paged") => {
+                    serve_catalog_paged(
+                        socket,
+                        claims,
+                        catalog,
+                        df_engine,
+                        use_df_paged,
+                        live_feed,
+                        live,
+                    )
+                    .await
+                }
                 Some("aggregate") => {
                     serve_catalog_aggregate(
                         socket,
                         claims,
                         catalog,
+                        live_feed,
                         group_by.unwrap_or_default(),
                         value_col,
+                        live,
                     )
                     .await
+                }
+                Some("summary") => {
+                    serve_datafusion_summary(socket, claims, catalog, df_engine, price_col, value_col)
+                        .await
                 }
                 _ => stream_catalog_flight(socket, claims, catalog).await,
             },
@@ -107,72 +153,221 @@ pub async fn ws_flight_handler(
     }))
 }
 
-/// Streams real Arrow Flight RecordBatches over a WebSocket using schema-once Arrow IPC.
+/// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
+/// supporting `mode=paged`, `mode=summary` (via DataFusion), and `mode=stream`.
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
     channel: Channel,
     ticket_bytes: Vec<u8>,
+    df_engine: DataFusionEngine,
+    mode: Option<&str>,
+    price_col: Option<String>,
+    value_col: Option<String>,
 ) -> anyhow::Result<()> {
+    let t0 = Instant::now();
     let mut client = FlightClient::new(channel);
     let mut stream = client.do_get(Ticket::new(ticket_bytes)).await?;
 
-    let mut writer: Option<StreamWriter<Vec<u8>>> = None;
+    match mode {
+        Some("paged") => {
+            let mut schema_opt: Option<Arc<Schema>> = None;
+            let mut batches: Vec<RecordBatch> = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                if schema_opt.is_none() {
+                    schema_opt = Some(batch.schema());
+                }
+                batches.push(batch);
+            }
+            let Some(schema) = schema_opt else {
+                return Ok(());
+            };
+            let paged = Arc::new(PagedQuery::from_batches(schema.clone(), batches));
+            let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
+            let schema_bytes = std::mem::take(writer.get_mut());
+            if ws
+                .send(Message::Binary(
+                    frame_with_op(FrameOp::Schema, &schema_bytes).into(),
+                ))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            let ready_json = format!(
+                r#"{{"type":"ready","totalRows":{},"queryMs":{query_ms:.2},"live":false}}"#,
+                paged.total_rows()
+            );
+            if ws.send(Message::Text(ready_json.into())).await.is_err() {
+                return Ok(());
+            }
+            while let Some(Ok(msg)) = ws.recv().await {
+                if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        Some("summary") => {
+            let mut schema_opt: Option<Arc<Schema>> = None;
+            let mut batches: Vec<RecordBatch> = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                if schema_opt.is_none() {
+                    schema_opt = Some(batch.schema());
+                }
+                batches.push(batch);
+            }
+            let Some(schema) = schema_opt else {
+                return Ok(());
+            };
+            let kpi_batch = df_engine
+                .summarize_batches(schema, batches, price_col.as_deref(), value_col.as_deref())
+                .await?;
+            let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            send_summary_batch(&mut ws, &kpi_batch, query_ms, "flight+datafusion").await
+        }
+        _ => {
+            let mut writer: Option<StreamWriter<Vec<u8>>> = None;
+            while let Some(batch) = stream.try_next().await? {
+                let w = match writer.as_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        let mut sw = StreamWriter::try_new(Vec::new(), &batch.schema())?;
+                        let schema_bytes = std::mem::take(sw.get_mut());
+                        if ws
+                            .send(Message::Binary(
+                                frame_with_op(FrameOp::Schema, &schema_bytes).into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        writer.insert(sw)
+                    }
+                };
 
-    while let Some(batch) = stream.try_next().await? {
-        let w = match writer.as_mut() {
-            Some(existing) => existing,
-            None => {
-                let mut sw = StreamWriter::try_new(Vec::new(), &batch.schema())?;
-                let schema_bytes = std::mem::take(sw.get_mut());
+                let op = match batch.schema().metadata().get("grid_op").map(String::as_str) {
+                    Some("add") => FrameOp::Add,
+                    Some("remove") => FrameOp::Remove,
+                    _ => FrameOp::Upsert,
+                };
+
+                w.write(&batch)?;
+                let batch_bytes = std::mem::take(w.get_mut());
                 if ws
-                    .send(Message::Binary(
-                        frame_with_op(FrameOp::Schema, &schema_bytes).into(),
-                    ))
+                    .send(Message::Binary(frame_with_op(op, &batch_bytes).into()))
                     .await
                     .is_err()
                 {
-                    return Ok(());
+                    break;
                 }
-                writer.insert(sw)
             }
-        };
+            Ok(())
+        }
+    }
+}
 
-        let op = match batch.schema().metadata().get("grid_op").map(String::as_str) {
-            Some("add") => FrameOp::Add,
-            Some("remove") => FrameOp::Remove,
-            _ => FrameOp::Upsert,
-        };
+/// Computes KPI / VWAP / Notional summary metrics using Apache DataFusion (`mode=summary`)
+/// and streams the 1-row Arrow IPC `RecordBatch` to `<arrow-kpi>`.
+pub async fn serve_datafusion_summary(
+    mut ws: WebSocket,
+    claims: FlightTicketClaims,
+    catalog: DataCatalog,
+    df_engine: DataFusionEngine,
+    price_col: Option<String>,
+    value_col: Option<String>,
+) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let kpi_batch = df_engine
+        .summarize_kpi(
+            &catalog,
+            &claims.dataset,
+            &claims.filter,
+            price_col.as_deref(),
+            value_col.as_deref(),
+        )
+        .await?;
+    let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let engine_label = if catalog.resolve_parquet_path(&claims.dataset)?.is_some() {
+        "DataFusion · Parquet"
+    } else {
+        "DataFusion · Arrow"
+    };
+    send_summary_batch(&mut ws, &kpi_batch, query_ms, engine_label).await
+}
 
-        w.write(&batch)?;
-        let batch_bytes = std::mem::take(w.get_mut());
-        if ws
-            .send(Message::Binary(frame_with_op(op, &batch_bytes).into()))
-            .await
-            .is_err()
-        {
+async fn send_summary_batch(
+    ws: &mut WebSocket,
+    kpi_batch: &RecordBatch,
+    query_ms: f64,
+    engine_label: &str,
+) -> anyhow::Result<()> {
+    let schema = kpi_batch.schema();
+    let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
+    let schema_bytes = std::mem::take(writer.get_mut());
+    if ws
+        .send(Message::Binary(
+            frame_with_op(FrameOp::Schema, &schema_bytes).into(),
+        ))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    writer.write(kpi_batch)?;
+    let batch_bytes = std::mem::take(writer.get_mut());
+    if ws
+        .send(Message::Binary(
+            frame_with_op(FrameOp::Add, &batch_bytes).into(),
+        ))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let ready_json = serde_json::json!({
+        "type": "ready",
+        "queryMs": query_ms,
+        "engine": engine_label,
+    })
+    .to_string();
+    let _ = ws.send(Message::Text(ready_json.into())).await;
+
+    while let Some(Ok(msg)) = ws.recv().await {
+        if matches!(msg, Message::Close(_)) {
             break;
         }
     }
-
     Ok(())
 }
 
 /// Serves viewport-paged Arrow IPC blocks over an authenticated WebSocket (`mode=paged`).
-/// Protocol:
-///   Server -> Client: `[0x00 | Arrow Schema IPC]`
-///   Server -> Client: `{"type":"ready","totalRows":N,"queryMs":...}`
-///   Client -> Server: `{"reqId":1,"start":0,"end":500}`
-///   Server -> Client: `[0x04 | reqId:u32le | Arrow RecordBatch IPC]`
+/// Uses the shared ticket-keyed `QueryCache` (or Apache DataFusion when `QUERY_ENGINE=datafusion`).
+/// When `live == true`, simultaneously pushes filtered `[0x02 Upsert]` and `[0x03 Remove]`
+/// CDC Arrow IPC frames via `tokio::select!`.
 pub async fn serve_catalog_paged(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
     catalog: DataCatalog,
+    df_engine: DataFusionEngine,
+    use_datafusion_paged: bool,
+    live_feed: LiveFeed,
+    live: bool,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let paged = tokio::task::spawn_blocking(move || {
-        catalog.open_paged(&claims.dataset, &claims.filter)
-    })
-    .await??;
+    let ds = claims.dataset.clone();
+    let flt = claims.filter.clone();
+
+    let paged: Arc<PagedQuery> = if use_datafusion_paged {
+        let (schema, batches) = df_engine.query_batches(&catalog, &ds, &flt).await?;
+        Arc::new(PagedQuery::from_batches(schema, batches))
+    } else {
+        let cat_for_open = catalog.clone();
+        tokio::task::spawn_blocking(move || cat_for_open.open_paged_cached(&ds, &flt)).await??
+    };
     let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let schema = paged.schema();
@@ -191,62 +386,122 @@ pub async fn serve_catalog_paged(
     }
 
     let ready_json = format!(
-        r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2}}}"#
+        r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":{live}}}"#
     );
     if ws.send(Message::Text(ready_json.into())).await.is_err() {
         return Ok(());
     }
 
-    while let Some(Ok(msg)) = ws.recv().await {
-        match msg {
-            Message::Text(txt) => {
-                let Ok(req) = serde_json::from_str::<PageRequest>(&txt) else {
-                    continue;
-                };
-                let capped_end = req.end.min(req.start.saturating_add(MAX_PAGE_ROWS));
-                let batch_opt = paged.slice_page(req.start, capped_end)?;
-                let frame = match batch_opt {
-                    Some(batch) => {
-                        writer.write(&batch)?;
-                        let batch_bytes = std::mem::take(writer.get_mut());
-                        frame_page(req.req_id, &batch_bytes)
+    let mut live_rx = if live {
+        live_feed.subscribe(&claims.dataset, catalog.clone()).ok()
+    } else {
+        None
+    };
+
+    loop {
+        if let Some(rx) = live_rx.as_mut() {
+            tokio::select! {
+                incoming = ws.recv() => {
+                    let Some(Ok(msg)) = incoming else { break; };
+                    if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+                        break;
                     }
-                    None => frame_page(req.req_id, &[]),
-                };
-                if ws.send(Message::Binary(frame.into())).await.is_err() {
-                    break;
+                }
+                delta_res = rx.recv() => {
+                    match delta_res {
+                        Ok(delta) => {
+                            if let Some(filtered_upsert) = catalog.filter_single_batch(&delta.upsert, &claims.filter)? {
+                                writer.write(&filtered_upsert)?;
+                                let bytes = std::mem::take(writer.get_mut());
+                                if ws.send(Message::Binary(frame_with_op(FrameOp::Upsert, &bytes).into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if let Some(rem) = delta.remove
+                                && let Some(filtered_rem) = catalog.filter_single_batch(&rem, &claims.filter)?
+                            {
+                                writer.write(&filtered_rem)?;
+                                let bytes = std::mem::take(writer.get_mut());
+                                if ws.send(Message::Binary(frame_with_op(FrameOp::Remove, &bytes).into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+        } else {
+            let Some(Ok(msg)) = ws.recv().await else {
+                break;
+            };
+            if handle_page_ws_msg(&mut ws, &paged, &mut writer, msg).await? {
+                break;
+            }
         }
     }
 
     Ok(())
 }
 
+/// Returns `Ok(true)` if the socket should close.
+async fn handle_page_ws_msg(
+    ws: &mut WebSocket,
+    paged: &PagedQuery,
+    writer: &mut StreamWriter<Vec<u8>>,
+    msg: Message,
+) -> anyhow::Result<bool> {
+    match msg {
+        Message::Text(txt) => {
+            let Ok(req) = serde_json::from_str::<PageRequest>(&txt) else {
+                return Ok(false);
+            };
+            let capped_end = req.end.min(req.start.saturating_add(MAX_PAGE_ROWS));
+            let batch_opt = paged.slice_page(req.start, capped_end)?;
+            let frame = match batch_opt {
+                Some(batch) => {
+                    writer.write(&batch)?;
+                    let batch_bytes = std::mem::take(writer.get_mut());
+                    frame_page(req.req_id, &batch_bytes)
+                }
+                None => frame_page(req.req_id, &[]),
+            };
+            if ws.send(Message::Binary(frame.into())).await.is_err() {
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Message::Close(_) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 /// Computes a generic group-by aggregation over the exact filtered slice authorized by the
 /// HMAC ticket (`mode=aggregate&group_by=...&value_col=...`) and streams the summary as a
 /// standard Arrow IPC `RecordBatch` (`group: Utf8`, `count: Int64`, `total: Float64`).
+/// When `live == true`, stays open and pushes incremental `[0x02 Upsert]` aggregate updates
+/// whenever filtered live ticks arrive!
 pub async fn serve_catalog_aggregate(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
     catalog: DataCatalog,
+    live_feed: LiveFeed,
     group_by: String,
     value_col: Option<String>,
+    live: bool,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let (schema, batch_opt, total_rows) = tokio::task::spawn_blocking(move || {
-        catalog.aggregate_by(
-            &claims.dataset,
-            &claims.filter,
-            &group_by,
-            value_col.as_deref(),
-        )
+    let ds = claims.dataset.clone();
+    let flt = claims.filter.clone();
+    let cat_for_agg = catalog.clone();
+    let mut agg_state = tokio::task::spawn_blocking(move || {
+        cat_for_agg.open_aggregate_state(&ds, &flt, &group_by, value_col.as_deref())
     })
     .await??;
     let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
+    let schema = agg_state.schema();
     let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
     let schema_bytes = std::mem::take(writer.get_mut());
     if ws
@@ -259,7 +514,7 @@ pub async fn serve_catalog_aggregate(
         return Ok(());
     }
 
-    if let Some(batch) = batch_opt {
+    if let Some(batch) = agg_state.to_record_batch()? {
         writer.write(&batch)?;
         let batch_bytes = std::mem::take(writer.get_mut());
         if ws
@@ -273,10 +528,66 @@ pub async fn serve_catalog_aggregate(
         }
     }
 
+    let total_rows = agg_state.total_rows();
     let ready_json = format!(
-        r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2}}}"#
+        r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":{live}}}"#
     );
-    let _ = ws.send(Message::Text(ready_json.into())).await;
+    if ws.send(Message::Text(ready_json.into())).await.is_err() {
+        return Ok(());
+    }
+
+    if live
+        && let Ok(mut rx) = live_feed.subscribe(&claims.dataset, catalog.clone())
+    {
+        let mut live_delta_count: u64 = 0;
+        loop {
+            tokio::select! {
+                incoming = ws.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
+                    }
+                }
+                delta_res = rx.recv() => {
+                    match delta_res {
+                        Ok(delta) => {
+                            let mut changed = false;
+                            if let Some(up) = catalog.filter_single_batch(&delta.upsert, &claims.filter)? {
+                                live_delta_count += up.num_rows() as u64;
+                                agg_state.apply_delta(&up, 1);
+                                changed = true;
+                            }
+                            if let Some(rem) = delta.remove
+                                && let Some(f_rem) = catalog.filter_single_batch(&rem, &claims.filter)?
+                            {
+                                agg_state.apply_delta(&f_rem, -1);
+                                changed = true;
+                            }
+                            if changed {
+                                if let Some(batch) = agg_state.to_record_batch()? {
+                                    writer.write(&batch)?;
+                                    let bytes = std::mem::take(writer.get_mut());
+                                    if ws.send(Message::Binary(frame_with_op(FrameOp::Upsert, &bytes).into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let tick_json = format!(
+                                    r#"{{"type":"tick","totalRows":{},"liveTicks":{live_delta_count}}}"#,
+                                    agg_state.total_rows()
+                                );
+                                if ws.send(Message::Text(tick_json.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     while let Some(Ok(msg)) = ws.recv().await {
         if matches!(msg, Message::Close(_)) {
@@ -287,13 +598,14 @@ pub async fn serve_catalog_aggregate(
     Ok(())
 }
 
-/// Streams any CSV dataset from `DataCatalog` lazily in Arrow IPC `RecordBatch` chunks
-/// (`mode=stream`, default) with natural WebSocket backpressure.
+/// Streams any dataset from `DataCatalog` lazily in Arrow IPC `RecordBatch` chunks
+/// (`mode=stream`, default) with natural WebSocket backpressure and early-close cancellation.
 pub async fn stream_catalog_flight(
-    mut ws: WebSocket,
+    ws: WebSocket,
     claims: FlightTicketClaims,
     catalog: DataCatalog,
 ) -> anyhow::Result<()> {
+    let (mut ws_tx, mut ws_rx) = ws.split();
     let mut stream = tokio::task::spawn_blocking(move || {
         catalog.open_stream(&claims.dataset, &claims.filter)
     })
@@ -302,7 +614,7 @@ pub async fn stream_catalog_flight(
     let schema = stream.schema();
     let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
     let schema_bytes = std::mem::take(writer.get_mut());
-    if ws
+    if ws_tx
         .send(Message::Binary(
             frame_with_op(FrameOp::Schema, &schema_bytes).into(),
         ))
@@ -326,18 +638,30 @@ pub async fn stream_catalog_flight(
 
         writer.write(&batch)?;
         let batch_bytes = std::mem::take(writer.get_mut());
-        if ws
-            .send(Message::Binary(
-                frame_with_op(FrameOp::Add, &batch_bytes).into(),
-            ))
-            .await
-            .is_err()
-        {
-            return Ok(());
+        let frame = Message::Binary(frame_with_op(FrameOp::Add, &batch_bytes).into());
+
+        // Check for early client close concurrently while sending chunks.
+        let send_fut = ws_tx.send(frame);
+        tokio::pin!(send_fut);
+        loop {
+            tokio::select! {
+                biased;
+                incoming = ws_rx.next() => {
+                    if matches!(incoming, None | Some(Ok(Message::Close(_))) | Some(Err(_))) {
+                        return Ok(());
+                    }
+                }
+                send_res = &mut send_fut => {
+                    if send_res.is_err() {
+                        return Ok(());
+                    }
+                    break;
+                }
+            }
         }
     }
 
-    while let Some(Ok(msg)) = ws.recv().await {
+    while let Some(Ok(msg)) = ws_rx.next().await {
         if matches!(msg, Message::Close(_)) {
             break;
         }

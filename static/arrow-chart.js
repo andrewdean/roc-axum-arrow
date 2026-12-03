@@ -1,10 +1,11 @@
-import React, { useState } from 'https://esm.sh/react@19';
-import { createRoot } from 'https://esm.sh/react-dom@19/client';
-import { tableFromIPC } from 'https://cdn.jsdelivr.net/npm/apache-arrow@18/+esm';
+import React, { useState } from '/vendor/react.mjs';
+import { createRoot } from '/vendor/react-dom-client.mjs';
+import { tableFromIPC } from '/vendor/apache-arrow.mjs';
 
 const h = React.createElement;
 const OP_SCHEMA = 0x00;
 const OP_ADD    = 0x01;
+const OP_UPSERT = 0x02;
 
 const COMPACT_FMT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
 const INT_FMT = new Intl.NumberFormat('en-US');
@@ -32,6 +33,8 @@ function ChartIsland({
   totalRows,
   queryMs,
   status,
+  live,
+  liveTicks,
   activeValue,
   onSelectBar,
 }) {
@@ -58,8 +61,8 @@ function ChartIsland({
         h('h2', { className: 'chart-title' }, title || 'Distribution'),
         h(
           'span',
-          { className: 'chart-badge' },
-          'React 19 Island · Light DOM'
+          { className: live ? 'chart-badge chart-badge-live' : 'chart-badge' },
+          live ? `● LIVE CDC (${INT_FMT.format(liveTicks)} ticks) · React 19` : 'React 19 Island · Light DOM'
         )
       ),
       h(
@@ -153,6 +156,7 @@ class ArrowChart extends HTMLElement {
     'chart-title',
     'value-label',
     'active-value',
+    'live',
   ];
 
   #mountEl = null;
@@ -162,6 +166,7 @@ class ArrowChart extends HTMLElement {
   #bars = [];
   #totalRows = 0;
   #queryMs = null;
+  #liveTicks = 0;
   #status = 'loading';
   #lastQueryKey = '';
 
@@ -177,7 +182,7 @@ class ArrowChart extends HTMLElement {
 
   attributeChangedCallback(name, oldVal, newVal) {
     if (oldVal === newVal || !this.#root) return;
-    if (name === 'ticket' || name === 'group-by' || name === 'value-col') {
+    if (name === 'ticket' || name === 'group-by' || name === 'value-col' || name === 'live') {
       this.#syncConnection();
     } else {
       this.#render();
@@ -188,15 +193,17 @@ class ArrowChart extends HTMLElement {
     const ticket = this.getAttribute('ticket') ?? '';
     const groupBy = this.getAttribute('group-by') ?? '';
     const valueCol = this.getAttribute('value-col') ?? '';
+    const live = this.getAttribute('live') === 'true';
     if (!ticket || !groupBy) return;
 
-    const queryKey = `${ticket}|${groupBy}|${valueCol}`;
+    const queryKey = `${ticket}|${groupBy}|${valueCol}|${live}`;
     if (queryKey === this.#lastQueryKey) return;
     this.#lastQueryKey = queryKey;
 
     this.#ws?.close();
     this.#ws = null;
     this.#schemaBytes = null;
+    this.#liveTicks = 0;
     this.#status = 'loading';
     this.#render();
 
@@ -208,17 +215,25 @@ class ArrowChart extends HTMLElement {
       group_by: groupBy,
     });
     if (valueCol) params.set('value_col', valueCol);
+    if (live) params.set('live', 'true');
 
     const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${params.toString()}`);
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
 
     let nextBars = [];
+    let gotReady = false;
 
     ws.onerror = () => {
       if (this.#ws === ws) {
         this.#status = 'error';
         this.#render();
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.#ws === ws && !gotReady) {
+        this.dispatchEvent(new CustomEvent('ticket-expired', { bubbles: true }));
       }
     };
 
@@ -229,9 +244,16 @@ class ArrowChart extends HTMLElement {
         try {
           const msg = JSON.parse(data);
           if (msg.type === 'ready') {
+            gotReady = true;
             this.#bars = nextBars;
             this.#totalRows = msg.totalRows ?? 0;
             this.#queryMs = typeof msg.queryMs === 'number' ? msg.queryMs : null;
+            this.#status = 'live';
+            this.#render();
+          } else if (msg.type === 'tick') {
+            this.#bars = nextBars;
+            this.#totalRows = msg.totalRows ?? this.#totalRows;
+            this.#liveTicks = msg.liveTicks ?? this.#liveTicks;
             this.#status = 'live';
             this.#render();
           }
@@ -252,7 +274,7 @@ class ArrowChart extends HTMLElement {
         return;
       }
 
-      if (op === OP_ADD && this.#schemaBytes) {
+      if ((op === OP_ADD || op === OP_UPSERT) && this.#schemaBytes) {
         const table = tableFromIPC([this.#schemaBytes, payload]);
         const groupCol = table.getChildAt(0);
         const countCol = table.getChildAt(1);
@@ -297,6 +319,8 @@ class ArrowChart extends HTMLElement {
         totalRows: this.#totalRows,
         queryMs: this.#queryMs,
         status: this.#status,
+        live: this.getAttribute('live') === 'true',
+        liveTicks: this.#liveTicks,
         activeValue: this.getAttribute('active-value') ?? '',
         onSelectBar: this.#handleBarSelect,
       })

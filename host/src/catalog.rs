@@ -7,9 +7,15 @@ use arrow_array::{
 use arrow_csv::reader::Format;
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::{interleave::interleave_record_batch, take::take_record_batch};
+use parquet::{
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    basic::Compression,
+    file::properties::WriterProperties,
+};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::AtomicUsize;
 use std::{
     cmp::Ordering,
     collections::HashMap,
@@ -17,12 +23,22 @@ use std::{
     io::{BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 const CSV_READ_BATCH_SIZE: usize = 65_536;
 const DEFAULT_STREAM_CHUNK_SIZE: usize = 4_096;
 const MAX_STREAM_CHUNK_SIZE: usize = 65_536;
 const MAX_BUCKET_CARDINALITY: usize = 4_096;
+const QUERY_CACHE_MAX_ENTRIES: usize = 32;
+const QUERY_CACHE_TTL_SECS: u64 = 60;
+const MAX_EXPORT_ROWS: usize = 500_000;
+
+#[derive(Clone)]
+struct CachedQueryEntry {
+    paged: Arc<PagedQuery>,
+    inserted_at: Instant,
+}
 
 #[derive(Clone)]
 struct CachedTable {
@@ -45,46 +61,49 @@ pub struct DataCatalog {
     data_dir: PathBuf,
     cache: Arc<RwLock<HashMap<String, CachedTable>>>,
     load_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    query_cache: Arc<RwLock<HashMap<(String, String), CachedQueryEntry>>>,
+    query_cache_hits: Arc<AtomicU64>,
+    query_cache_misses: Arc<AtomicU64>,
     #[cfg(test)]
     parse_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct QueryEnvelope {
+pub(crate) struct QueryEnvelope {
     #[serde(default)]
-    predicates: Vec<Predicate>,
+    pub(crate) predicates: Vec<Predicate>,
     #[serde(default, rename = "defaultSort")]
-    default_sort: Vec<SortSpec>,
+    pub(crate) default_sort: Vec<SortSpec>,
     #[serde(default, rename = "gridQuery")]
-    grid_query: Option<GridQueryPayload>,
+    pub(crate) grid_query: Option<GridQueryPayload>,
     /// Optional row cap set declaratively by Roc (`None` or `0` = all matching rows).
     #[serde(default)]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
     /// Optional chunk size in rows for Arrow IPC streaming frames (default 4_096).
     #[serde(default, rename = "batchSize")]
-    batch_size: Option<usize>,
+    pub(crate) batch_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Predicate {
-    col: String,
-    op: String,
+pub(crate) struct Predicate {
+    pub(crate) col: String,
+    pub(crate) op: String,
     #[serde(default)]
-    val: String,
+    pub(crate) val: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct GridQueryPayload {
+pub(crate) struct GridQueryPayload {
     #[serde(default)]
-    sort: Vec<SortSpec>,
+    pub(crate) sort: Vec<SortSpec>,
     #[serde(default)]
-    filter: HashMap<String, serde_json::Value>,
+    pub(crate) filter: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct SortSpec {
-    col: String,
-    dir: String,
+pub(crate) struct SortSpec {
+    pub(crate) col: String,
+    pub(crate) dir: String,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +396,33 @@ impl PagedQuery {
             }
         }
     }
+
+    /// Wraps an already-filtered/sorted sequence of Arrow `RecordBatch`es (e.g. from DataFusion
+    /// or an external Arrow Flight `do_get` stream) as a random-access `PagedQuery`.
+    pub fn from_batches(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> Self {
+        let mut batch_offsets = Vec::with_capacity(batches.len() + 1);
+        let mut total_rows = 0usize;
+        let non_empty: Vec<RecordBatch> = batches
+            .into_iter()
+            .filter(|b| b.num_rows() > 0)
+            .inspect(|b| {
+                batch_offsets.push(total_rows);
+                total_rows += b.num_rows();
+            })
+            .collect();
+        batch_offsets.push(total_rows);
+
+        Self {
+            schema,
+            total_rows,
+            source: PagedSource::ZeroCopyRange {
+                batches: Arc::new(non_empty),
+                batch_offsets: Arc::new(batch_offsets),
+                source_total_rows: total_rows,
+                reverse: false,
+            },
+        }
+    }
 }
 
 fn gather_pairs(batches: &[RecordBatch], pairs: &[(usize, usize)]) -> Result<RecordBatch> {
@@ -527,6 +573,9 @@ impl DataCatalog {
             data_dir: data_dir.into(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             load_locks: Arc::new(Mutex::new(HashMap::new())),
+            query_cache: Arc::new(RwLock::new(HashMap::new())),
+            query_cache_hits: Arc::new(AtomicU64::new(0)),
+            query_cache_misses: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -534,6 +583,125 @@ impl DataCatalog {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn cached_dataset_count(&self) -> usize {
+        self.cache.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn query_cache_stats(&self) -> (usize, u64, u64) {
+        let len = self.query_cache.read().map(|g| g.len()).unwrap_or(0);
+        (
+            len,
+            self.query_cache_hits.load(AtomicOrdering::Relaxed),
+            self.query_cache_misses.load(AtomicOrdering::Relaxed),
+        )
+    }
+
+    /// Resolves a `.parquet` file directly, or a companion `<stem>.parquet` next to `<stem>.csv`
+    /// when present in `data_dir`.
+    pub fn resolve_parquet_path(&self, source: &str) -> Result<Option<PathBuf>> {
+        validate_source_name(source)?;
+        let direct = self.data_dir.join(source);
+        if source.ends_with(".parquet") {
+            return Ok(Some(direct));
+        }
+        if let Some(stem) = source.strip_suffix(".csv") {
+            let companion = self.data_dir.join(format!("{stem}.parquet"));
+            if companion.is_file() {
+                return Ok(Some(companion));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns cached Arrow `(Schema, Vec<RecordBatch>)` for zero-copy DataFusion `MemTable` registration.
+    pub fn cached_schema_and_batches(&self, source: &str) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+        let table = self.load_table(source)?;
+        Ok((table.schema, (*table.batches).clone()))
+    }
+
+    /// Exports the exact authorized filtered/sorted slice as CSV bytes (capped at `MAX_EXPORT_ROWS`).
+    pub fn export_filtered_csv(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
+        let paged = self.open_paged_cached(source, filter_json)?;
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow_csv::WriterBuilder::new()
+                .with_header(true)
+                .build(&mut buf);
+            let total = paged.total_rows().min(MAX_EXPORT_ROWS);
+            let mut offset = 0usize;
+            while offset < total {
+                let end = (offset + 16_384).min(total);
+                if let Some(batch) = paged.slice_page(offset, end)? {
+                    writer.write(&batch)?;
+                }
+                offset = end;
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Exports the exact authorized filtered/sorted slice as Zstd-compressed Apache Parquet bytes.
+    pub fn export_filtered_parquet(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
+        let paged = self.open_paged_cached(source, filter_json)?;
+        let schema = paged.schema();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .build();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))?;
+            let total = paged.total_rows().min(MAX_EXPORT_ROWS);
+            let mut offset = 0usize;
+            while offset < total {
+                let end = (offset + 65_536).min(total);
+                if let Some(batch) = paged.slice_page(offset, end)? {
+                    writer.write(&batch)?;
+                }
+                offset = end;
+            }
+            writer.close()?;
+        }
+        Ok(buf)
+    }
+
+    /// Shared ticket-keyed `PagedQuery` cache (bounded 32 entries, 60s TTL) so multiple
+    /// islands or tabs sharing `(dataset, filter)` reuse one filtered/sorted result.
+    pub fn open_paged_cached(&self, source: &str, filter_json: &str) -> Result<Arc<PagedQuery>> {
+        let key = (source.to_owned(), filter_json.to_owned());
+        let ttl = Duration::from_secs(QUERY_CACHE_TTL_SECS);
+        if let Ok(guard) = self.query_cache.read()
+            && let Some(entry) = guard.get(&key)
+            && entry.inserted_at.elapsed() < ttl
+        {
+            self.query_cache_hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(entry.paged.clone());
+        }
+
+        self.query_cache_misses.fetch_add(1, AtomicOrdering::Relaxed);
+        let paged = Arc::new(self.open_paged(source, filter_json)?);
+        if let Ok(mut guard) = self.query_cache.write() {
+            if guard.len() >= QUERY_CACHE_MAX_ENTRIES {
+                guard.retain(|_, v| v.inserted_at.elapsed() < ttl);
+                if guard.len() >= QUERY_CACHE_MAX_ENTRIES
+                    && let Some(oldest_k) = guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.inserted_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_k);
+                }
+            }
+            guard.insert(
+                key,
+                CachedQueryEntry {
+                    paged: paged.clone(),
+                    inserted_at: Instant::now(),
+                },
+            );
+        }
+        Ok(paged)
     }
 
     fn file_load_lock(&self, source: &str) -> Arc<Mutex<()>> {
@@ -565,45 +733,70 @@ impl DataCatalog {
         #[cfg(test)]
         self.parse_count.fetch_add(1, AtomicOrdering::SeqCst);
 
-        let full_path = self.data_dir.join(source);
-        let file = File::open(&full_path)
-            .with_context(|| format!("failed to open dataset {}", full_path.display()))?;
-        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let (schema, batches, batch_offsets, total_rows) =
+            if let Some(pq_path) = self.resolve_parquet_path(source)? {
+                let pq_file = File::open(&pq_path)
+                    .with_context(|| format!("failed to open Parquet {}", pq_path.display()))?;
+                let builder = ParquetRecordBatchReaderBuilder::try_new(pq_file)?
+                    .with_batch_size(CSV_READ_BATCH_SIZE);
+                let schema = builder.schema().clone();
+                let pq_reader = builder.build()?;
 
-        let (raw_schema, _) = Format::default()
-            .with_header(true)
-            .infer_schema(&mut reader, Some(2048))
-            .with_context(|| format!("failed to infer Arrow schema for {source}"))?;
-
-        let fields: Vec<Field> = raw_schema
-            .fields()
-            .iter()
-            .map(|f| match f.data_type() {
-                DataType::Null => Field::new(f.name(), DataType::Utf8, true),
-                _ => (**f).clone(),
-            })
-            .collect();
-        let schema = Arc::new(Schema::new(fields));
-
-        reader.seek(SeekFrom::Start(0))?;
-        let csv_reader = arrow_csv::ReaderBuilder::new(schema.clone())
-            .with_header(true)
-            .with_batch_size(CSV_READ_BATCH_SIZE)
-            .build(reader)?;
-
-        let mut batches = Vec::new();
-        let mut batch_offsets = Vec::new();
-        let mut total_rows = 0usize;
-
-        for batch_res in csv_reader {
-            let b = batch_res?;
-            if b.num_rows() > 0 {
+                let mut batches = Vec::new();
+                let mut batch_offsets = Vec::new();
+                let mut total_rows = 0usize;
+                for batch_res in pq_reader {
+                    let b = batch_res?;
+                    if b.num_rows() > 0 {
+                        batch_offsets.push(total_rows);
+                        total_rows += b.num_rows();
+                        batches.push(b);
+                    }
+                }
                 batch_offsets.push(total_rows);
-                total_rows += b.num_rows();
-                batches.push(b);
-            }
-        }
-        batch_offsets.push(total_rows);
+                (schema, batches, batch_offsets, total_rows)
+            } else {
+                let full_path = self.data_dir.join(source);
+                let file = File::open(&full_path)
+                    .with_context(|| format!("failed to open dataset {}", full_path.display()))?;
+                let mut reader = BufReader::with_capacity(1 << 20, file);
+
+                let (raw_schema, _) = Format::default()
+                    .with_header(true)
+                    .infer_schema(&mut reader, Some(2048))
+                    .with_context(|| format!("failed to infer Arrow schema for {source}"))?;
+
+                let fields: Vec<Field> = raw_schema
+                    .fields()
+                    .iter()
+                    .map(|f| match f.data_type() {
+                        DataType::Null => Field::new(f.name(), DataType::Utf8, true),
+                        _ => (**f).clone(),
+                    })
+                    .collect();
+                let schema = Arc::new(Schema::new(fields));
+
+                reader.seek(SeekFrom::Start(0))?;
+                let csv_reader = arrow_csv::ReaderBuilder::new(schema.clone())
+                    .with_header(true)
+                    .with_batch_size(CSV_READ_BATCH_SIZE)
+                    .build(reader)?;
+
+                let mut batches = Vec::new();
+                let mut batch_offsets = Vec::new();
+                let mut total_rows = 0usize;
+
+                for batch_res in csv_reader {
+                    let b = batch_res?;
+                    if b.num_rows() > 0 {
+                        batch_offsets.push(total_rows);
+                        total_rows += b.num_rows();
+                        batches.push(b);
+                    }
+                }
+                batch_offsets.push(total_rows);
+                (schema, batches, batch_offsets, total_rows)
+            };
 
         // Detect monotonically non-decreasing scalar columns once on load (enables O(1) ASC/DESC sort).
         let sorted_asc_cols = detect_sorted_asc_columns(&schema, &batches);
@@ -844,6 +1037,7 @@ impl DataCatalog {
     /// Computes a generic group-by aggregation (`group: Utf8`, `count: Int64`, `total: Float64`)
     /// over the exact filtered (and optionally limited/sorted) row set matching the table.
     /// Uses parallel per-shard aggregation for full-table scans (10M rows in ~20-35 ms).
+    #[cfg(test)]
     pub fn aggregate_by(
         &self,
         source: &str,
@@ -947,6 +1141,160 @@ impl DataCatalog {
         Ok((agg_schema, Some(batch), total_matched))
     }
 
+    /// Returns the dataset's schema, a representative strided sample batch (up to 512 rows
+    /// evenly spaced across the full dataset so sorted/grouped files cover all categories),
+    /// and total rows so `LiveFeed` can synthesize realistic schema-matching CDC ticks.
+    pub fn sample_schema_and_batch(
+        &self,
+        source: &str,
+    ) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
+        let table = self.load_table(source)?;
+        if table.total_rows == 0 || table.batches.is_empty() {
+            return Ok((table.schema, None, 0));
+        }
+        let sample_n = table.total_rows.min(512);
+        let mut pairs = Vec::with_capacity(sample_n);
+        for i in 0..sample_n {
+            let global_idx = if sample_n == 1 {
+                0
+            } else {
+                (i * (table.total_rows - 1)) / (sample_n - 1)
+            };
+            let b_idx = match table.batch_offsets.binary_search(&global_idx) {
+                Ok(idx) => idx,
+                Err(idx) => idx.saturating_sub(1),
+            };
+            let r_idx = global_idx - table.batch_offsets[b_idx];
+            pairs.push((b_idx, r_idx));
+        }
+        let sample = gather_pairs(&table.batches, &pairs)?;
+        Ok((table.schema, Some(sample), table.total_rows))
+    }
+
+    /// Filters a single incoming Arrow `RecordBatch` (e.g. a live CDC tick) using the
+    /// exact same compiled predicate + AG Grid filter JSON carried in an HMAC ticket.
+    pub fn filter_single_batch(
+        &self,
+        batch: &RecordBatch,
+        filter_json: &str,
+    ) -> Result<Option<RecordBatch>> {
+        if batch.num_rows() == 0 {
+            return Ok(None);
+        }
+        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
+            QueryEnvelope::default()
+        } else {
+            serde_json::from_str(filter_json).unwrap_or_default()
+        };
+        let schema = batch.schema();
+        let compiled_preds: Vec<CompiledPredicate> = envelope
+            .predicates
+            .iter()
+            .filter_map(|p| compile_predicate(&schema, p))
+            .collect();
+        let grid_query = envelope.grid_query.unwrap_or_default();
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
+            .filter
+            .iter()
+            .filter_map(|(col, spec)| schema.index_of(col).ok().map(|idx| (idx, spec.clone())))
+            .collect();
+
+        if compiled_preds.is_empty() && resolved_grid_filters.is_empty() {
+            return Ok(Some(batch.clone()));
+        }
+
+        let idxs = filter_batch_indices(batch, &compiled_preds, &resolved_grid_filters);
+        if idxs.is_empty() {
+            return Ok(None);
+        }
+        if idxs.len() == batch.num_rows() {
+            return Ok(Some(batch.clone()));
+        }
+        let idx_arr = UInt32Array::from(idxs);
+        Ok(Some(take_record_batch(batch, &idx_arr)?))
+    }
+
+    /// Builds a mutable incremental aggregation state for `mode=aggregate` (including live CDC ticks).
+    pub fn open_aggregate_state(
+        &self,
+        source: &str,
+        filter_json: &str,
+        group_by: &str,
+        value_col: Option<&str>,
+    ) -> Result<AggregateState> {
+        let table = self.load_table(source)?;
+        let group_idx = table
+            .schema
+            .index_of(group_by)
+            .with_context(|| format!("unknown group_by column: {group_by}"))?;
+        let val_idx = match value_col.filter(|s| !s.trim().is_empty()) {
+            Some(name) => table.schema.index_of(name).ok(),
+            None => None,
+        };
+
+        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
+            QueryEnvelope::default()
+        } else {
+            serde_json::from_str(filter_json).unwrap_or_default()
+        };
+        let limit = envelope.limit.filter(|&l| l > 0);
+        let grid_query = envelope.grid_query.unwrap_or_default();
+
+        let compiled_preds: Vec<CompiledPredicate> = envelope
+            .predicates
+            .iter()
+            .filter_map(|p| compile_predicate(&table.schema, p))
+            .collect();
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
+            .filter
+            .iter()
+            .filter_map(|(col, spec)| table.schema.index_of(col).ok().map(|idx| (idx, spec.clone())))
+            .collect();
+
+        let has_sort = !grid_query.sort.is_empty() || !envelope.default_sort.is_empty();
+        let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
+
+        let (counts_map, total_matched): (HashMap<String, (i64, f64)>, usize) =
+            if let Some(lim) = limit {
+                if has_sort {
+                    let paged = self.open_paged(source, filter_json)?;
+                    aggregate_paged(&paged, group_idx, val_idx)
+                } else {
+                    aggregate_sequential_limit(
+                        &table.batches,
+                        group_idx,
+                        val_idx,
+                        &compiled_preds,
+                        &resolved_grid_filters,
+                        lim,
+                    )
+                }
+            } else {
+                aggregate_parallel(
+                    &table.batches,
+                    group_idx,
+                    val_idx,
+                    unfiltered,
+                    &compiled_preds,
+                    &resolved_grid_filters,
+                )
+            };
+
+        let agg_schema = Arc::new(Schema::new(vec![
+            Field::new("group", DataType::Utf8, false),
+            Field::new("count", DataType::Int64, false),
+            Field::new("total", DataType::Float64, false),
+        ]));
+
+        Ok(AggregateState {
+            agg_schema,
+            counts: counts_map,
+            total_rows: total_matched,
+            group_idx,
+            val_idx,
+        })
+    }
+
     #[cfg(test)]
     pub fn query_batches(
         &self,
@@ -962,6 +1310,89 @@ impl DataCatalog {
             out.push(b);
         }
         Ok((schema, out))
+    }
+}
+
+pub struct AggregateState {
+    agg_schema: Arc<Schema>,
+    counts: HashMap<String, (i64, f64)>,
+    total_rows: usize,
+    group_idx: usize,
+    val_idx: Option<usize>,
+}
+
+impl AggregateState {
+    pub fn schema(&self) -> Arc<Schema> {
+        self.agg_schema.clone()
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    /// Incrementally applies a filtered CDC delta batch (`sign = +1` for Upsert, `-1` for Remove).
+    pub fn apply_delta(&mut self, batch: &RecordBatch, sign: i64) {
+        if batch.num_rows() == 0 {
+            return;
+        }
+        let g_col = TypedCol::from_array(batch.column(self.group_idx).as_ref());
+        let v_col = self
+            .val_idx
+            .map(|i| TypedCol::from_array(batch.column(i).as_ref()));
+        let sign_f = sign as f64;
+        for row in 0..batch.num_rows() {
+            let key = if let Some(s) = g_col.str_val(row) {
+                s.to_owned()
+            } else {
+                match g_col.cell(row) {
+                    CellValue::Null => "(null)".to_owned(),
+                    other => cell_to_display_string(&other),
+                }
+            };
+            let val = v_col.as_ref().map_or(1.0, |vc| match vc.cell(row) {
+                CellValue::Int(v) => v as f64,
+                CellValue::Float(v) => v,
+                _ => 0.0,
+            });
+            let entry = self.counts.entry(key).or_insert((0, 0.0));
+            entry.0 = (entry.0 + sign).max(0);
+            entry.1 = (entry.1 + sign_f * val).max(0.0);
+        }
+        self.counts.retain(|_, (c, _)| *c > 0);
+        if sign >= 0 {
+            self.total_rows = self.total_rows.saturating_add(batch.num_rows());
+        } else {
+            self.total_rows = self.total_rows.saturating_sub(batch.num_rows());
+        }
+    }
+
+    pub fn to_record_batch(&self) -> Result<Option<RecordBatch>> {
+        if self.counts.is_empty() {
+            return Ok(None);
+        }
+        let mut entries: Vec<(String, i64, f64)> = self
+            .counts
+            .iter()
+            .map(|(k, &(c, s))| (k.clone(), c, s))
+            .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if entries.len() > 20 {
+            let tail = entries.split_off(19);
+            let tail_count: i64 = tail.iter().map(|e| e.1).sum();
+            let tail_sum: f64 = tail.iter().map(|e| e.2).sum();
+            entries.push(("Other".to_owned(), tail_count, tail_sum));
+        }
+
+        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
+        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.1));
+        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+
+        let batch = RecordBatch::try_new(
+            self.agg_schema.clone(),
+            vec![Arc::new(groups), Arc::new(counts), Arc::new(totals)],
+        )?;
+        Ok(Some(batch))
     }
 }
 
@@ -1649,7 +2080,7 @@ fn validate_source_name(source: &str) -> Result<()> {
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
-        || !trimmed.ends_with(".csv")
+        || !(trimmed.ends_with(".csv") || trimmed.ends_with(".parquet"))
     {
         bail!("disallowed dataset source name: {source}");
     }

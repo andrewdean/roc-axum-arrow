@@ -1,10 +1,13 @@
-import { DataType, tableFromIPC } from 'https://cdn.jsdelivr.net/npm/apache-arrow@18/+esm';
-import { AllCommunityModule, ModuleRegistry, createGrid } from 'https://cdn.jsdelivr.net/npm/ag-grid-community@33/+esm';
+import { DataType, tableFromIPC } from '/vendor/apache-arrow.mjs';
+import { AllCommunityModule, ModuleRegistry, createGrid } from '/vendor/ag-grid-community.mjs';
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
 const OP_SCHEMA = 0x00;
+const OP_UPSERT = 0x02;
+const OP_REMOVE = 0x03;
 const OP_PAGE   = 0x04;
+const MAX_LIVE_OVERLAY = 200;
 
 const INT_FMT = new Intl.NumberFormat('en-US');
 const DEC_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
@@ -118,7 +121,7 @@ function columnDefForField(field, overrides) {
 }
 
 class ArrowGrid extends HTMLElement {
-  static observedAttributes = ['ticket', 'col-config'];
+  static observedAttributes = ['ticket', 'col-config', 'live', 'clear-seq'];
 
   #mountEl = null;
   #gridApi = null;
@@ -127,12 +130,18 @@ class ArrowGrid extends HTMLElement {
   #schemaKey = '';
   #colMeta = [];
   #queryTimer = null;
+  #baseRowCount = 0;
   #rowCount = 0;
   #queryMs = null;
+  #liveRows = [];
+  #liveDeltaTotal = 0;
+  #liveTicks = 0;
   #suppressQueryEvents = false;
   #awaitingTicket = false;
   #nextReqId = 0;
   #pendingPages = new Map();
+  #lastConnKey = '';
+  #receivedReady = false;
 
   get ticket() {
     return this.getAttribute('ticket') ?? '';
@@ -218,78 +227,137 @@ class ArrowGrid extends HTMLElement {
   }
 
   attributeChangedCallback(name, oldVal, newVal) {
-    if (name === 'ticket' && oldVal !== newVal && this.#gridApi) {
+    if (name === 'clear-seq' && oldVal !== newVal && this.#gridApi) {
+      this.#suppressQueryEvents = true;
+      try {
+        this.#gridApi.setFilterModel(null);
+        this.#gridApi.applyColumnState({ defaultState: { sort: null } });
+      } finally {
+        setTimeout(() => { this.#suppressQueryEvents = false; }, 0);
+      }
+      return;
+    }
+
+    if ((name === 'ticket' || name === 'live') && oldVal !== newVal && this.#gridApi) {
+      const ticket = this.getAttribute('ticket') ?? '';
+      const live = this.getAttribute('live') === 'true';
+      const connKey = `${ticket}|${live}`;
+      if (!ticket || connKey === this.#lastConnKey) return;
+      this.#lastConnKey = connKey;
+
       this.#failPendingPages();
       this.#schemaBytes = null;
+      this.#baseRowCount = 0;
       this.#rowCount = 0;
+      this.#liveRows = [];
+      this.#liveDeltaTotal = 0;
+      this.#liveTicks = 0;
       this.#queryMs = null;
       this.#awaitingTicket = false;
       this.#emitStats('streaming');
-      this.#connect(newVal);
+      this.#connect(ticket, live);
     }
   }
 
   #emitStats(status) {
+    const live = this.getAttribute('live') === 'true';
     this.dispatchEvent(new CustomEvent('grid-stats', {
       bubbles: true,
-      detail: { rowCount: this.#rowCount, queryMs: this.#queryMs, status },
+      detail: {
+        rowCount: this.#rowCount,
+        queryMs: this.#queryMs,
+        status,
+        live,
+        liveTicks: this.#liveTicks,
+      },
     }));
   }
 
-  #installDatasource(ws, totalRows) {
+  #installDatasource(ws) {
     const self = this;
-    this.#gridApi.setGridOption('infiniteInitialRowCount', totalRows > 0 ? Math.min(totalRows, 500) : 0);
+    const initCount = self.#rowCount > 0 ? Math.min(self.#rowCount, 500) : 0;
+    this.#gridApi.setGridOption('infiniteInitialRowCount', initCount);
     this.#gridApi.setGridOption('datasource', {
       getRows(params) {
         if (self.#ws !== ws || self.#awaitingTicket || ws.readyState !== WebSocket.OPEN) {
           params.failCallback();
           return;
         }
-        if (totalRows === 0 || params.startRow >= totalRows) {
-          params.successCallback([], totalRows);
+        const liveLen = self.#liveRows.length;
+        const total = self.#baseRowCount + liveLen;
+        if (total === 0 || params.startRow >= total) {
+          params.successCallback([], total);
           return;
         }
+
+        // Prepend live CDC rows at the top of the infinite viewport while seamlessly paging
+        // all historical Arrow rows underneath.
+        const overlaySlice =
+          params.startRow < liveLen
+            ? self.#liveRows.slice(params.startRow, Math.min(params.endRow, liveLen))
+            : [];
+        const histStart = Math.max(0, params.startRow - liveLen);
+        const histEnd = Math.max(0, params.endRow - liveLen);
+
+        if (histEnd <= histStart || histStart >= self.#baseRowCount) {
+          params.successCallback(overlaySlice, total);
+          return;
+        }
+
         const reqId = (++self.#nextReqId) >>> 0;
         self.#pendingPages.set(reqId, {
           success: params.successCallback,
           fail: params.failCallback,
-          totalRows,
+          prefix: overlaySlice,
         });
-        ws.send(JSON.stringify({ reqId, start: params.startRow, end: params.endRow }));
+        ws.send(JSON.stringify({ reqId, start: histStart, end: histEnd }));
       },
     });
   }
 
-  #connect(ticket) {
+  #connect(ticket, live = this.getAttribute('live') === 'true') {
     this.#ws?.close();
     this.#ws = null;
     this.#failPendingPages();
     if (!ticket) return;
+    this.#lastConnKey = `${ticket}|${live}`;
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsPath = this.getAttribute('ws-url') ?? '/ws/flight';
-    const wsUrl = `${proto}//${location.host}${wsPath}?ticket=${encodeURIComponent(ticket)}&mode=paged`;
+    const liveParam = live ? '&live=true' : '';
+    const wsUrl = `${proto}//${location.host}${wsPath}?ticket=${encodeURIComponent(ticket)}&mode=paged${liveParam}`;
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
+    this.#receivedReady = false;
 
     ws.onerror = () => {
       if (this.#ws === ws) this.#emitStats('error');
     };
 
+    ws.onclose = () => {
+      // If the socket closed before receiving `ready` (e.g. 300s HMAC ticket expired after idle),
+      // request a fresh ticket from the control plane automatically.
+      if (this.#ws === ws && !this.#receivedReady) {
+        this.dispatchEvent(new CustomEvent('ticket-expired', { bubbles: true }));
+      }
+    };
+
     ws.onmessage = ({ data }) => {
       if (this.#ws !== ws || !this.#gridApi) return;
 
-      // Text control frame: {"type":"ready","totalRows":N,"queryMs":...}
+      // Text control frame: {"type":"ready","totalRows":N,"queryMs":...,"live":bool}
       if (typeof data === 'string') {
         try {
           const msg = JSON.parse(data);
           if (msg.type === 'ready') {
-            this.#rowCount = msg.totalRows ?? 0;
+            this.#receivedReady = true;
+            this.#baseRowCount = msg.totalRows ?? 0;
+            this.#rowCount = this.#baseRowCount + this.#liveDeltaTotal;
             this.#queryMs = typeof msg.queryMs === 'number' ? msg.queryMs : null;
             this.#awaitingTicket = false;
             this.#emitStats('live');
-            this.#installDatasource(ws, this.#rowCount);
+            this.#installDatasource(ws);
           }
         } catch {
           // ignore malformed control frames
@@ -328,20 +396,53 @@ class ArrowGrid extends HTMLElement {
         return;
       }
 
+      if (op === OP_UPSERT && this.#schemaBytes) {
+        const payload = bytes.subarray(1);
+        const table = tableFromIPC([this.#schemaBytes, payload]);
+        const newRows = materializeRows(table, this.#colMeta);
+        if (newRows.length > 0) {
+          this.#liveRows = [...newRows.reverse(), ...this.#liveRows].slice(0, MAX_LIVE_OVERLAY);
+          this.#liveDeltaTotal += newRows.length;
+          this.#liveTicks += newRows.length;
+          this.#rowCount = this.#baseRowCount + this.#liveDeltaTotal;
+          this.#emitStats('live');
+          this.#gridApi.refreshInfiniteCache();
+        }
+        return;
+      }
+
+      if (op === OP_REMOVE && this.#schemaBytes) {
+        const payload = bytes.subarray(1);
+        const table = tableFromIPC([this.#schemaBytes, payload]);
+        const remRows = materializeRows(table, this.#colMeta);
+        if (remRows.length > 0) {
+          const idCol = this.getAttribute('row-id') ?? 'id';
+          const remIds = new Set(remRows.map((r) => String(r[idCol])));
+          this.#liveRows = this.#liveRows.filter((r) => !remIds.has(String(r[idCol])));
+          this.#liveDeltaTotal = Math.max(0, this.#liveDeltaTotal - remRows.length);
+          this.#rowCount = this.#baseRowCount + this.#liveDeltaTotal;
+          this.#emitStats('live');
+          this.#gridApi.refreshInfiniteCache();
+        }
+        return;
+      }
+
       if (op === OP_PAGE && bytes.length >= 5 && this.#schemaBytes) {
         const reqId = new DataView(data, 1, 4).getUint32(0, true);
         const pending = this.#pendingPages.get(reqId);
         if (!pending) return;
         this.#pendingPages.delete(reqId);
 
+        const total = this.#baseRowCount + this.#liveRows.length;
         const payload = bytes.subarray(5);
         if (payload.length === 0) {
-          pending.success([], pending.totalRows);
+          pending.success(pending.prefix, total);
           return;
         }
         const table = tableFromIPC([this.#schemaBytes, payload]);
         const rows = materializeRows(table, this.#colMeta);
-        pending.success(rows, pending.totalRows);
+        const combined = pending.prefix.length > 0 ? pending.prefix.concat(rows) : rows;
+        pending.success(combined, total);
       }
     };
   }

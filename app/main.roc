@@ -30,6 +30,7 @@ Model : {
     session_id : Str,
     active_view : ActiveView,
     grid_query_raw : Str,
+    clear_seq : U64,
     active_ticket : Try(Grid.FlightTicket, [NoTicket]),
     selected_row : Try(Grid.RowId, [NoneSelected]),
     last_error : Try({}, AppError),
@@ -117,6 +118,12 @@ chart_query_spec = |active_view, grid_query_raw| match active_view {
     }
 }
 
+is_live_view : ActiveView -> Bool
+is_live_view = |active_view| match active_view {
+    TradesView(tr) => tr.live_tape
+    _ => False
+}
+
 grid_subscription : Model -> Sub
 grid_subscription = |model| {
     { dataset, filter } = grid_query_spec(model.active_view, model.grid_query_raw)
@@ -125,13 +132,34 @@ grid_subscription = |model| {
         AccountsView(_) => (Account.row_id_col, Account.col_config_json)
         TradesView(_) => (Trade.row_id_col, Trade.col_config_json)
     }
+    live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
         id: "live-grid",
         selector: "#live-grid",
         dataset,
         filter,
-        render_key: "${row_id_col}|${col_config}",
+        render_key: "${row_id_col}|${col_config}|${live_flag}|${model.clear_seq.to_str()}",
         html_template: view_grid_with_ticket(model, Sub.ticket_placeholder),
+    })
+}
+
+kpi_subscription : Model -> Sub
+kpi_subscription = |model| {
+    # Shares `chart_query_spec` so `#live-kpi` and `#live-chart` reuse one HMAC ticket
+    # and both skip redundant recomputation on pure unlimited table sorts.
+    { dataset, filter } = chart_query_spec(model.active_view, model.grid_query_raw)
+    kpi = match model.active_view {
+        EquitiesView(_) => Equity.kpi_spec
+        AccountsView(_) => Account.kpi_spec
+        TradesView(_) => Trade.kpi_spec
+    }
+    Sub.island({
+        id: "live-kpi",
+        selector: "#live-kpi",
+        dataset,
+        filter,
+        render_key: "${kpi.price_col}|${kpi.value_col}|${kpi.value_label}",
+        html_template: view_kpi_with_ticket(model, Sub.ticket_placeholder),
     })
 }
 
@@ -143,21 +171,23 @@ chart_subscription = |model| {
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
     }
+    live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
         id: "live-chart",
         selector: "#live-chart",
         dataset,
         filter,
-        render_key: "${spec.group_by}|${spec.value_col}|${spec.active_value}|${spec.title}",
+        render_key: "${spec.group_by}|${spec.value_col}|${spec.active_value}|${spec.title}|${live_flag}",
         html_template: view_chart_with_ticket(model, Sub.ticket_placeholder),
     })
 }
 
-# Any number of islands (1, 2, or N) subscribe purely as a function of `Model`.
+# Any number of islands (1, 2, 3, or N) subscribe purely as a function of `Model`.
 # The host diffs identities automatically on every transition.
 subscriptions : Model -> List(Sub)
 subscriptions = |model| [
     grid_subscription(model),
+    kpi_subscription(model),
     chart_subscription(model),
 ]
 
@@ -297,6 +327,9 @@ model_to_url = |active_view| {
             if tr.chunk_size != Chunk4k {
                 $p = $p.append("chunk_size=${Trade.chunk_size_to_str(tr.chunk_size)}")
             }
+            if tr.live_tape {
+                $p = $p.append("live=on")
+            }
             $p
         }
     }
@@ -322,6 +355,7 @@ init = |flags| {
         session_id,
         active_view: initial_view,
         grid_query_raw: "",
+        clear_seq: 0,
         active_ticket: Err(NoTicket),
         selected_row: Err(NoneSelected),
         last_error: Ok({}),
@@ -437,6 +471,30 @@ update = |model, event| match event {
         (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
     }
 
+    Event.HttpAction({ path: "/clear-filters", signals_json: _ }) => {
+        reset_view = match model.active_view {
+            EquitiesView(_) => EquitiesView(Equity.default_state)
+            AccountsView(_) => AccountsView(Account.default_state)
+            TradesView(tr) => TradesView({ ..Trade.default_state, row_limit: tr.row_limit, chunk_size: tr.chunk_size, live_tape: tr.live_tape })
+        }
+        next = {
+            ..model,
+            active_view: reset_view,
+            grid_query_raw: "",
+            clear_seq: model.clear_seq + 1,
+            selected_row: Err(NoneSelected),
+            last_error: Ok({}),
+        }
+        (
+            next,
+            [
+                Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
+                Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
+                Cmd.ReplaceUrl(model_to_url(reset_view)),
+            ],
+        )
+    }
+
     Event.HttpAction({ path: "/query-changed", signals_json }) => {
         raw_query = match WireJson.get_raw(signals_json, "gridQuery") {
             Ok(raw) => raw
@@ -510,6 +568,10 @@ apply_filter = |active_view, key, val| match active_view {
             "chunk_size" => {
                 c = Trade.parse_chunk_size(val)?
                 Ok(TradesView({ ..tr, chunk_size: c }))
+            }
+            "live" => {
+                live = Trade.parse_live_tape(val)?
+                Ok(TradesView({ ..tr, live_tape: live }))
             }
             other => Err(UnknownFilter(other))
         }
@@ -706,9 +768,37 @@ view_toolbar_node = |model| {
                     filter_btn(sid, "chunk_size", "65536", "64k", "", tr.chunk_size == Chunk64k),
                 ],
             ),
+            Html.div(
+                [Html.class("filter-group"), Html.role("group"), Html.aria_label("Live tape streaming")],
+                [
+                    Html.span([Html.class("filter-label")], [Html.text("Tape")]),
+                    filter_btn(
+                        sid,
+                        "live",
+                        if tr.live_tape { "off" } else { "on" },
+                        if tr.live_tape { "● Live Tape" } else { "Live Tape" },
+                        "live-toggle",
+                        tr.live_tape,
+                    ),
+                ],
+            ),
         ]
     }
-    Html.div([Html.id("toolbar"), Html.class("toolbar")], groups)
+    clear_post = Html.ds_post_action(sid, "clear-filters")
+    clear_group = Html.div(
+        [Html.class("filter-group"), Html.role("group"), Html.aria_label("Reset filters")],
+        [
+            Html.button(
+                [
+                    Html.type_button,
+                    Html.class("filter-btn clear-all"),
+                    Html.ds_on("click", clear_post),
+                ],
+                [Html.text("Clear Filters")],
+            ),
+        ],
+    )
+    Html.div([Html.id("toolbar"), Html.class("toolbar")], groups.append(clear_group))
 }
 
 view_toolbar : Model -> Str
@@ -731,6 +821,7 @@ view_grid_node_with_ticket = |model, ticket_str| {
 
     select_post = Html.ds_post_action(model.session_id, "select-row")
     query_post = Html.ds_post_action(model.session_id, "query-changed")
+    live_attr = if is_live_view(model.active_view) { [Html.attr("live", "true")] } else { [Html.attr("live", "false")] }
 
     Html.element(
         "arrow-grid",
@@ -739,9 +830,11 @@ view_grid_node_with_ticket = |model, ticket_str| {
             Html.attr("ws-url", "/ws/flight"),
             Html.attr("row-id", row_id_col),
             Html.attr("col-config", col_config),
+            Html.attr("clear-seq", model.clear_seq.to_str()),
             Html.ds_on("grid-row-selected", "\$selectedRow = evt.detail.rowId; ${select_post}"),
             Html.ds_on("grid-query-changed", "\$gridQuery = evt.detail; ${query_post}"),
         ]
+        .concat(live_attr)
         .concat(ticket_attr),
         [
             Html.div([Html.class("ag-theme-quartz grid-mount")].concat(Html.ds_ignore_island), []),
@@ -761,6 +854,49 @@ view_grid_node = |model| {
     view_grid_node_with_ticket(model, t)
 }
 
+view_kpi_node_with_ticket : Model, Str -> Html
+view_kpi_node_with_ticket = |model, ticket_str| {
+    kpi = match model.active_view {
+        EquitiesView(_) => Equity.kpi_spec
+        AccountsView(_) => Account.kpi_spec
+        TradesView(_) => Trade.kpi_spec
+    }
+    ticket_attr =
+        if ticket_str.is_empty() {
+            []
+        } else {
+            [Html.attr("ticket", ticket_str)]
+        }
+
+    Html.element(
+        "arrow-kpi",
+        [
+            Html.id("live-kpi"),
+            Html.attr("ws-url", "/ws/flight"),
+            Html.attr("price-col", kpi.price_col),
+            Html.attr("value-col", kpi.value_col),
+            Html.attr("value-label", kpi.value_label),
+            Html.attr("price-label", kpi.price_label),
+        ]
+        .concat(ticket_attr),
+        [
+            Html.div([Html.class("kpi-mount")].concat(Html.ds_ignore_island), []),
+        ],
+    )
+}
+
+view_kpi_with_ticket : Model, Str -> Str
+view_kpi_with_ticket = |model, ticket_str| Html.render(view_kpi_node_with_ticket(model, ticket_str))
+
+view_kpi_node : Model -> Html
+view_kpi_node = |model| {
+    t = match model.active_ticket {
+        Ok(tkt) => Grid.FlightTicket.to_str(tkt)
+        Err(_) => ""
+    }
+    view_kpi_node_with_ticket(model, t)
+}
+
 view_chart_node_with_ticket : Model, Str -> Html
 view_chart_node_with_ticket = |model, ticket_str| {
     spec = match model.active_view {
@@ -777,6 +913,7 @@ view_chart_node_with_ticket = |model, ticket_str| {
         }
 
     filter_post = Html.ds_post_action(model.session_id, "set-filter")
+    live_attr = if is_live_view(model.active_view) { [Html.attr("live", "true")] } else { [Html.attr("live", "false")] }
 
     Html.element(
         "arrow-chart",
@@ -791,6 +928,7 @@ view_chart_node_with_ticket = |model, ticket_str| {
             Html.attr("active-value", spec.active_value),
             Html.ds_on("chart-slice-selected", "\$filterKey = evt.detail.filterKey; \$filterVal = evt.detail.filterVal; ${filter_post}"),
         ]
+        .concat(live_attr)
         .concat(ticket_attr),
         [
             Html.div([Html.class("chart-mount")].concat(Html.ds_ignore_island), []),
@@ -882,6 +1020,7 @@ view = |model|
             [
                 view_tabs_node(model),
                 view_toolbar_node(model),
+                view_kpi_node(model),
                 view_chart_node(model),
                 view_grid_node(model),
                 view_inspector_node(model),
@@ -897,7 +1036,18 @@ expect {
     m0.session_id == "default"
         and m0.active_view == EquitiesView(Equity.default_state)
         and cmds0.len() == 4
-        and subs0.len() == 2
+        and subs0.len() == 3
+}
+
+expect {
+    # Clear Filters resets domain filters, clears grid_query_raw, and increments clear_seq!
+    (m0, _) = init("{\"session_id\":\"s1\",\"query\":\"view=accounts&currency=EUR&status=open\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/query-changed", signals_json: "{\"gridQuery\":{\"sort\":[],\"filter\":{\"account_type\":{\"type\":\"contains\",\"filter\":\"CASH\"}}}}" }))
+    (m2, cmds2) = update(m1, Event.HttpAction({ path: "/clear-filters", signals_json: "{}" }))
+    m2.active_view == AccountsView(Account.default_state)
+        and m2.grid_query_raw == ""
+        and m2.clear_seq == 1
+        and cmds2.len() == 3
 }
 
 expect {
@@ -954,7 +1104,7 @@ expect {
 expect {
     (m0, _) = init("{\"session_id\":\"s_abc123\",\"query\":\"view=trades&side=BUY&venue=IEX&row_limit=50000\"}")
     m0.session_id == "s_abc123"
-        and m0.active_view == TradesView({ symbol: AllSymbols, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk4k })
+        and m0.active_view == TradesView({ symbol: AllSymbols, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk4k, live_tape: False })
         and model_to_url(m0.active_view) == "/?view=trades&side=BUY&venue=IEX&row_limit=50000"
 }
 
@@ -978,7 +1128,7 @@ expect {
     (m4, _) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"venue\",\"filterVal\":\"IEX\"}" }))
     (m5, _) = update(m4, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"row_limit\",\"filterVal\":\"50000\"}" }))
     (m6, _) = update(m5, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"chunk_size\",\"filterVal\":\"16384\"}" }))
-    cmds1.len() == 5 and m6.active_view == TradesView({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk16k })
+    cmds1.len() == 5 and m6.active_view == TradesView({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk16k, live_tape: False })
 }
 
 expect {
