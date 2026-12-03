@@ -6,32 +6,53 @@ on:
   pull_request:
 
 jobs:
-  test-and-e2e:
-    runs-on: ubuntu-latest
+  test-e2e-and-load:
+    name: Test, E2E & Load (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-x86_64
+            os: ubuntu-latest
+          - arch: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: false
 
       - uses: jdx/mise-action@v2
         with:
           install: true
 
-      - name: Lint Roc & Rust (roc check + cargo clippy -D warnings)
+      - name: Lint Roc & Rust (roc check + cargo clippy --workspace -D warnings)
         run: mise run lint
 
-      - name: Run Roc, Rust Host, and Arrow Flight unit tests
+      - name: Run Roc, query-core, Rust Host, and Arrow Flight unit tests
         run: mise run test
 
       - name: Build native data-explorer and standalone flight-server
         run: mise run build-all
 
-      - name: Verify embedded DataFusion server + Playwright E2E (incl. Cedar hot-reload)
+      - name: Generate deterministic multi-batch trades fixture for E2E & concurrent load test
         run: |
           python3 - <<'PY'
+          syms = ["AAPL", "MSFT", "NVDA", "GOOG", "AMZN", "META", "TSLA", "BRK"]
+          venues = ["NYSE", "NASDAQ", "IEX", "BATS"]
           with open("trades-10m.csv", "w") as f:
               f.write("trade_id,symbol,side,venue,price,quantity\n")
-              for i, v in enumerate(["NYSE", "NASDAQ", "IEX", "BATS"] * 5, start=1):
-                  f.write(f"{i},AAPL,{'BUY' if i % 2 else 'SELL'},{v},{180.0 + i:.2f},{100 * i}\n")
+              for i in range(1, 50_001):
+                  sym = syms[i % len(syms)]
+                  side = "BUY" if i % 2 else "SELL"
+                  venue = venues[(i // 2) % len(venues)]
+                  price = 150.0 + (i % 300) + ((i % 97) / 100.0)
+                  qty = 10 + (i % 40) * 10
+                  f.write(f"{i},{sym},{side},{venue},{price:.2f},{qty}\n")
           PY
+
+      - name: Verify Embedded DataFusion server + Playwright E2E (incl. Cedar hot-reload)
+        run: |
           cp policies/authz.cedar /tmp/ci-authz.cedar
           npm install --no-save playwright
           npx playwright install --with-deps chromium
@@ -44,7 +65,7 @@ jobs:
           done
           BASE_URL=http://127.0.0.1:3030 CEDAR_POLICY_FILE=/tmp/ci-authz.cedar node tests/e2e/smoke.spec.mjs
 
-      - name: Verify External Arrow Flight gRPC mode (FLIGHT_ADDR)
+      - name: Verify External Arrow Flight gRPC mode (FLIGHT_ADDR) + Playwright E2E
         run: |
           FLIGHT_BIND_ADDR=127.0.0.1:8815 ./target/release/flight-server &
           FLIGHT_PID=$!
@@ -53,14 +74,47 @@ jobs:
           SERVER_PID=$!
           trap "kill $SERVER_PID $FLIGHT_PID 2>/dev/null || true" EXIT
           for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:3031/healthz && break
+            curl -fsS http://127.0.0.1:3031/readyz && break
             sleep 0.5
           done
           BASE_URL=http://127.0.0.1:3031 node tests/e2e/smoke.spec.mjs
 
+      - name: Run Section 8 cross-arch concurrent load & security verification
+        env:
+          BENCH_LABEL: ci-${{ matrix.arch }}
+          BENCH_HTTP_PORT: 3149
+          LOAD_CP_WORKERS: 32
+          LOAD_CP_REQS: 30
+        run: node scripts/load-bench.mjs
+
   docker-build:
-    runs-on: ubuntu-latest
+    name: Multi-Arch Container (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Validate multi-stage non-root Docker build
-        run: docker build --tag roc-axum-arrow:ci .
+        with:
+          lfs: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and smoke-test non-root container image (${{ matrix.platform }})
+        run: |
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --load \
+            --tag roc-axum-arrow:ci .
+          CID=$(docker run -d -p 127.0.0.1:3099:3000 -e TICKET_SECRET=ci-test-secret roc-axum-arrow:ci)
+          trap "docker rm -f $CID >/dev/null 2>&1 || true" EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3099/healthz && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:3099/api/version
