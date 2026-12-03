@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: data-explorer
+  labels:
+    app: data-explorer
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: data-explorer
+  template:
+    metadata:
+      labels:
+        app: data-explorer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/metrics/prometheus"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: data-explorer
+          image: ghcr.io/example/roc-axum-arrow:v1.6.0
+          command: ["/app/data-explorer"]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: BIND_ADDR
+              value: "0.0.0.0:3000"
+            - name: APP_ENV
+              value: "production"
+            - name: DATA_DIR
+              value: "/app"
+            - name: FLIGHT_ADDR
+              value: "http://flight-server:8815"
+            - name: CEDAR_POLICY_FILE
+              value: "/etc/cedar/authz.cedar"
+            - name: AUDIT_LOG_FILE
+              value: "/tmp/roc-arrow-audit.jsonl"
+            - name: QUERY_TIMEOUT_SECS
+              value: "30"
+            - name: RATE_LIMIT_RPS
+              value: "100"
+            - name: EXPORT_RATE_LIMIT_RPM
+              value: "60"
+            - name: TICKET_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: roc-arrow-secrets
+                  key: ticket_secret
+          volumeMounts:
+            - name: cedar-policies
+              mountPath: /etc/cedar
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: cedar-policies
+          configMap:
+            name: roc-arrow-cedar-policies
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: data-explorer
+  labels:
+    app: data-explorer
+spec:
+  selector:
+    app: data-explorer
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -399,6 +399,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/logout", get(oidc_logout))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/openapi.json", get(openapi_spec))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/audit/recent", get(audit_recent))
@@ -658,6 +659,36 @@ async fn sse_stream(
 
     let stream = BroadcastStream::new(rx).filter_map(|res| res.ok().map(Ok));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn build_openapi_spec() -> serde_json::Value {
+    serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "roc-axum-arrow API",
+            "version": "1.6.0",
+            "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
+        },
+        "paths": {
+            "/healthz": { "get": { "summary": "Kubernetes liveness probe", "responses": { "200": { "description": "Process alive" } } } },
+            "/readyz": { "get": { "summary": "Kubernetes readiness probe (Cedar + Arrow Flight gRPC connectivity)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Upstream Arrow Flight unreachable" } } } },
+            "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
+            "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics", "responses": { "200": { "description": "Prometheus metrics text" } } } },
+            "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
+            "/audit/recent": { "get": { "summary": "Recent Cedar authorization decisions from live ring buffer (Action::ViewAudit)", "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100, "maximum": 1000 } }], "responses": { "200": { "description": "Audit events JSON" }, "403": { "description": "Denied by Cedar" } } } },
+            "/export": { "get": { "summary": "Ticket-authenticated + Cedar-authorized CSV or Zstd Parquet export", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "parquet"] } }], "responses": { "200": { "description": "Exported CSV/Parquet bytes" }, "401": { "description": "Invalid/expired HMAC ticket" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/ws/flight": { "get": { "summary": "Pre-upgrade HMAC + Cedar authenticated Binary Arrow IPC WebSocket (mode=paged|aggregate|summary|stream)", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "mode", "in": "query", "schema": { "type": "string", "enum": ["paged", "aggregate", "summary", "stream"] } }, { "name": "live", "in": "query", "schema": { "type": "boolean" } }], "responses": { "101": { "description": "WebSocket upgraded" }, "401": { "description": "Invalid/expired ticket" }, "403": { "description": "Origin or Cedar policy denied" } } } },
+            "/login": { "get": { "summary": "Initiates OIDC Authorization Code + PKCE (S256) login redirect", "responses": { "307": { "description": "Redirect to IdP" }, "404": { "description": "OIDC not configured" } } } },
+            "/auth/callback": { "get": { "summary": "Completes OIDC PKCE callback and sets HttpOnly auth_token cookie", "responses": { "307": { "description": "Signed in redirect" }, "401": { "description": "State/PKCE/JWT verification failed" } } } },
+            "/logout": { "get": { "summary": "Clears auth cookies and redirects to IdP end_session_endpoint or /", "responses": { "307": { "description": "Signed out redirect" } } } },
+            "/session/{id}/stream": { "get": { "summary": "Per-tab Datastar SSE stream", "responses": { "200": { "description": "text/event-stream" } } } },
+            "/session/{id}/action/{path}": { "post": { "summary": "Dispatches a pure-Roc TEA action for an isolated browser tab session", "responses": { "204": { "description": "Action applied; SSE patches fanned out" } } } }
+        }
+    })
+}
+
+async fn openapi_spec() -> impl IntoResponse {
+    Json(build_openapi_spec())
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -1719,5 +1750,13 @@ mod tests {
         assert!(text.contains("# TYPE roc_arrow_cedar_policies gauge"));
         assert!(text.contains("roc_arrow_audit_decisions_total{decision=\"deny\"}"));
         assert!(text.contains("roc_arrow_flight_enabled 0"));
+        assert!(text.contains("roc_arrow_rate_limited_total 0"));
+
+        let spec = build_openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["paths"]["/readyz"].is_object());
+        assert!(spec["paths"]["/api/schema"].is_object());
+        assert!(spec["paths"]["/audit/recent"].is_object());
+        assert!(spec["paths"]["/ws/flight"].is_object());
     }
 }

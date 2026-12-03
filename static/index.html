@@ -717,9 +717,45 @@
       border-color: #ff818266;
       color: #82071e;
     }
+
+    .row-detail-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+      gap: 0.45rem;
+      width: 100%;
+      margin-top: 0.55rem;
+      padding-top: 0.55rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .row-detail-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.12rem;
+      padding: 0.35rem 0.55rem;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+
+    .row-detail-key {
+      font-size: 0.68rem;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }
+
+    .row-detail-val {
+      font-size: 0.8rem;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   </style>
 </head>
-<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', sqlText: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
+<body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', selectedRowFields: '', sqlText: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
   <main class="shell">
     <header class="page-header">
       <div id="app-header">

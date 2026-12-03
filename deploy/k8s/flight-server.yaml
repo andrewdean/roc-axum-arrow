@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flight-server
+  labels:
+    app: flight-server
+    app.kubernetes.io/part-of: roc-axum-arrow
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: flight-server
+  template:
+    metadata:
+      labels:
+        app: flight-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: flight-server
+          image: ghcr.io/example/roc-axum-arrow:v1.6.0
+          command: ["/app/flight-server"]
+          ports:
+            - name: grpc
+              containerPort: 8815
+          env:
+            - name: FLIGHT_BIND_ADDR
+              value: "0.0.0.0:8815"
+            - name: DATA_DIR
+              value: "/app"
+            # Uncomment to enable mTLS between data-explorer and flight-server:
+            # - name: FLIGHT_TLS_CERT
+            #   value: "/etc/flight-tls/tls.crt"
+            # - name: FLIGHT_TLS_KEY
+            #   value: "/etc/flight-tls/tls.key"
+            # - name: FLIGHT_TLS_CLIENT_CA
+            #   value: "/etc/flight-tls/ca.crt"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2000m"
+              memory: "1Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flight-server
+  labels:
+    app: flight-server
+spec:
+  selector:
+    app: flight-server
+  ports:
+    - name: grpc
+      port: 8815
+      targetPort: grpc

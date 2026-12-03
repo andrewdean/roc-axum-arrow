@@ -51,6 +51,7 @@ Model : {
     clear_seq : U64,
     active_ticket : Try(Grid.FlightTicket, [NoTicket]),
     selected_row : Try(Grid.RowId, [NoneSelected]),
+    selected_row_fields : Str,
     last_error : Try({}, AppError),
 }
 
@@ -609,6 +610,7 @@ init = |flags| {
         clear_seq: 0,
         active_ticket: Err(NoTicket),
         selected_row: Err(NoneSelected),
+        selected_row_fields: "",
         last_error: Ok({}),
     }
     (model, patch_chrome(model))
@@ -797,9 +799,18 @@ update = |model, event| match event {
             Ok(v) => v
             Err(_) => signals_json
         }
+        raw_fields = match WireJson.get_str(signals_json, "selectedRowFields") {
+            Ok(v) => v
+            Err(_) => ""
+        }
         match Grid.RowId.parse(raw_id) {
             Ok(row_id) => {
-                next = { ..model, selected_row: Ok(row_id), last_error: Ok({}) }
+                next = {
+                    ..model,
+                    selected_row: Ok(row_id),
+                    selected_row_fields: raw_fields,
+                    last_error: Ok({}),
+                }
                 (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
             }
             Err(err) => {
@@ -810,7 +821,7 @@ update = |model, event| match event {
     }
 
     Event.HttpAction({ path: "/clear-selection", signals_json: _ }) => {
-        next = { ..model, selected_row: Err(NoneSelected), last_error: Ok({}) }
+        next = { ..model, selected_row: Err(NoneSelected), selected_row_fields: "", last_error: Ok({}) }
         (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
     }
 
@@ -1477,7 +1488,7 @@ view_grid_node_with_ticket = |model, ticket_str| {
             Html.attr("row-id", row_id_col),
             Html.attr("col-config", col_config),
             Html.attr("clear-seq", model.clear_seq.to_str()),
-            Html.ds_on("grid-row-selected", "\$selectedRow = evt.detail.rowId; ${select_post}"),
+            Html.ds_on("grid-row-selected", "\$selectedRow = evt.detail.rowId; \$selectedRowFields = evt.detail.rowFields || ''; ${select_post}"),
             Html.ds_on("grid-query-changed", "\$gridQuery = evt.detail; ${query_post}"),
         ]
         .concat(live_attr)
@@ -1600,6 +1611,30 @@ view_chart_node = |model| {
     view_chart_node_with_ticket(model, t)
 }
 
+parse_row_detail_pairs : Str -> List({ key : Str, val : Str })
+parse_row_detail_pairs = |raw| {
+    if raw.trim().is_empty() {
+        []
+    } else {
+        var $pairs = []
+        for line in raw.split_on("\n") {
+            if $pairs.len() < 12 {
+                parts = line.split_on("=")
+                match (parts.get(0), parts.get(1)) {
+                    (Ok(k), Ok(v)) => {
+                        ck = k.trim()
+                        if !ck.is_empty() {
+                            $pairs = $pairs.append({ key: ck, val: v.trim() })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        $pairs
+    }
+}
+
 view_inspector_node : Model -> Html
 view_inspector_node = |model| {
     (entity_label, slice_summary) = match model.active_view {
@@ -1611,6 +1646,23 @@ view_inspector_node = |model| {
     }
 
     clear_post = Html.ds_post_action(model.session_id, "clear-selection")
+
+    detail_pairs = parse_row_detail_pairs(model.selected_row_fields)
+    detail_drawer_nodes =
+        if detail_pairs.is_empty() {
+            []
+        } else {
+            cards = detail_pairs.map(|p|
+                Html.div(
+                    [Html.class("row-detail-cell")],
+                    [
+                        Html.span([Html.class("row-detail-key")], [Html.text(p.key)]),
+                        Html.code([Html.class("row-detail-val")], [Html.text(p.val)]),
+                    ],
+                )
+            )
+            [Html.div([Html.class("row-detail-grid")], cards)]
+        }
 
     selection_nodes = match model.selected_row {
         Ok(id) => [
@@ -1626,11 +1678,27 @@ view_inspector_node = |model| {
                 ],
                 [Html.text("Clear")],
             ),
-        ]
+            Html.button(
+                [
+                    Html.type_button,
+                    Html.class("clear-btn copy-link-btn"),
+                    Html.ds_on("click", "navigator.clipboard && navigator.clipboard.writeText(window.location.href); evt.target.textContent = 'Copied!'; setTimeout(() => evt.target.textContent = 'Copy Link', 1500)"),
+                ],
+                [Html.text("Copy Link")],
+            ),
+        ].concat(detail_drawer_nodes)
         Err(_) => [
             Html.span([Html.class("inspector-muted")], [
-                Html.text("Click any row to inspect its ${entity_label} ID."),
+                Html.text("Click any row to inspect its ${entity_label} details."),
             ]),
+            Html.button(
+                [
+                    Html.type_button,
+                    Html.class("clear-btn copy-link-btn"),
+                    Html.ds_on("click", "navigator.clipboard && navigator.clipboard.writeText(window.location.href); evt.target.textContent = 'Copied!'; setTimeout(() => evt.target.textContent = 'Copy Link', 1500)"),
+                ],
+                [Html.text("Copy Link")],
+            ),
         ]
     }
 
@@ -1914,4 +1982,17 @@ expect {
         and view_header(m0).contains("data-theme=\"dark\"")
         and view_header(m1).contains("data-theme=\"light\"")
         and view_header(m2).contains("data-theme=\"system\"")
+}
+
+expect {
+    # Row Detail Inspector renders parsed key-value detail cells (XSS-escaped) and clears cleanly
+    (m0, _) = init("{\"session_id\":\"s_det1\"}")
+    (m1, _) = update(m0, Event.HttpAction({ path: "/select-row", signals_json: "{\"selectedRow\":\"1000001\",\"selectedRowFields\":\"instrument_id=1000001\\nshare_class=PREFERRED\"}" }))
+    (m2, _) = update(m1, Event.HttpAction({ path: "/clear-selection", signals_json: "{}" }))
+    html1 = view_inspector(m1)
+    html2 = view_inspector(m2)
+    html1.contains("row-detail-grid")
+        and html1.contains("PREFERRED")
+        and html1.contains("Copy Link")
+        and !html2.contains("row-detail-grid")
 }

@@ -183,11 +183,21 @@ class ArrowGrid extends HTMLElement {
       onRowSelected: (e) => {
         if (!e.node.isSelected() || !e.node.data) return;
         const idCol = this.getAttribute('row-id') ?? 'id';
-        const rawId = e.node.data[idCol];
+        const entries = Object.entries(e.node.data).filter(([k]) => k && !k.startsWith('__'));
+        if (!entries.length) return;
+        const rawId = e.node.data[idCol] ?? ((e.rowIndex ?? 0) + 1);
         if (rawId == null) return;
+        const rowFields = entries
+          .slice(0, 12)
+          .map(([k, v]) => {
+            const cleanK = String(k).replace(/[\r\n=]/g, ' ').trim();
+            const cleanV = (v == null ? '—' : String(v)).replace(/[\r\n]/g, ' ').trim().slice(0, 120);
+            return `${cleanK}=${cleanV}`;
+          })
+          .join('\n');
         this.dispatchEvent(new CustomEvent('grid-row-selected', {
           bubbles: true,
-          detail: { rowId: String(rawId) },
+          detail: { rowId: String(rawId), rowFields },
         }));
       },
 

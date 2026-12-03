@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.5.0`)
+# roc-axum-arrow (`v1.6.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -72,19 +72,24 @@ FLIGHT_ADDR=http://127.0.0.1:8815 ./data-explorer
 # Serves UI on http://127.0.0.1:3000 with full Arrow Flight Pushdown + Live CDC
 ```
 
-### 3. Docker Compose (2-Service Production Stack)
+### 3. Docker Compose & Kubernetes (`deploy/k8s/`)
 
 ```bash
 docker compose up --build
 ```
-Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar`, JSONL audit trail (`AUDIT_LOG_FILE`), health checks, and Prometheus `/metrics/prometheus`.
+Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar`, JSONL audit trail (`AUDIT_LOG_FILE`), `/readyz` health checks, OpenAPI 3.1 (`/openapi.json`), and Prometheus `/metrics/prometheus`.
+
+For Kubernetes (non-root, read-only rootfs, `/healthz` + `/readyz` probes, live-reloading Cedar `ConfigMap`, Prometheus annotations):
+```bash
+kubectl apply -k deploy/k8s/
+```
 
 ---
 
 ## Testing & Benchmarking
 
 ```bash
-# Run all 115 unit & integration tests (79 Roc + 35 Rust host + 1 Arrow Flight gRPC)
+# Run all 116 unit & integration tests (80 Roc + 35 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -129,7 +134,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 115 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 116 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |

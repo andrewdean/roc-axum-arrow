@@ -223,14 +223,30 @@ async function run() {
   const schemaIex = await page.request.get(`${BASE_URL}/api/schema?role=iex_trader`);
   assert.equal(schemaIex.status(), 403, 'IEX Trader must receive 403 Forbidden on /api/schema');
 
-  // 8. Pure-Roc Theme toggle (System -> Dark via CSS color-scheme + :has(), zero JS state)
+  // 8. Pure-Roc Row Detail Inspector + Theme toggle (System -> Dark via CSS color-scheme + :has())
+  await page.locator('#live-grid .ag-row').first().click();
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#inspector-panel');
+    return Boolean(panel?.querySelector('.row-detail-grid'));
+  }, undefined, { timeout: 5000 });
+  await page.locator('#inspector-panel button', { hasText: 'Clear' }).click();
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#inspector-panel');
+    return !panel?.querySelector('.row-detail-grid');
+  }, undefined, { timeout: 5000 });
+
   await page.locator('#theme-toggle-btn').click();
   await page.waitForFunction(() => {
     const hdr = document.querySelector('#app-header');
     return hdr?.getAttribute('data-theme') === 'dark';
   }, undefined, { timeout: 5000 });
 
-  // 8b. HTTP Security Headers (strict air-gapped CSP, XFO, XCTO, X-Request-Id) & Health/Metrics
+  // 8b. HTTP Security Headers, OpenAPI 3.1, Health/Readiness & Metrics
+  const openapiRes = await page.request.get(`${BASE_URL}/openapi.json`);
+  assert.equal(openapiRes.status(), 200);
+  const openapi = await openapiRes.json();
+  assert.equal(openapi.openapi, '3.1.0');
+  assert.ok(openapi.paths['/api/schema'] && openapi.paths['/readyz'], 'expected core paths in /openapi.json');
   const homeRes = await page.request.get(`${BASE_URL}/`);
   assert.equal(homeRes.status(), 200);
   const h = homeRes.headers();
