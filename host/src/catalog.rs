@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arrow_array::{
     Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
     Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
@@ -12,7 +12,9 @@ use parquet::{
     basic::Compression,
     file::properties::WriterProperties,
 };
-use serde::Deserialize;
+use query_core::{
+    DatasetSource, GroupRow, Predicate, PredicateOp, QuerySpec, cap_top_groups,
+};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -27,8 +29,6 @@ use std::{
 };
 
 const CSV_READ_BATCH_SIZE: usize = 65_536;
-const DEFAULT_STREAM_CHUNK_SIZE: usize = 4_096;
-const MAX_STREAM_CHUNK_SIZE: usize = 65_536;
 const MAX_BUCKET_CARDINALITY: usize = 4_096;
 const QUERY_CACHE_MAX_ENTRIES: usize = 32;
 const QUERY_CACHE_TTL_SECS: u64 = 60;
@@ -76,59 +76,6 @@ pub struct DataCatalog {
     parse_count: Arc<AtomicUsize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct QueryEnvelope {
-    #[serde(default)]
-    pub(crate) predicates: Vec<Predicate>,
-    #[serde(default, rename = "defaultSort")]
-    pub(crate) default_sort: Vec<SortSpec>,
-    #[serde(default, rename = "gridQuery")]
-    pub(crate) grid_query: Option<GridQueryPayload>,
-    /// Optional row cap set declaratively by Roc (`None` or `0` = all matching rows).
-    #[serde(default)]
-    pub(crate) limit: Option<usize>,
-    /// Optional chunk size in rows for Arrow IPC streaming frames (default 4_096).
-    #[serde(default, rename = "batchSize")]
-    pub(crate) batch_size: Option<usize>,
-    /// Optional schema-agnostic DataFusion multi-table join declared purely in Roc.
-    #[serde(default)]
-    pub(crate) join: Option<JoinSpec>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct JoinSpec {
-    #[serde(rename = "rightDataset")]
-    pub(crate) right_dataset: String,
-    #[serde(rename = "leftKey")]
-    pub(crate) left_key: String,
-    #[serde(rename = "rightKey")]
-    pub(crate) right_key: String,
-    #[serde(default, rename = "joinType")]
-    pub(crate) join_type: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct Predicate {
-    pub(crate) col: String,
-    pub(crate) op: String,
-    #[serde(default)]
-    pub(crate) val: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct GridQueryPayload {
-    #[serde(default)]
-    pub(crate) sort: Vec<SortSpec>,
-    #[serde(default)]
-    pub(crate) filter: HashMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct SortSpec {
-    pub(crate) col: String,
-    pub(crate) dir: String,
-}
-
 #[derive(Debug, Clone)]
 enum CompiledPredicate {
     IsNull(usize),
@@ -138,9 +85,9 @@ enum CompiledPredicate {
     StrIn { col: usize, values_lower: Vec<String> },
     IntCmp { col: usize, op: CmpOp, target: i64 },
     FloatCmp { col: usize, op: CmpOp, target: f64 },
-    BoolEq { col: usize, target: bool, negate: bool },
+    BoolEq { col: usize, expected: bool },
     DateCmp { col: usize, op: CmpOp, target: i32 },
-    Generic { col: usize, op: String, val: String },
+    Generic { col: usize, op: PredicateOp, val: String },
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -1038,41 +985,33 @@ impl DataCatalog {
     /// O(1) pre-sorted fast paths. Ideal for AG Grid `infinite` viewport paging.
     pub fn open_paged(&self, source: &str, filter_json: &str) -> Result<PagedQuery> {
         let table = self.load_table(source)?;
-        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
-            QueryEnvelope::default()
-        } else {
-            serde_json::from_str(filter_json).unwrap_or_default()
-        };
+        let spec = QuerySpec::parse_json(filter_json)?;
 
-        let limit = envelope.limit.filter(|&l| l > 0);
-        let grid_query = envelope.grid_query.unwrap_or_default();
+        let limit = spec.limit.map(|l| l.get());
 
-        let compiled_preds: Vec<CompiledPredicate> = envelope
+        let compiled_preds: Vec<CompiledPredicate> = spec
             .predicates
             .iter()
             .filter_map(|p| compile_predicate(&table.schema, p))
             .collect();
 
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
-            .filter
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
+            .grid_query
+            .as_ref()
             .into_iter()
-            .filter_map(|(col, spec)| table.schema.index_of(&col).ok().map(|idx| (idx, spec)))
+            .flat_map(|gq| gq.filter.iter())
+            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
             .collect();
 
-        let active_sort = if !grid_query.sort.is_empty() {
-            grid_query.sort
-        } else {
-            envelope.default_sort
-        };
-
-        let sort_cols: Vec<(usize, bool)> = active_sort
+        let sort_cols: Vec<(usize, bool)> = spec
+            .effective_sort()
             .iter()
             .filter_map(|s| {
                 table
                     .schema
                     .index_of(&s.col)
                     .ok()
-                    .map(|idx| (idx, s.dir.eq_ignore_ascii_case("desc")))
+                    .map(|idx| (idx, s.dir.is_desc()))
             })
             .collect();
 
@@ -1183,38 +1122,26 @@ impl DataCatalog {
     /// Opens a lazy streaming Arrow `QueryStream` for `mode=stream`.
     pub fn open_stream(&self, source: &str, filter_json: &str) -> Result<QueryStream> {
         let table = self.load_table(source)?;
-        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
-            QueryEnvelope::default()
-        } else {
-            serde_json::from_str(filter_json).unwrap_or_default()
-        };
+        let spec = QuerySpec::parse_json(filter_json)?;
 
-        let chunk_size = envelope
-            .batch_size
-            .unwrap_or(DEFAULT_STREAM_CHUNK_SIZE)
-            .clamp(1, MAX_STREAM_CHUNK_SIZE);
-        let limit = envelope.limit.filter(|&l| l > 0);
-        let grid_query = envelope.grid_query.unwrap_or_default();
+        let chunk_size = spec.resolved_batch_size().get();
+        let limit = spec.limit.map(|l| l.get());
 
-        let compiled_preds: Vec<CompiledPredicate> = envelope
+        let compiled_preds: Vec<CompiledPredicate> = spec
             .predicates
             .iter()
             .filter_map(|p| compile_predicate(&table.schema, p))
             .collect();
 
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
-            .filter
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
+            .grid_query
+            .as_ref()
             .into_iter()
-            .filter_map(|(col, spec)| table.schema.index_of(&col).ok().map(|idx| (idx, spec)))
+            .flat_map(|gq| gq.filter.iter())
+            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
             .collect();
 
-        let active_sort = if !grid_query.sort.is_empty() {
-            grid_query.sort
-        } else {
-            envelope.default_sort
-        };
-
-        if active_sort.is_empty() {
+        if spec.effective_sort().is_empty() {
             let mode = if compiled_preds.is_empty() && resolved_grid_filters.is_empty() {
                 StreamMode::ZeroCopyScan {
                     batches: table.batches,
@@ -1273,26 +1200,23 @@ impl DataCatalog {
             None => None,
         };
 
-        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
-            QueryEnvelope::default()
-        } else {
-            serde_json::from_str(filter_json).unwrap_or_default()
-        };
-        let limit = envelope.limit.filter(|&l| l > 0);
-        let grid_query = envelope.grid_query.unwrap_or_default();
+        let spec = QuerySpec::parse_json(filter_json)?;
+        let limit = spec.limit.map(|l| l.get());
 
-        let compiled_preds: Vec<CompiledPredicate> = envelope
+        let compiled_preds: Vec<CompiledPredicate> = spec
             .predicates
             .iter()
             .filter_map(|p| compile_predicate(&table.schema, p))
             .collect();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
-            .filter
-            .iter()
-            .filter_map(|(col, spec)| table.schema.index_of(col).ok().map(|idx| (idx, spec.clone())))
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
+            .grid_query
+            .as_ref()
+            .into_iter()
+            .flat_map(|gq| gq.filter.iter())
+            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
             .collect();
 
-        let has_sort = !grid_query.sort.is_empty() || !envelope.default_sort.is_empty();
+        let has_sort = !spec.effective_sort().is_empty();
         let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
 
         let (counts_map, total_matched): (HashMap<String, (i64, f64)>, usize) =
@@ -1334,23 +1258,21 @@ impl DataCatalog {
             return Ok((agg_schema, None, 0));
         }
 
-        let mut entries: Vec<(String, i64, f64)> = counts_map
-            .into_iter()
-            .map(|(k, (c, s))| (k, c, s))
-            .collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let entries = cap_top_groups(
+            counts_map
+                .into_iter()
+                .map(|(group, (count, total))| GroupRow {
+                    group,
+                    count,
+                    total,
+                })
+                .collect(),
+            20,
+        );
 
-        // Cap chart categories to top 19 + "Other" for very high-cardinality columns.
-        if entries.len() > 20 {
-            let tail = entries.split_off(19);
-            let tail_count: i64 = tail.iter().map(|e| e.1).sum();
-            let tail_sum: f64 = tail.iter().map(|e| e.2).sum();
-            entries.push(("Other".to_owned(), tail_count, tail_sum));
-        }
-
-        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
-        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.1));
-        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.group.as_str()));
+        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.count));
+        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.total));
 
         let batch = RecordBatch::try_new(
             agg_schema.clone(),
@@ -1399,22 +1321,19 @@ impl DataCatalog {
         if batch.num_rows() == 0 {
             return Ok(None);
         }
-        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
-            QueryEnvelope::default()
-        } else {
-            serde_json::from_str(filter_json).unwrap_or_default()
-        };
+        let spec = QuerySpec::parse_json(filter_json)?;
         let schema = batch.schema();
-        let compiled_preds: Vec<CompiledPredicate> = envelope
+        let compiled_preds: Vec<CompiledPredicate> = spec
             .predicates
             .iter()
             .filter_map(|p| compile_predicate(&schema, p))
             .collect();
-        let grid_query = envelope.grid_query.unwrap_or_default();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
-            .filter
-            .iter()
-            .filter_map(|(col, spec)| schema.index_of(col).ok().map(|idx| (idx, spec.clone())))
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
+            .grid_query
+            .as_ref()
+            .into_iter()
+            .flat_map(|gq| gq.filter.iter())
+            .filter_map(|(col, val)| schema.index_of(col).ok().map(|idx| (idx, val.clone())))
             .collect();
 
         if compiled_preds.is_empty() && resolved_grid_filters.is_empty() {
@@ -1450,26 +1369,23 @@ impl DataCatalog {
             None => None,
         };
 
-        let envelope: QueryEnvelope = if filter_json.trim().is_empty() {
-            QueryEnvelope::default()
-        } else {
-            serde_json::from_str(filter_json).unwrap_or_default()
-        };
-        let limit = envelope.limit.filter(|&l| l > 0);
-        let grid_query = envelope.grid_query.unwrap_or_default();
+        let spec = QuerySpec::parse_json(filter_json)?;
+        let limit = spec.limit.map(|l| l.get());
 
-        let compiled_preds: Vec<CompiledPredicate> = envelope
+        let compiled_preds: Vec<CompiledPredicate> = spec
             .predicates
             .iter()
             .filter_map(|p| compile_predicate(&table.schema, p))
             .collect();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = grid_query
-            .filter
-            .iter()
-            .filter_map(|(col, spec)| table.schema.index_of(col).ok().map(|idx| (idx, spec.clone())))
+        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
+            .grid_query
+            .as_ref()
+            .into_iter()
+            .flat_map(|gq| gq.filter.iter())
+            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
             .collect();
 
-        let has_sort = !grid_query.sort.is_empty() || !envelope.default_sort.is_empty();
+        let has_sort = !spec.effective_sort().is_empty();
         let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
 
         let (counts_map, total_matched): (HashMap<String, (i64, f64)>, usize) =
@@ -1521,7 +1437,7 @@ impl DataCatalog {
         batch_size: usize,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let mut stream = self.open_stream(source, filter_json)?;
-        stream.chunk_size = batch_size.clamp(1, MAX_STREAM_CHUNK_SIZE);
+        stream.chunk_size = query_core::BatchSize::clamped(batch_size).get();
         let schema = stream.schema();
         let mut out = Vec::new();
         while let Some(b) = stream.next_chunk()? {
@@ -1588,23 +1504,21 @@ impl AggregateState {
         if self.counts.is_empty() {
             return Ok(None);
         }
-        let mut entries: Vec<(String, i64, f64)> = self
-            .counts
-            .iter()
-            .map(|(k, &(c, s))| (k.clone(), c, s))
-            .collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let entries = cap_top_groups(
+            self.counts
+                .iter()
+                .map(|(group, &(count, total))| GroupRow {
+                    group: group.clone(),
+                    count,
+                    total,
+                })
+                .collect(),
+            20,
+        );
 
-        if entries.len() > 20 {
-            let tail = entries.split_off(19);
-            let tail_count: i64 = tail.iter().map(|e| e.1).sum();
-            let tail_sum: f64 = tail.iter().map(|e| e.2).sum();
-            entries.push(("Other".to_owned(), tail_count, tail_sum));
-        }
-
-        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
-        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.1));
-        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.group.as_str()));
+        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.count));
+        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.total));
 
         let batch = RecordBatch::try_new(
             self.agg_schema.clone(),
@@ -2290,27 +2204,18 @@ fn aggregate_paged(
 }
 
 fn validate_source_name(source: &str) -> Result<()> {
-    let trimmed = source.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('.')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || !(trimmed.ends_with(".csv") || trimmed.ends_with(".parquet"))
-    {
-        bail!("disallowed dataset source name: {source}");
-    }
+    DatasetSource::parse(source)?;
     Ok(())
 }
 
-fn parse_cmp_op(op: &str) -> Option<CmpOp> {
+fn parse_cmp_op(op: PredicateOp) -> Option<CmpOp> {
     match op {
-        "eq" => Some(CmpOp::Eq),
-        "ne" => Some(CmpOp::Ne),
-        "lt" => Some(CmpOp::Lt),
-        "lte" => Some(CmpOp::Lte),
-        "gt" => Some(CmpOp::Gt),
-        "gte" => Some(CmpOp::Gte),
+        PredicateOp::Eq => Some(CmpOp::Eq),
+        PredicateOp::Ne => Some(CmpOp::Ne),
+        PredicateOp::Lt => Some(CmpOp::Lt),
+        PredicateOp::Lte => Some(CmpOp::Lte),
+        PredicateOp::Gt => Some(CmpOp::Gt),
+        PredicateOp::Gte => Some(CmpOp::Gte),
         _ => None,
     }
 }
@@ -2318,10 +2223,10 @@ fn parse_cmp_op(op: &str) -> Option<CmpOp> {
 fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredicate> {
     let col = schema.index_of(&pred.col).ok()?;
     let dt = schema.field(col).data_type();
-    match pred.op.as_str() {
-        "is_null" => return Some(CompiledPredicate::IsNull(col)),
-        "is_not_null" => return Some(CompiledPredicate::IsNotNull(col)),
-        "in" => {
+    match pred.op {
+        PredicateOp::IsNull => return Some(CompiledPredicate::IsNull(col)),
+        PredicateOp::IsNotNull => return Some(CompiledPredicate::IsNotNull(col)),
+        PredicateOp::In => {
             let values_lower: Vec<String> = pred
                 .val
                 .split(',')
@@ -2333,7 +2238,7 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
         _ => {}
     }
 
-    if let Some(cmp) = parse_cmp_op(&pred.op) {
+    if let Some(cmp) = parse_cmp_op(pred.op) {
         match dt {
             DataType::Int8
             | DataType::Int16
@@ -2358,8 +2263,7 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
                 {
                     return Some(CompiledPredicate::BoolEq {
                         col,
-                        target,
-                        negate: matches!(cmp, CmpOp::Ne),
+                        expected: target ^ matches!(cmp, CmpOp::Ne),
                     });
                 }
             }
@@ -2391,7 +2295,7 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
 
     Some(CompiledPredicate::Generic {
         col,
-        op: pred.op.clone(),
+        op: pred.op,
         val: pred.val.clone(),
     })
 }
@@ -2504,8 +2408,8 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
             },
             _ => false,
         },
-        CompiledPredicate::BoolEq { col, target, negate } => match cols[*col] {
-            TypedCol::Bool(a) => !a.is_null(row) && ((a.value(row) == *target) ^ *negate),
+        CompiledPredicate::BoolEq { col, expected } => match cols[*col] {
+            TypedCol::Bool(a) => !a.is_null(row) && a.value(row) == *expected,
             _ => false,
         },
         CompiledPredicate::DateCmp { col, op, target } => match cols[*col] {
@@ -2530,7 +2434,7 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
             if matches!(cell, CellValue::Null) {
                 return false;
             }
-            eval_text_op(&cell_to_display_string(&cell), op, val)
+            eval_text_op(&cell_to_display_string(&cell), *op, val)
         }
     }
 }
@@ -2592,21 +2496,21 @@ fn compare_cells(a: &CellValue<'_>, b: &CellValue<'_>) -> Ordering {
     }
 }
 
-fn eval_text_op(hay: &str, op: &str, needle: &str) -> bool {
+fn eval_text_op(hay: &str, op: PredicateOp, needle: &str) -> bool {
     let h = hay.to_lowercase();
     let n = needle.to_lowercase();
     match op {
-        "eq" => h == n,
-        "ne" => h != n,
-        "lt" => h < n,
-        "lte" => h <= n,
-        "gt" => h > n,
-        "gte" => h >= n,
-        "contains" => h.contains(&n),
-        "not_contains" => !h.contains(&n),
-        "starts_with" => h.starts_with(&n),
-        "ends_with" => h.ends_with(&n),
-        _ => true,
+        PredicateOp::Eq => h == n,
+        PredicateOp::Ne => h != n,
+        PredicateOp::Lt => h < n,
+        PredicateOp::Lte => h <= n,
+        PredicateOp::Gt => h > n,
+        PredicateOp::Gte => h >= n,
+        PredicateOp::Contains => h.contains(&n),
+        PredicateOp::NotContains => !h.contains(&n),
+        PredicateOp::StartsWith => h.starts_with(&n),
+        PredicateOp::EndsWith => h.ends_with(&n),
+        PredicateOp::In | PredicateOp::IsNull | PredicateOp::IsNotNull => true,
     }
 }
 
@@ -2674,14 +2578,8 @@ fn eval_grid_condition(val: &CellValue<'_>, cond: &serde_json::Value) -> bool {
         return true;
     };
     let hay = cell_to_display_string(val);
-    let mapped_op = match op {
-        "equals" => "eq",
-        "notEqual" => "ne",
-        "contains" => "contains",
-        "notContains" => "not_contains",
-        "startsWith" => "starts_with",
-        "endsWith" => "ends_with",
-        _ => return true,
+    let Some(mapped_op) = PredicateOp::parse_wire(op) else {
+        return true;
     };
     eval_text_op(&hay, mapped_op, needle)
 }

@@ -201,8 +201,11 @@ async function main() {
         throw new Error('./data-explorer not found; run `mise run build` first');
       }
       const env = { ...process.env, BIND_ADDR: `127.0.0.1:${HTTP_PORT}` };
-      if (BENCH_MODE === 'flight' && fs.existsSync('./flight-server/target/release/flight-server')) {
-        flightProc = spawn('./flight-server/target/release/flight-server', [], {
+      const flightBin = fs.existsSync('./target/release/flight-server')
+        ? './target/release/flight-server'
+        : './flight-server/target/release/flight-server';
+      if (BENCH_MODE === 'flight' && fs.existsSync(flightBin)) {
+        flightProc = spawn(flightBin, [], {
           env: { ...process.env, FLIGHT_BIND_ADDR: `127.0.0.1:${FLIGHT_PORT}` },
           stdio: 'ignore',
         });

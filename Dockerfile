@@ -28,15 +28,15 @@ RUN set -eux; \
       amd64) ROC_TARGET="x64glibc" ;; \
       arm64) ROC_TARGET="arm64glibc" ;; \
     esac; \
-    cargo build --release --manifest-path host/Cargo.toml; \
+    cargo build --release -p roc-axum-host; \
     mkdir -p "platform/targets/${ROC_TARGET}"; \
-    cp host/target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+    cp target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
 
 # 2. Link native Roc control plane executable against libhost.a
 RUN roc build app/main.roc --output=/src/data-explorer
 
 # 3. Build standalone Apache DataFusion Arrow Flight gRPC server
-RUN cargo build --release --manifest-path flight-server/Cargo.toml
+RUN cargo build --release -p roc-arrow-flight-server
 
 # --- Minimal non-root runtime image (zero external CDN or runtime toolchain deps) ---
 FROM debian:bookworm-slim AS runtime
@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 COPY --from=builder /src/data-explorer /app/data-explorer
-COPY --from=builder /src/flight-server/target/release/flight-server /app/flight-server
+COPY --from=builder /src/target/release/flight-server /app/flight-server
 COPY --from=builder /src/static /app/static
 COPY --from=builder /src/policies /app/policies
 COPY --from=builder /src/equity-000.csv /app/equity-000.csv

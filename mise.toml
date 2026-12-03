@@ -8,11 +8,11 @@ TICKET_SECRET = "dev-only-secret"
 
 [tasks.host-check]
 description = "Type-check the generic Rust Axum host crate"
-run = "cargo check --manifest-path host/Cargo.toml"
+run = "cargo check -p roc-axum-host"
 
 [tasks.host-build]
-description = "Build the generic Rust Axum host staticlib (cached via sources/outputs when host/ is unchanged)"
-sources = ["host/Cargo.toml", "host/Cargo.lock", "host/src/**/*.rs", "policies/**/*.cedar"]
+description = "Build the generic Rust Axum host staticlib (cached via sources/outputs when Rust sources are unchanged)"
+sources = ["Cargo.toml", "Cargo.lock", "crates/query-core/Cargo.toml", "crates/query-core/src/**/*.rs", "host/Cargo.toml", "host/src/**/*.rs", "policies/**/*.cedar"]
 outputs = ["platform/targets/.host-built"]
 run = """
 set -euo pipefail
@@ -25,15 +25,15 @@ case "${OS}-${ARCH}" in
   Linux-aarch64) ROC_TARGET="arm64glibc" ;;
   *) echo "Unsupported host target: ${OS}-${ARCH}" >&2; exit 1 ;;
 esac
-cargo build --release --manifest-path host/Cargo.toml
+cargo build --release -p roc-axum-host
 mkdir -p "platform/targets/${ROC_TARGET}"
-cp host/target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+cp target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
 printf '%s\n' "${ROC_TARGET}" > platform/targets/.host-built
 """
 
 [tasks.host-test]
-description = "Run Rust host unit tests"
-run = "cargo test --manifest-path host/Cargo.toml"
+description = "Run Rust workspace unit tests (query-core + host)"
+run = "cargo test -p query-core --all-features && cargo test -p roc-axum-host"
 
 [tasks.roc-check]
 description = "Type-check the Roc platform and application"
@@ -56,18 +56,17 @@ description = "Run Rust and Roc type checks"
 depends = ["host-check", "roc-check"]
 
 [tasks.lint]
-description = "Run CI-parity Roc checks and strict Rust Clippy (-D warnings) across host and flight-server"
+description = "Run CI-parity Roc checks and strict Rust Clippy (-D warnings) across the workspace"
 run = """
 set -euo pipefail
 roc check platform/main.roc
 roc check app/main.roc
-cargo clippy --manifest-path host/Cargo.toml -- -D warnings
-cargo clippy --manifest-path flight-server/Cargo.toml -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 """
 
 [tasks.flight-build]
 description = "Build standalone Arrow Flight gRPC server in release mode"
-run = "cargo build --release --manifest-path flight-server/Cargo.toml"
+run = "cargo build --release -p roc-arrow-flight-server"
 
 [tasks.build-all]
 description = "Build both data-explorer and standalone flight-server release binaries"
@@ -75,15 +74,15 @@ depends = ["build", "flight-build"]
 
 [tasks.flight-test]
 description = "Run standalone Arrow Flight gRPC server unit tests"
-run = "cargo test --manifest-path flight-server/Cargo.toml"
+run = "cargo test -p roc-arrow-flight-server"
 
 [tasks.flight-server]
 description = "Run standalone Apache DataFusion Arrow Flight gRPC server on 127.0.0.1:8815"
-run = "cargo run --release --manifest-path flight-server/Cargo.toml"
+run = "cargo run --release -p roc-arrow-flight-server"
 
 [tasks.convert-parquet]
 description = "Convert trades-10m.csv to Zstd-compressed trades-10m.parquet for out-of-core DataFusion pushdown"
-run = "cargo run --release --manifest-path flight-server/Cargo.toml -- --convert-parquet trades-10m.csv trades-10m.parquet"
+run = "cargo run --release -p roc-arrow-flight-server -- --convert-parquet trades-10m.csv trades-10m.parquet"
 
 [tasks.test]
 description = "Run Rust host tests, Arrow Flight server tests, and Roc unit tests"

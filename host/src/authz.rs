@@ -60,12 +60,7 @@ impl AuthzAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RlsPredicate {
-    pub col: String,
-    pub op: String,
-    pub val: String,
-}
+pub use query_core::{Predicate as RlsPredicate, PredicateOp, SqlTableScope, TableAccess};
 
 /// Logical tables exposed inside the Read-Only DataFusion SQL Workbench, mapped to their
 /// underlying catalog dataset identifiers so Cedar RLS (`Action::"Query"`) and CLS
@@ -76,20 +71,6 @@ pub const SQL_LOGICAL_TABLES: &[(&str, &str)] = &[
     ("trades", "trades-10m.csv"),
     ("venues", "venues-000.csv"),
 ];
-
-/// Compiled per-table Cedar RLS + CLS scope passed to DataFusion (both embedded and remote
-/// Arrow Flight `flight-server`) so every SQL Workbench table is registered as an
-/// un-bypassable scoped view for the authenticated principal/role.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SqlTableScope {
-    #[serde(default)]
-    pub source: String,
-    pub allowed: bool,
-    #[serde(default)]
-    pub predicates: Vec<RlsPredicate>,
-    #[serde(default)]
-    pub denied_columns: Vec<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzDecision {
@@ -359,7 +340,7 @@ impl CedarAuthorizer {
                         .iter()
                         .map(|p| AuditPredicate {
                             col: &p.col,
-                            op: &p.op,
+                            op: p.op.as_wire_str(),
                             val: &p.val,
                         })
                         .collect();
@@ -577,14 +558,19 @@ impl CedarAuthorizer {
                         if pred.col != "column" {
                             return None;
                         }
-                        match pred.op.as_str() {
-                            "eq" => {
+                        match pred.op {
+                            PredicateOp::Eq => {
                                 if !denied.contains(&pred.val) {
                                     denied.push(pred.val);
                                 }
                             }
-                            "in" => {
-                                for item in pred.val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            PredicateOp::In => {
+                                for item in pred
+                                    .val
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
                                     if !denied.iter().any(|d| d == item) {
                                         denied.push(item.to_owned());
                                     }
@@ -623,45 +609,27 @@ impl CedarAuthorizer {
         role: &str,
         tables: &[(String, String)],
     ) -> HashMap<String, SqlTableScope> {
-        let mut scopes = HashMap::with_capacity(tables.len());
-        for (alias, source) in tables {
-            let decision =
-                self.authorize_principal(principal, role, AuthzAction::Query, source, false);
-            let scope = match decision {
-                AuthzDecision::Deny => SqlTableScope {
-                    source: source.clone(),
-                    ..SqlTableScope::default()
-                },
-                AuthzDecision::AllowUnrestricted => match self.denied_columns_partial(principal, role, source) {
-                    Some(denied_columns) => SqlTableScope {
-                        source: source.clone(),
-                        allowed: true,
-                        predicates: Vec::new(),
-                        denied_columns,
-                    },
-                    None => SqlTableScope {
-                        source: source.clone(),
-                        ..SqlTableScope::default()
-                    },
-                },
-                AuthzDecision::AllowWithRls(predicates) => {
-                    match self.denied_columns_partial(principal, role, source) {
-                        Some(denied_columns) => SqlTableScope {
-                            source: source.clone(),
-                            allowed: true,
-                            predicates,
-                            denied_columns,
-                        },
-                        None => SqlTableScope {
-                            source: source.clone(),
-                            ..SqlTableScope::default()
-                        },
-                    }
-                }
-            };
-            scopes.insert(alias.clone(), scope);
-        }
-        scopes
+        tables
+            .iter()
+            .map(|(alias, source)| {
+                let decision =
+                    self.authorize_principal(principal, role, AuthzAction::Query, source, false);
+                let rls_preds = match decision {
+                    AuthzDecision::Deny => None,
+                    AuthzDecision::AllowUnrestricted => Some(Vec::new()),
+                    AuthzDecision::AllowWithRls(preds) => Some(preds),
+                };
+                let scope = rls_preds
+                    .and_then(|preds| {
+                        self.denied_columns_partial(principal, role, source)
+                            .map(|denied_columns| {
+                                SqlTableScope::allowed(source.clone(), preds, denied_columns)
+                            })
+                    })
+                    .unwrap_or_else(|| SqlTableScope::denied(source.clone()));
+                (alias.clone(), scope)
+            })
+            .collect()
     }
 
     /// Projects an Arrow `Schema` against Cedar Column-Level Security (`Action::"ViewColumn"`).
@@ -925,14 +893,10 @@ fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<
     }
 
     // Binary comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) between Unknown(col) and literal Value
-    for (cedar_op, ir_op) in [
-        ("==", "eq"),
-        ("!=", "ne"),
-        ("<", "lt"),
-        ("<=", "lte"),
-        (">", "gt"),
-        (">=", "gte"),
-    ] {
+    for cedar_op in ["==", "!=", "<", "<=", ">", ">="] {
+        let Some(ir_op) = PredicateOp::from_cedar(cedar_op) else {
+            continue;
+        };
         if let Some(bin) = obj.get(cedar_op).and_then(Value::as_object) {
             let left = bin.get("left")?;
             let right = bin.get("right")?;
@@ -940,23 +904,16 @@ fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<
             {
                 out.push(RlsPredicate {
                     col,
-                    op: ir_op.to_owned(),
+                    op: ir_op,
                     val,
                 });
                 return Some(());
             }
             if let (Some(val), Some(col)) = (extract_scalar_str(left), extract_unknown_name(right))
             {
-                let flipped = match ir_op {
-                    "lt" => "gt",
-                    "lte" => "gte",
-                    "gt" => "lt",
-                    "gte" => "lte",
-                    other => other,
-                };
                 out.push(RlsPredicate {
                     col,
-                    op: flipped.to_owned(),
+                    op: ir_op.flip(),
                     val,
                 });
                 return Some(());
@@ -976,7 +933,7 @@ fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<
         }
         out.push(RlsPredicate {
             col,
-            op: "in".to_owned(),
+            op: PredicateOp::In,
             val: vals.join(","),
         });
         return Some(());
@@ -1030,13 +987,21 @@ fn extract_string_set(node: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn predicate_val_matches(op: &str, existing_val: &str, rls_val: &str) -> bool {
+fn predicate_val_matches(op: PredicateOp, existing_val: &str, rls_val: &str) -> bool {
     if existing_val == rls_val {
         return true;
     }
-    if op == "in" {
-        let mut a: Vec<&str> = existing_val.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let mut b: Vec<&str> = rls_val.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if op == PredicateOp::In {
+        let mut a: Vec<&str> = existing_val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut b: Vec<&str> = rls_val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         a.sort_unstable();
         b.sort_unstable();
         return a == b;
@@ -1048,8 +1013,9 @@ fn merge_rls_into_filter_json(filter_json: &str, rls_preds: &[RlsPredicate]) -> 
     let mut root: Value = if filter_json.trim().is_empty() {
         serde_json::json!({ "predicates": [], "defaultSort": [], "gridQuery": {} })
     } else {
-        serde_json::from_str(filter_json)
-            .unwrap_or_else(|_| serde_json::json!({ "predicates": [], "defaultSort": [], "gridQuery": {} }))
+        serde_json::from_str(filter_json).unwrap_or_else(|_| {
+            serde_json::json!({ "predicates": [], "defaultSort": [], "gridQuery": {} })
+        })
     };
 
     let Some(obj) = root.as_object_mut() else {
@@ -1063,24 +1029,26 @@ fn merge_rls_into_filter_json(filter_json: &str, rls_preds: &[RlsPredicate]) -> 
     };
 
     // Prepend Cedar RLS predicates if not already present (order-insensitive for `"in"` sets).
-    let mut to_prepend = Vec::new();
-    for p in rls_preds {
-        let exists = arr.iter().any(|existing| {
-            existing.get("col").and_then(Value::as_str) == Some(p.col.as_str())
-                && existing.get("op").and_then(Value::as_str) == Some(p.op.as_str())
-                && existing
-                    .get("val")
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| predicate_val_matches(&p.op, v, &p.val))
-        });
-        if !exists {
-            to_prepend.push(serde_json::json!({
+    let mut to_prepend: Vec<Value> = rls_preds
+        .iter()
+        .filter(|p| {
+            !arr.iter().any(|existing| {
+                existing.get("col").and_then(Value::as_str) == Some(p.col.as_str())
+                    && existing.get("op").and_then(Value::as_str) == Some(p.op.as_wire_str())
+                    && existing
+                        .get("val")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| predicate_val_matches(p.op, v, &p.val))
+            })
+        })
+        .map(|p| {
+            serde_json::json!({
                 "col": p.col,
                 "op": p.op,
                 "val": p.val,
-            }));
-        }
-    }
+            })
+        })
+        .collect();
 
     if !to_prepend.is_empty() {
         to_prepend.append(arr);
@@ -1118,7 +1086,7 @@ mod tests {
             authz.authorize_dataset("emea_desk", AuthzAction::Query, "equity-000.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
                 col: "voting_rights".into(),
-                op: "eq".into(),
+                op: PredicateOp::Eq,
                 val: "true".into(),
             }])
         );
@@ -1126,7 +1094,7 @@ mod tests {
             authz.authorize_dataset("emea_desk", AuthzAction::Query, "account-000.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
                 col: "currency_code".into(),
-                op: "in".into(),
+                op: PredicateOp::In,
                 val: "EUR,GBP".into(),
             }])
         );
@@ -1134,7 +1102,7 @@ mod tests {
             authz.authorize_dataset("emea_desk", AuthzAction::Export, "trades-10m.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
                 col: "venue".into(),
-                op: "in".into(),
+                op: PredicateOp::In,
                 val: "BATS,NYSE".into(),
             }])
         );
@@ -1153,7 +1121,7 @@ mod tests {
             authz.authorize_dataset("iex_trader", AuthzAction::Export, "account-000.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
                 col: "currency_code".into(),
-                op: "eq".into(),
+                op: PredicateOp::Eq,
                 val: "USD".into(),
             }])
         );
@@ -1161,7 +1129,7 @@ mod tests {
             authz.authorize_dataset("iex_trader", AuthzAction::LiveTape, "trades-10m.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
                 col: "venue".into(),
-                op: "eq".into(),
+                op: PredicateOp::Eq,
                 val: "IEX".into(),
             }])
         );
@@ -1289,9 +1257,13 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
         let admin_scopes = authz.sql_table_scopes("admin", "admin");
         for alias in ["equities", "accounts", "trades", "venues"] {
             let s = admin_scopes.get(alias).expect("scope present");
-            assert!(s.allowed);
-            assert!(s.predicates.is_empty());
-            assert!(s.denied_columns.is_empty());
+            assert_eq!(
+                s.access,
+                TableAccess::Allowed {
+                    predicates: vec![],
+                    denied_columns: vec![],
+                }
+            );
         }
 
         // EMEA Desk: permitted SqlQuery; accounts scoped to EUR/GBP + hides external_account_number;
@@ -1301,27 +1273,41 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
         assert!(emea_caps.can_export);
         let emea_scopes = authz.sql_table_scopes("alice", "emea_desk");
         let emea_acct = emea_scopes.get("accounts").unwrap();
-        assert!(emea_acct.allowed);
-        assert_eq!(emea_acct.predicates.len(), 1);
-        assert_eq!(emea_acct.predicates[0].col, "currency_code");
-        assert_eq!(emea_acct.denied_columns, vec!["external_account_number".to_owned()]);
+        match &emea_acct.access {
+            TableAccess::Allowed {
+                predicates,
+                denied_columns,
+            } => {
+                assert_eq!(predicates.len(), 1);
+                assert_eq!(predicates[0].col, "currency_code");
+                assert_eq!(denied_columns, &vec!["external_account_number".to_owned()]);
+            }
+            TableAccess::Denied => panic!("expected accounts allowed for EMEA Desk"),
+        }
         let emea_trades = emea_scopes.get("trades").unwrap();
-        assert!(emea_trades.allowed);
-        assert_eq!(emea_trades.predicates[0].col, "venue");
-        assert!(emea_scopes.get("venues").unwrap().allowed);
+        match &emea_trades.access {
+            TableAccess::Allowed { predicates, .. } => {
+                assert_eq!(predicates[0].col, "venue");
+            }
+            TableAccess::Denied => panic!("expected trades allowed for EMEA Desk"),
+        }
+        assert!(emea_scopes.get("venues").unwrap().is_allowed());
 
         // IEX Trader: SqlQuery denied by default; even if hot-reloaded, trades & venues hide fee_bps & lit_market!
         let iex_caps = authz.capabilities_for("iex_trader", "__sql__");
         assert!(!iex_caps.can_sql_query);
         let iex_scopes = authz.sql_table_scopes("bob", "iex_trader");
-        assert_eq!(
-            iex_scopes.get("trades").unwrap().denied_columns,
-            vec!["fee_bps".to_owned(), "lit_market".to_owned()]
-        );
-        assert_eq!(
-            iex_scopes.get("venues").unwrap().denied_columns,
-            vec!["fee_bps".to_owned(), "lit_market".to_owned()]
-        );
+        for alias in ["trades", "venues"] {
+            match &iex_scopes.get(alias).unwrap().access {
+                TableAccess::Allowed { denied_columns, .. } => {
+                    assert_eq!(
+                        denied_columns,
+                        &vec!["fee_bps".to_owned(), "lit_market".to_owned()]
+                    );
+                }
+                TableAccess::Denied => panic!("expected {alias} allowed for IEX Trader"),
+            }
+        }
     }
 
     #[test]

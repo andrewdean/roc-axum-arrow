@@ -46,7 +46,7 @@ jobs:
 
       - name: Verify External Arrow Flight gRPC mode (FLIGHT_ADDR)
         run: |
-          FLIGHT_BIND_ADDR=127.0.0.1:8815 ./flight-server/target/release/flight-server &
+          FLIGHT_BIND_ADDR=127.0.0.1:8815 ./target/release/flight-server &
           FLIGHT_PID=$!
           sleep 1
           BIND_ADDR=127.0.0.1:3031 FLIGHT_ADDR=http://127.0.0.1:8815 ./data-explorer &
