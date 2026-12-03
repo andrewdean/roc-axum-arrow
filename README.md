@@ -1,8 +1,8 @@
-# roc-axum-arrow (`v2.9.0`)
+# roc-axum-arrow (`v2.10.0`)
 
-A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC + Rayon)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
+A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC + Rayon + OpenTelemetry)**, **AWS Cedar 4.15 (RBAC + RLS + CLS + Strict Schema Validation)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
 
-See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.9.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.10.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
 
 ---
 
@@ -90,7 +90,7 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 139 unit & integration tests (85 Roc + 9 query-core + 44 Rust host + 1 Arrow Flight gRPC)
+# Run all 150 unit & integration tests (93 Roc + 12 query-core + 44 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -130,6 +130,9 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | `RATE_LIMIT_RPS` | `0` *(off)* | Optional global per-client token-bucket rate limit (`429 Too Many Requests` + `Retry-After`) |
 | `EXPORT_RATE_LIMIT_RPM` | `60` | Per-client `/export` & `/api/query` rate limit (requests/min, burst `20`) |
 | `ACCESS_LOG_JSON` | `0` *(off)* | Set to `1` to emit structured JSON HTTP access logs (`request_id`, `method`, `path`, `status`, `latency_ms`) |
+| `RUST_LOG` | `info` | Tracing filter directive (e.g. `debug,datafusion=warn`) |
+| `LOG_FORMAT` | `compact` | Set to `json` for structured JSON `tracing` logs |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | Optional OTLP gRPC collector endpoint (e.g. `http://127.0.0.1:4317`); zero OTLP overhead when unset (`OTEL_SERVICE_NAME` overrides service name) |
 | `DEV_REPLAY_FILE` | *(unset)* | Optional dev SSE action replay log (set automatically by `mise run dev`) |
 
 ---
@@ -140,7 +143,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
 | `mise run lint` | Run CI-parity `roc check` + `cargo clippy --workspace --all-targets -- -D warnings` |
-| `mise run test` | Run all 139 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 150 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run build-all` | Build both `./data-explorer` and `./target/release/flight-server` |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run load-bench` | Run DESIGN.md Section 8 concurrent load & data-plane benchmark |

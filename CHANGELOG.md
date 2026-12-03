@@ -2,6 +2,13 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.10.0] — Cross-Arch CI, Strict Cedar Schema Validation, SQL Saved Queries, `<arrow-chart>` Modes & OpenTelemetry Tracing
+- **Cross-Architecture CI (`x86_64` + `ARM64`, `.github/workflows/ci.yml`)**: Runs native `ubuntu-latest` (`linux-x86_64`) and `ubuntu-24.04-arm` (`linux-arm64`) matrices covering `mise run lint`, `mise run test`, `mise run build-all`, Playwright E2E (Embedded + Arrow Flight), `scripts/load-bench.mjs`, and multi-arch `linux/amd64` + `linux/arm64` Docker container `/healthz` + `/api/version` smoke tests.
+- **Strict AWS Cedar Schema Validation (`policies/schema.cedarschema`, `host/src/authz.rs`)**: Validates `.cedar` policies with `ValidationMode::Strict` on startup, `POST /api/cedar/validate`, and live 500 ms hot-reload — catching action typos, attribute typos, and type mismatches before a policy ever goes live.
+- **SQL Workbench Saved Queries & Persistent History (`app/Domain/SqlWorkbench.roc`, `app/main.roc`, `static/arrow-sql-editor.js`)**: Pure-Roc bookmark domain state (`Saved (N)`, `Save Query`, click-to-run, `×` delete) synced seamlessly with browser `localStorage` (`roc_arrow_sql_workbench_v1`) across reloads and tab switches with zero Rust host changes.
+- **Upgraded `<arrow-chart>` React 19 Island (`static/arrow-chart.js`, `static/index.html`)**: Added **Bars** (sortable `Value ↓` / `Value ↑` / `A–Z`), **Columns** (vertical distribution), and **Scatter / Bubble** (accessible 2D SVG `Count` vs. `Value` plot) modes with adaptive `light-dark()` theming and preserved click-to-cross-filter.
+- **Structured `tracing` + Optional OpenTelemetry OTLP Export (`crates/query-core/src/telemetry.rs`, `host/`, `flight-server/`)**: Unified structured logging (`RUST_LOG`, `LOG_FORMAT=json`) with zero-overhead default when `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, automatic OTLP gRPC span export + graceful shutdown flushing when configured, and W3C `traceparent` + `x-request-id` distributed trace propagation from Axum HTTP → WebSocket → Tonic Arrow Flight gRPC.
+
 ## [v2.9.0] — Functional Rust Workspace Refactor (`crates/query-core`), Compile-Time Security Typestates & Rayon Data Plane
 - **Shared Cargo Workspace Crate (`crates/query-core`)**: Extracted unified domain newtypes (`DatasetSource`, `RowLimit`, `BatchSize`, `PageRange`), `QuerySpec`, tagged `FlightRpc`, AST-parsed `ReadOnlySql` (`sqlparser`), `ScopedSession → VerifiedPlan`, `DataFrameStage<Filtered → ClsApplied>`, and `QueryError` (`thiserror`) shared between `host/` and `flight-server/`.
 - **Compile-Time Security & Protocol Typestates**:

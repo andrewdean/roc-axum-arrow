@@ -371,7 +371,7 @@ class ArrowSqlEditor extends HTMLElement {
   #explainLineWrap = false;
   #explainPlans = { logical: '', physical: '' };
   #hydratedForActive = false;
-  #lastStorageSeq = 0;
+  #lastWrittenPayload = '';
 
   get value() {
     if (this.#sqlView) return this.#sqlView.state.doc.toString();
@@ -428,17 +428,21 @@ class ArrowSqlEditor extends HTMLElement {
   #syncStorage() {
     if (this.getAttribute('active') !== 'true') {
       this.#hydratedForActive = false;
-      this.#lastStorageSeq = 0;
+      this.#lastWrittenPayload = '';
       return;
     }
 
     const seq = Number(this.getAttribute('storage-seq') ?? '0') || 0;
-    if (seq > 0 && seq !== this.#lastStorageSeq) {
-      this.#lastStorageSeq = seq;
+    if (seq > 0) {
+      const historyAttr = this.getAttribute('history-json') || '[]';
+      const savedAttr = this.getAttribute('saved-json') || '[]';
+      const payloadKey = `${seq}|${historyAttr}|${savedAttr}`;
+      if (payloadKey === this.#lastWrittenPayload) return;
+      this.#lastWrittenPayload = payloadKey;
       this.#hydratedForActive = true;
       try {
-        const history = JSON.parse(this.getAttribute('history-json') || '[]');
-        const saved = JSON.parse(this.getAttribute('saved-json') || '[]');
+        const history = JSON.parse(historyAttr);
+        const saved = JSON.parse(savedAttr);
         if (Array.isArray(history) && Array.isArray(saved)) {
           localStorage.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify({ history, saved }));
         }
@@ -982,7 +986,7 @@ class ArrowSqlEditor extends HTMLElement {
     this.#schemaRole = '';
     this.#explainLastTicket = '';
     this.#hydratedForActive = false;
-    this.#lastStorageSeq = 0;
+    this.#lastWrittenPayload = '';
   }
 }
 

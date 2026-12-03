@@ -1256,7 +1256,7 @@
         id="live-grid"
         ws-url="/ws/flight"
         row-id="id"
-        data-on:grid-row-selected="$selectedRow = evt.detail.rowId; @post('/session/__SESSION_ID__/action/select-row')"
+        data-on:grid-row-selected="$selectedRow = evt.detail.rowId; $selectedRowFields = evt.detail.rowFields || ''; @post('/session/__SESSION_ID__/action/select-row')"
         data-on:grid-query-changed="$gridQuery = evt.detail; @post('/session/__SESSION_ID__/action/query-changed')">
         <div class="ag-theme-quartz grid-mount" data-ignore data-ignore-morph></div>
       </arrow-grid>

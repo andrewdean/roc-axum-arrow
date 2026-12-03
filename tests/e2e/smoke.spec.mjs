@@ -442,6 +442,71 @@ async function run() {
     { timeout: 10000 },
   );
 
+  // 7e. `<arrow-chart>` Columns, Scatter/Bubble SVG, and Sort toggle modes
+  await page.locator('#live-chart button[data-chart-sort]').click();
+  await page.waitForFunction(
+    () => document.querySelector('#live-chart button[data-chart-sort]')?.getAttribute('data-chart-sort') === 'val_asc',
+    undefined,
+    { timeout: 3000 },
+  );
+  await page.locator('#live-chart button[data-chart-mode="vbar"]').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#live-chart .chart-col-item').length >= 2,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.locator('#live-chart button[data-chart-mode="scatter"]').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#live-chart .chart-scatter-svg .chart-scatter-point').length >= 2,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.locator('#live-chart button[data-chart-mode="hbar"]').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#live-chart .chart-bar-row').length >= 2,
+    undefined,
+    { timeout: 5000 },
+  );
+
+  // 7f. SQL Workbench Saved Queries + localStorage persistence across full page reload
+  await page.locator('#sql-save-name').fill('Smoke Bookmark');
+  await page.locator('#save-sql-btn').click();
+  await page.waitForFunction(
+    () => (document.querySelector('#toolbar')?.textContent || '').includes('Saved (1)')
+      && (document.querySelector('#toolbar')?.textContent || '').includes('Smoke Bookmark'),
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.waitForFunction(
+    () => (window.localStorage.getItem('roc_arrow_sql_workbench_v1') || '').includes('Smoke Bookmark'),
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.goto(`${BASE_URL}/?view=sql`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(
+    () => (document.querySelector('#toolbar')?.textContent || '').includes('Saved (1)')
+      && (document.querySelector('#toolbar')?.textContent || '').includes('Smoke Bookmark'),
+    undefined,
+    { timeout: 10000 },
+  );
+  await page.locator('#toolbar .saved-chip-del').first().click();
+  await page.waitForFunction(
+    () => !(document.querySelector('#toolbar')?.textContent || '').includes('Smoke Bookmark'),
+    undefined,
+    { timeout: 5000 },
+  );
+
+  // 7g. Strict AWS Cedar schema validation rejects attribute typos on /api/cedar/validate
+  const badAttrCedar = await page.request.post(`${BASE_URL}/api/cedar/validate?role=admin`, {
+    data: {
+      policy: 'permit(principal in Role::"admin", action == Action::"Query", resource is Row) when { resource.venu == "IEX" };',
+    },
+  });
+  assert.equal(badAttrCedar.status(), 400, 'Cedar schema validator must reject unknown resource attribute typo');
+  const badAttrJson = await badAttrCedar.json();
+  assert.equal(badAttrJson.valid, false);
+  assert.ok(String(badAttrJson.error || '').includes('schema validation'), 'expected schema validation error message');
+
   // Dynamic Cedar-scoped catalog discovery (`GET /api/datasets`)
   const dsEmea = await page.request.get(`${BASE_URL}/api/datasets?role=emea_desk`);
   assert.equal(dsEmea.status(), 200);
@@ -451,6 +516,11 @@ async function run() {
   assert.equal(dsAcct.can_live_tape, false, 'EMEA /api/datasets must report LiveTape denied');
 
   // 8. Pure-Roc Row Detail Inspector + Theme toggle (System -> Dark via CSS color-scheme + :has())
+  await page.waitForFunction(
+    () => /Nasdaq|New York|Cboe|Investors/i.test(document.querySelector('#live-grid .ag-row')?.textContent || ''),
+    undefined,
+    { timeout: 10000 },
+  );
   await page.locator('#live-grid .ag-row').first().click();
   await page.waitForFunction(() => {
     const panel = document.querySelector('#inspector-panel');
