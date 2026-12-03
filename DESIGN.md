@@ -348,7 +348,8 @@ All client libraries (`datastar.js`, `ag-grid-community.mjs`, `ag-grid.css`, `ag
 
 * **`<arrow-grid>`:** AG Grid Community v33 `infinite` row model (`cacheBlockSize: 500`, `maxBlocksInCache: 20`, `rowBuffer: 25`, `checkboxes: false`), live CDC overlay (`0x02 Upsert`/`0x03 Remove`), `clear-seq` synchronized filter reset (`Clear Filters`), and `ticket-expired` automatic recovery.
 * **`<arrow-chart>`:** Zero-bundler singleton React 19 ESM preserving local `useState('count')` metric toggles across Datastar morphs and live CDC tick updates, bubbling `chart-slice-selected` events back into TEA.
-* **`<arrow-kpi>`:** Pure-Roc 3rd subscribed island sharing `#live-chart`'s HMAC ticket, rendering Apache DataFusion KPI/VWAP/Notional summaries (`mode=summary`) and ticket-authenticated `Export CSV` / `Export Parquet` links.
+* **`<arrow-kpi>`:** Pure-Roc 3rd subscribed island sharing `#live-chart`'s HMAC ticket, rendering Apache DataFusion KPI/VWAP/Notional summaries (`mode=summary`) and ticket-authenticated `Export CSV` / `Export Parquet` / `Export Arrow` links.
+* **`<arrow-sql-editor>`:** Pure-Roc 4th subscribed Light-DOM island (`static/arrow-sql-editor.js` + air-gapped vendored `static/vendor/codemirror-sql.mjs`, 129 KB gzipped, zero Web Workers, zero CSP relaxation, **zero Rust host changes**), providing PostgreSQL/DataFusion SQL syntax highlighting with `light-dark()` adaptive tokens, live AWS Cedar CLS-scoped schema autocomplete from `GET /api/schema`, `⌘/Ctrl+Enter` / `⌘/Ctrl+Shift+Enter` execution shortcuts, and an integrated read-only syntax-highlighted DataFusion `EXPLAIN` Plan viewer (`Both` / `Logical Plan` / `Physical Plan` tabs + `Copy Plan`) streaming Arrow IPC over the shared HMAC-verified `/ws/flight?mode=paged` ticket.
 
 ---
 

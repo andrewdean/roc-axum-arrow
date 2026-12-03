@@ -275,7 +275,25 @@ chart_subscription = |model| {
     })
 }
 
-# Any number of islands (1, 2, 3, or N) subscribe purely as a function of `Model`.
+sql_editor_subscription : Model -> Sub
+sql_editor_subscription = |model| {
+    { dataset, filter } = grid_query_spec(model.role, model.active_view, model.grid_query_raw)
+    (sql_val, explain_str) = match model.active_view {
+        SqlWorkbenchView(sw) => (sw.sql, if sw.explain { "true" } else { "false" })
+        _ => ("", "false")
+    }
+    role_str = Auth.role_to_str(model.role)
+    Sub.island({
+        id: "sql-editor",
+        selector: "#sql-editor",
+        dataset,
+        filter,
+        render_key: "${role_str}|${explain_str}|${sql_val}",
+        html_template: view_sql_editor_with_ticket(model, Sub.ticket_placeholder),
+    })
+}
+
+# Any number of islands (1, 2, 3, 4, or N) subscribe purely as a function of `Model`.
 # The host diffs identities automatically on every transition.
 subscriptions : Model -> List(Sub)
 subscriptions = |model| match model.active_view {
@@ -286,12 +304,14 @@ subscriptions = |model| match model.active_view {
             [
                 grid_subscription(model),
                 kpi_subscription(model),
+                sql_editor_subscription(model),
             ]
         } else {
             [
                 grid_subscription(model),
                 kpi_subscription(model),
                 chart_subscription(model),
+                sql_editor_subscription(model),
             ]
         }
     _ => [
@@ -310,6 +330,45 @@ view_hidden_chart = Html.render(
     ),
 )
 
+view_hidden_sql_editor : Str
+view_hidden_sql_editor = Html.render(
+    Html.element(
+        "arrow-sql-editor",
+        [Html.id("sql-editor"), Html.attr("ws-url", "/ws/flight"), Html.attr("style", "display:none")],
+        [Html.div([Html.class("sql-cm-mount")].concat(Html.ds_ignore_island), [])],
+    ),
+)
+
+view_sql_editor_with_ticket : Model, Str -> Str
+view_sql_editor_with_ticket = |model, ticket_str| {
+    (sql_val, explain_str) = match model.active_view {
+        SqlWorkbenchView(sw) => (sw.sql, if sw.explain { "true" } else { "false" })
+        _ => ("", "false")
+    }
+    run_post = Html.ds_post_action(model.session_id, "run-sql")
+    ticket_attr =
+        if ticket_str.is_empty() {
+            []
+        } else {
+            [Html.attr("ticket", ticket_str)]
+        }
+    Html.render(
+        Html.element(
+            "arrow-sql-editor",
+            [
+                Html.id("sql-editor"),
+                Html.attr("ws-url", "/ws/flight"),
+                Html.attr("sql-value", sql_val),
+                Html.attr("explain", explain_str),
+                Html.attr("role", Auth.role_to_str(model.role)),
+                Html.ds_on("sql-run", "\$sqlText = evt.detail.sql; \$explainMode = 'false'; ${run_post}"),
+                Html.ds_on("sql-explain", "\$sqlText = evt.detail.sql; \$explainMode = 'true'; ${run_post}"),
+            ].concat(ticket_attr),
+            [Html.div([Html.class("sql-cm-mount")].concat(Html.ds_ignore_island), [])],
+        ),
+    )
+}
+
 patch_chrome : Model -> List(Cmd)
 patch_chrome = |model| {
     base = [
@@ -322,6 +381,7 @@ patch_chrome = |model| {
         SqlWorkbenchView(sw) =>
             if !model.can_sql_query {
                 base
+                    .append(Cmd.PatchElements({ selector: "#sql-editor", html: view_hidden_sql_editor }))
                     .append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
                     .append(Cmd.PatchElements({ selector: "#live-kpi", html: view_kpi_with_ticket(model, "") }))
                     .append(Cmd.PatchElements({ selector: "#live-grid", html: view_grid_with_ticket(model, "") }))
@@ -330,7 +390,7 @@ patch_chrome = |model| {
             } else {
                 base
             }
-        _ => base
+        _ => base.append(Cmd.PatchElements({ selector: "#sql-editor", html: view_hidden_sql_editor }))
     }
 }
 
@@ -892,13 +952,17 @@ update = |model, event| match event {
                     selected_row: Err(NoneSelected),
                     last_error: Ok({}),
                 }
-                (
-                    next,
-                    [
-                        Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
-                        Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
-                    ],
-                )
+                base_cmds = [
+                    Cmd.PatchElements({ selector: "#toolbar", html: view_toolbar(next) }),
+                    Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) }),
+                ]
+                cmds =
+                    if want_explain {
+                        base_cmds.append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
+                    } else {
+                        base_cmds
+                    }
+                (next, cmds)
             }
         }
     }
@@ -1481,52 +1545,36 @@ view_toolbar_node = |model| {
                                     ),
                             ),
                             Html.div(
-                                [Html.class("sql-editor-row")],
+                                [Html.class("sql-actions-bar"), Html.role("group"), Html.aria_label("SQL execution actions")],
                                 [
-                                    Html.element(
-                                        "textarea",
+                                    Html.button(
                                         [
-                                            Html.id("sql-editor"),
-                                            Html.class("sql-editor"),
-                                            Html.aria_label("Read-only DataFusion SQL query"),
-                                            Html.attr("spellcheck", "false"),
-                                            Html.ds_on("keydown", "if ((evt.metaKey || evt.ctrlKey) && evt.key === 'Enter') { evt.preventDefault(); \$sqlText = evt.target.value; \$explainMode = 'false'; ${run_post} }"),
+                                            Html.type_button,
+                                            Html.id("run-sql-btn"),
+                                            Html.class("sql-run-btn"),
+                                            Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'false'; ${run_post}"),
                                         ],
-                                        [Html.text(sw.sql)],
+                                        [Html.text("Run SQL")],
                                     ),
-                                    Html.div(
-                                        [Html.class("sql-btn-col")],
+                                    Html.button(
                                         [
-                                            Html.button(
-                                                [
-                                                    Html.type_button,
-                                                    Html.id("run-sql-btn"),
-                                                    Html.class("sql-run-btn"),
-                                                    Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'false'; ${run_post}"),
-                                                ],
-                                                [Html.text("Run SQL")],
-                                            ),
-                                            Html.button(
-                                                [
-                                                    Html.type_button,
-                                                    Html.id("explain-sql-btn"),
-                                                    Html.class(explain_cls),
-                                                    Html.aria_pressed(sw.explain),
-                                                    Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'true'; ${run_post}"),
-                                                ],
-                                                [Html.text("Explain Plan")],
-                                            ),
-                                            Html.button(
-                                                [
-                                                    Html.type_button,
-                                                    Html.id("copy-sql-curl-btn"),
-                                                    Html.class("sql-explain-btn"),
-                                                    Html.attr("title", "Copy authenticated POST /api/query cURL command"),
-                                                    Html.ds_on("click", "const sql = (document.getElementById('sql-editor')?.value ?? '').trim(); const body = JSON.stringify({ sql }).replaceAll(\"'\", \"'\\\\''\"); const cmd = \"curl -sS -X POST '\" + window.location.origin + \"/api/query?format=json&role=${Auth.role_to_str(model.role)}' -H 'Content-Type: application/json' -d '\" + body + \"'\"; navigator.clipboard && navigator.clipboard.writeText(cmd); evt.target.textContent = 'Copied!'; setTimeout(() => evt.target.textContent = 'Copy cURL', 1500)"),
-                                                ],
-                                                [Html.text("Copy cURL")],
-                                            ),
+                                            Html.type_button,
+                                            Html.id("explain-sql-btn"),
+                                            Html.class(explain_cls),
+                                            Html.aria_pressed(sw.explain),
+                                            Html.ds_on("click", "\$sqlText = document.getElementById('sql-editor').value; \$explainMode = 'true'; ${run_post}"),
                                         ],
+                                        [Html.text("Explain Plan")],
+                                    ),
+                                    Html.button(
+                                        [
+                                            Html.type_button,
+                                            Html.id("copy-sql-curl-btn"),
+                                            Html.class("sql-explain-btn"),
+                                            Html.attr("title", "Copy authenticated POST /api/query cURL command"),
+                                            Html.ds_on("click", "const sql = (document.getElementById('sql-editor')?.value ?? '').trim(); const body = JSON.stringify({ sql }).replaceAll(\"'\", \"'\\\\''\"); const cmd = \"curl -sS -X POST '\" + window.location.origin + \"/api/query?format=json&role=${Auth.role_to_str(model.role)}' -H 'Content-Type: application/json' -d '\" + body + \"'\"; navigator.clipboard && navigator.clipboard.writeText(cmd); evt.target.textContent = 'Copied!'; setTimeout(() => evt.target.textContent = 'Copy cURL', 1500)"),
+                                        ],
+                                        [Html.text("Copy cURL")],
                                     ),
                                 ],
                             ),
@@ -1863,7 +1911,7 @@ expect {
     m0.session_id == "default"
         and m0.role == Admin
         and m0.active_view == EquitiesView(Equity.default_state)
-        and cmds0.len() == 4
+        and cmds0.len() == 5
         and subs0.len() == 3
 }
 
@@ -1970,7 +2018,7 @@ expect {
 expect {
     (m0, _) = init("")
     (m1, cmds1) = update(m0, Event.HttpAction({ path: "/switch-view", signals_json: "{\"view\":\"accounts\"}" }))
-    m1.active_view == AccountsView(Account.default_state) and cmds1.len() == 5
+    m1.active_view == AccountsView(Account.default_state) and cmds1.len() == 6
 }
 
 expect {
@@ -1981,7 +2029,7 @@ expect {
     (m4, _) = update(m3, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"venue\",\"filterVal\":\"IEX\"}" }))
     (m5, _) = update(m4, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"row_limit\",\"filterVal\":\"50000\"}" }))
     (m6, _) = update(m5, Event.HttpAction({ path: "/set-filter", signals_json: "{\"filterKey\":\"chunk_size\",\"filterVal\":\"16384\"}" }))
-    cmds1.len() == 5 and m6.active_view == TradesView({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk16k, live_tape: False })
+    cmds1.len() == 6 and m6.active_view == TradesView({ symbol: Brk, side: Buy, venue: Iex, row_limit: Limit50k, chunk_size: Chunk16k, live_tape: False })
 }
 
 expect {
@@ -2062,14 +2110,16 @@ expect {
     (m2, _) = update(m1c, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
     exp_spec = grid_query_spec(m1e.role, m1e.active_view, m1e.grid_query_raw)
     hist_spec = grid_query_spec(m1h.role, m1h.active_view, m1h.grid_query_raw)
-    subscriptions(m1).len() == 3
-        and subscriptions(m1e).len() == 2
+    subscriptions(m1).len() == 4
+        and subscriptions(m1e).len() == 3
         and subscriptions(m2).is_empty()
         and view_toolbar(m1).contains("Run SQL")
         and view_toolbar(m1).contains("Explain Plan")
         and view_toolbar(m1).contains("Copy cURL")
         and view_toolbar(m1e).contains("Recent (2)")
         and !view_toolbar(m1c).contains("Recent (")
+        and view_sql_editor_with_ticket(m1e, "tkt_1").contains("explain=\"true\"")
+        and view_sql_editor_with_ticket(m1e, "tkt_1").contains("data-ignore-morph")
         and exp_spec.filter.contains("EXPLAIN SELECT * FROM accounts")
         and hist_spec.filter.contains("SELECT COUNT(*) AS n FROM equities")
         and view_toolbar(m2).contains("SQL Workbench Denied by AWS Cedar")
@@ -2112,6 +2162,6 @@ expect {
     model_url(m0) == "/?view=sql&sql_preset=top_symbols&explain=on&theme=dark"
         and model_url(m1) == "/?view=sql&sql_preset=top_symbols&explain=on&theme=light"
         and cmds1.len() == 2
-        and subscriptions(m0).len() == 2
+        and subscriptions(m0).len() == 3
         and view_tabs(m0).contains("accesskey=\"5\"")
 }

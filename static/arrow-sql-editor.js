@@ -1,0 +1,585 @@
+import {
+  EditorState,
+  Compartment,
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  drawSelection,
+  placeholder,
+  defaultKeymap,
+  history,
+  historyKeymap,
+  syntaxHighlighting,
+  HighlightStyle,
+  bracketMatching,
+  StreamLanguage,
+  sql,
+  PostgreSQL,
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionKeymap,
+  tags,
+} from '/vendor/codemirror-sql.mjs';
+import { tableFromIPC } from '/vendor/apache-arrow.mjs';
+
+const OP_SCHEMA = 0x00;
+const OP_PAGE   = 0x04;
+
+/**
+ * Custom CodeMirror 6 StreamLanguage tokenizer for Apache DataFusion `EXPLAIN` plans.
+ * Highlights physical & logical operators, plan keys (`predicate=`, `projection=`, `metrics=`),
+ * Cedar RLS string literals (`'eur'`, `'gbp'`, `'nyse'`), numbers, and section headers.
+ */
+const DATAFUSION_OPERATORS = new Set([
+  'ProjectionExec', 'FilterExec', 'ParquetExec', 'DataSourceExec', 'HashJoinExec',
+  'NestedLoopJoinExec', 'CrossJoinExec', 'SortMergeJoinExec', 'AggregateExec',
+  'SortExec', 'SortPreservingMergeExec', 'CoalesceBatchesExec', 'CoalescePartitionsExec',
+  'RepartitionExec', 'MemoryExec', 'GlobalLimitExec', 'LocalLimitExec', 'UnionExec',
+  'WindowAggExec', 'BoundedWindowAggExec', 'TableScan', 'Projection', 'Filter',
+  'Aggregate', 'Join', 'Inner', 'Left', 'Right', 'Full', 'Sort', 'Limit', 'SubqueryAlias',
+  'ViewTable', 'Distinct', 'Union', 'WindowAggr', 'CrossJoin', 'EmptyRelation',
+]);
+
+const datafusionPlanLanguage = StreamLanguage.define({
+  token(stream) {
+    if (stream.sol()) {
+      if (stream.match(/^===\s*.*\s*===/)) return 'heading';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match(/^'(?:[^'\\]|\\.)*'/)) return 'string';
+    if (stream.match(/^"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(/^[a-z_][a-z0-9_]*(?==)/)) return 'propertyName';
+    if (stream.match(/^(?:true|false|null|NULL|ASC|DESC|NULLS|FIRST|LAST|IN|AND|OR|NOT|IS|AS|ON)\b/)) {
+      return 'keyword';
+    }
+    if (stream.match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/)) return 'number';
+    if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*/)) {
+      const word = stream.current();
+      if (DATAFUSION_OPERATORS.has(word) || word.endsWith('Exec')) return 'typeName';
+      return 'variableName';
+    }
+    if (stream.match(/^[=<>!+\-*/:,\[\](){}]/)) return 'punctuation';
+    stream.next();
+    return null;
+  },
+});
+
+const adaptiveHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: 'light-dark(#cf222e, #ff7b72)', fontWeight: '600' },
+  { tag: tags.typeName, color: 'light-dark(#8250df, #d2a8ff)', fontWeight: '650' },
+  { tag: tags.propertyName, color: 'light-dark(#0550ae, #79c0ff)', fontWeight: '600' },
+  { tag: tags.string, color: 'light-dark(#0a3069, #a5d6ff)' },
+  { tag: tags.number, color: 'light-dark(#0550ae, #79c0ff)' },
+  { tag: tags.bool, color: 'light-dark(#953800, #ffa657)', fontWeight: '600' },
+  { tag: tags.comment, color: 'light-dark(#6e7781, #8b949e)', fontStyle: 'italic' },
+  { tag: tags.heading, color: 'light-dark(#116329, #56d364)', fontWeight: '700' },
+  { tag: tags.operator, color: 'light-dark(#cf222e, #ff7b72)' },
+  { tag: tags.punctuation, color: 'light-dark(#59636e, #8b949e)' },
+  { tag: tags.variableName, color: 'light-dark(#1f2328, #e6edf3)' },
+  { tag: tags.function(tags.variableName), color: 'light-dark(#8250df, #d2a8ff)' },
+]);
+
+const adaptiveEditorTheme = EditorView.theme({
+  '&': {
+    backgroundColor: 'var(--bg)',
+    color: 'var(--text)',
+    fontSize: '0.84rem',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    borderRadius: '6px',
+    border: '1px solid var(--border)',
+    overflow: 'hidden',
+  },
+  '&.cm-focused': {
+    outline: '2px solid var(--accent)',
+    outlineOffset: '-1px',
+  },
+  '.cm-scroller': {
+    overflow: 'auto',
+    lineHeight: '1.5',
+    maxHeight: '220px',
+    minHeight: '92px',
+  },
+  '.cm-content': {
+    padding: '0.55rem 0',
+    caretColor: 'var(--accent)',
+  },
+  '.cm-line': {
+    padding: '0 0.65rem',
+  },
+  '.cm-gutters': {
+    backgroundColor: 'var(--surface)',
+    color: 'var(--muted)',
+    borderRight: '1px solid var(--border)',
+    userSelect: 'none',
+  },
+  '.cm-activeLineGutter': {
+    backgroundColor: 'var(--accent-soft)',
+    color: 'var(--text)',
+  },
+  '.cm-activeLine': {
+    backgroundColor: 'light-dark(rgba(9, 105, 218, 0.05), rgba(88, 166, 255, 0.08))',
+  },
+  '.cm-selectionBackground, ::selection': {
+    backgroundColor: 'var(--accent-soft) !important',
+  },
+  '.cm-cursor': {
+    borderLeftColor: 'var(--accent)',
+  },
+  '.cm-tooltip': {
+    backgroundColor: 'var(--surface)',
+    border: '1px solid var(--border)',
+    color: 'var(--text)',
+    borderRadius: '6px',
+    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
+  },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
+    backgroundColor: 'var(--accent-soft)',
+    color: 'var(--text)',
+  },
+});
+
+const explainViewerTheme = EditorView.theme({
+  '&': {
+    backgroundColor: 'var(--bg)',
+    color: 'var(--text)',
+    fontSize: '0.8rem',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    borderRadius: '6px',
+    border: '1px solid var(--border)',
+    overflow: 'hidden',
+  },
+  '.cm-scroller': {
+    overflow: 'auto',
+    lineHeight: '1.45',
+    maxHeight: '300px',
+    minHeight: '100px',
+  },
+  '.cm-content': { padding: '0.5rem 0' },
+  '.cm-line': { padding: '0 0.65rem' },
+  '.cm-gutters': {
+    backgroundColor: 'var(--surface)',
+    color: 'var(--muted)',
+    borderRight: '1px solid var(--border)',
+  },
+});
+
+/**
+ * 4th Air-Gapped Light-DOM Island: `<arrow-sql-editor>`
+ * - Powered by vendored CodeMirror 6 (`/vendor/codemirror-sql.mjs`, zero CDN, zero Web Workers).
+ * - Live AWS Cedar CLS-scoped table/column autocomplete fetched from `GET /api/schema`.
+ * - Integrated read-only syntax-highlighted Apache DataFusion `EXPLAIN` plan viewer
+ *   streaming Arrow IPC over the shared HMAC-authenticated `/ws/flight?mode=paged` ticket.
+ */
+class ArrowSqlEditor extends HTMLElement {
+  static observedAttributes = ['sql-value', 'explain', 'role', 'ticket', 'ws-url'];
+
+  #mountEl = null;
+  #sqlHost = null;
+  #explainWrap = null;
+  #explainHeaderMeta = null;
+  #explainHost = null;
+  #schemaStatusEl = null;
+
+  #sqlView = null;
+  #sqlLangCompartment = new Compartment();
+  #explainView = null;
+
+  #schemaRole = '';
+  #explainWs = null;
+  #explainLastTicket = '';
+  #explainTab = 'both'; // 'both' | 'logical' | 'physical'
+  #explainPlans = { logical: '', physical: '' };
+
+  get value() {
+    if (this.#sqlView) return this.#sqlView.state.doc.toString();
+    return this.getAttribute('sql-value') ?? '';
+  }
+
+  set value(next) {
+    const str = String(next ?? '');
+    if (this.#sqlView) {
+      const curr = this.#sqlView.state.doc.toString();
+      if (curr !== str) {
+        this.#sqlView.dispatch({
+          changes: { from: 0, to: curr.length, insert: str },
+        });
+      }
+    }
+  }
+
+  connectedCallback() {
+    if (this.#sqlView) return;
+    this.#mountEl = this.firstElementChild;
+    if (!this.#mountEl) return;
+
+    this.#buildDom();
+    this.#mountSqlEditor();
+    this.#loadSchemaAutocomplete();
+    this.#syncExplainViewer();
+  }
+
+  attributeChangedCallback(name, oldVal, newVal) {
+    if (oldVal === newVal || !this.#sqlView) return;
+    if (name === 'sql-value' && newVal != null) {
+      const curr = this.#sqlView.state.doc.toString();
+      if (curr !== newVal) {
+        this.#sqlView.dispatch({
+          changes: { from: 0, to: curr.length, insert: newVal },
+        });
+      }
+    } else if (name === 'role') {
+      this.#loadSchemaAutocomplete();
+    } else if (name === 'explain' || name === 'ticket') {
+      this.#syncExplainViewer();
+    }
+  }
+
+  #buildDom() {
+    this.#mountEl.replaceChildren();
+
+    const shell = document.createElement('div');
+    shell.className = 'sql-island-shell';
+
+    const topMeta = document.createElement('div');
+    topMeta.className = 'sql-island-meta';
+
+    const leftLabel = document.createElement('span');
+    leftLabel.className = 'sql-island-title';
+    leftLabel.textContent = 'SQL Editor · CodeMirror 6 (PostgreSQL / DataFusion)';
+
+    this.#schemaStatusEl = document.createElement('span');
+    this.#schemaStatusEl.className = 'sql-schema-badge';
+    this.#schemaStatusEl.textContent = '⌘/Ctrl+Enter Run · ⌘/Ctrl+Shift+Enter Explain';
+
+    topMeta.append(leftLabel, this.#schemaStatusEl);
+
+    this.#sqlHost = document.createElement('div');
+    this.#sqlHost.className = 'sql-cm-editor-host';
+
+    // Collapsible syntax-highlighted DataFusion EXPLAIN plan panel
+    this.#explainWrap = document.createElement('div');
+    this.#explainWrap.className = 'sql-explain-panel';
+    this.#explainWrap.hidden = true;
+
+    const expHead = document.createElement('div');
+    expHead.className = 'sql-explain-head';
+
+    const expLeft = document.createElement('div');
+    expLeft.className = 'sql-explain-title-row';
+    const expTitle = document.createElement('strong');
+    expTitle.textContent = 'DataFusion EXPLAIN Plan';
+    this.#explainHeaderMeta = document.createElement('span');
+    this.#explainHeaderMeta.className = 'sql-schema-badge';
+    this.#explainHeaderMeta.textContent = 'Syntax Highlighted';
+    expLeft.append(expTitle, this.#explainHeaderMeta);
+
+    const expTabs = document.createElement('div');
+    expTabs.className = 'sql-explain-tabs';
+    for (const [id, label] of [
+      ['both', 'Both'],
+      ['logical', 'Logical Plan'],
+      ['physical', 'Physical Plan'],
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = id === this.#explainTab ? 'filter-btn active' : 'filter-btn';
+      btn.dataset.planTab = id;
+      btn.textContent = label;
+      btn.addEventListener('click', () => {
+        this.#explainTab = id;
+        for (const b of expTabs.querySelectorAll('button[data-plan-tab]')) {
+          b.classList.toggle('active', b.dataset.planTab === id);
+        }
+        this.#renderExplainText();
+      });
+      expTabs.append(btn);
+    }
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'filter-btn';
+    copyBtn.textContent = 'Copy Plan';
+    copyBtn.addEventListener('click', () => {
+      const txt = this.#formatExplainText();
+      if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => {
+        copyBtn.textContent = 'Copy Plan';
+      }, 1400);
+    });
+    expTabs.append(copyBtn);
+
+    expHead.append(expLeft, expTabs);
+
+    this.#explainHost = document.createElement('div');
+    this.#explainHost.className = 'sql-explain-cm-host';
+
+    this.#explainWrap.append(expHead, this.#explainHost);
+    shell.append(topMeta, this.#sqlHost, this.#explainWrap);
+    this.#mountEl.append(shell);
+  }
+
+  #mountSqlEditor() {
+    const initialDoc = this.getAttribute('sql-value') ?? '';
+    const runBindings = keymap.of([
+      {
+        key: 'Mod-Enter',
+        run: (view) => {
+          this.dispatchEvent(
+            new CustomEvent('sql-run', {
+              bubbles: true,
+              detail: { sql: view.state.doc.toString() },
+            }),
+          );
+          return true;
+        },
+      },
+      {
+        key: 'Mod-Shift-Enter',
+        run: (view) => {
+          this.dispatchEvent(
+            new CustomEvent('sql-explain', {
+              bubbles: true,
+              detail: { sql: view.state.doc.toString() },
+            }),
+          );
+          return true;
+        },
+      },
+    ]);
+
+    const state = EditorState.create({
+      doc: initialDoc,
+      extensions: [
+        runBindings,
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        EditorView.lineWrapping,
+        history(),
+        bracketMatching(),
+        closeBrackets(),
+        autocompletion(),
+        placeholder('SELECT ... FROM trades t JOIN venues v ON t.venue = v.venue'),
+        this.#sqlLangCompartment.of(
+          sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+        ),
+        syntaxHighlighting(adaptiveHighlightStyle),
+        adaptiveEditorTheme,
+        keymap.of([
+          ...closeBracketsKeymap,
+          ...completionKeymap,
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
+        EditorView.contentAttributes.of({
+          'aria-label': 'Read-only DataFusion SQL query',
+          spellcheck: 'false',
+        }),
+      ],
+    });
+
+    this.#sqlView = new EditorView({ state, parent: this.#sqlHost });
+  }
+
+  async #loadSchemaAutocomplete() {
+    const role = (this.getAttribute('role') ?? 'admin').trim() || 'admin';
+    if (role === this.#schemaRole) return;
+    this.#schemaRole = role;
+
+    try {
+      const res = await fetch(`/api/schema?role=${encodeURIComponent(role)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const schema = {};
+      const tableNames = [];
+      for (const tbl of data.tables || []) {
+        if (!tbl?.name) continue;
+        tableNames.push(tbl.name);
+        schema[tbl.name] = (tbl.columns || []).map((c) => c.name);
+      }
+      if (this.#sqlView) {
+        this.#sqlView.dispatch({
+          effects: this.#sqlLangCompartment.reconfigure(
+            sql({
+              dialect: PostgreSQL,
+              upperCaseKeywords: true,
+              schema,
+              defaultTable: tableNames[0] || undefined,
+            }),
+          ),
+        });
+      }
+      if (this.#schemaStatusEl && tableNames.length > 0) {
+        this.#schemaStatusEl.textContent =
+          `Cedar Schema Autocomplete: ${tableNames.join(', ')} · ⌘/Ctrl+Enter Run · ⌘/Ctrl+Shift+Enter Explain`;
+      }
+    } catch {
+      // Non-fatal: SQL syntax highlighting still works without schema metadata
+    }
+  }
+
+  #closeExplainWs() {
+    if (this.#explainWs) {
+      this.#explainWs.onclose = null;
+      this.#explainWs.onerror = null;
+      this.#explainWs.onmessage = null;
+      this.#explainWs.close();
+      this.#explainWs = null;
+    }
+  }
+
+  #syncExplainViewer() {
+    const isExplain = this.getAttribute('explain') === 'true';
+    const ticket = (this.getAttribute('ticket') ?? '').trim();
+
+    if (!isExplain || !ticket) {
+      this.#closeExplainWs();
+      this.#explainLastTicket = '';
+      if (this.#explainWrap) this.#explainWrap.hidden = true;
+      return;
+    }
+
+    if (this.#explainWrap) this.#explainWrap.hidden = false;
+    if (ticket === this.#explainLastTicket) return;
+    this.#explainLastTicket = ticket;
+
+    this.#closeExplainWs();
+    this.#explainPlans = { logical: '', physical: '' };
+    if (this.#explainHeaderMeta) this.#explainHeaderMeta.textContent = 'Loading plan…';
+    this.#mountOrUpdateExplainDoc('Loading DataFusion EXPLAIN plan…');
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsPath = this.getAttribute('ws-url') ?? '/ws/flight';
+    const params = new URLSearchParams({ ticket, mode: 'paged' });
+    const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${params.toString()}`);
+    ws.binaryType = 'arraybuffer';
+    this.#explainWs = ws;
+
+    let schemaBytes = null;
+
+    ws.onmessage = ({ data }) => {
+      if (this.#explainWs !== ws) return;
+
+      if (typeof data === 'string') {
+        try {
+          const msg = JSON.parse(data);
+          if (msg.type === 'ready') {
+            ws.send(JSON.stringify({ reqId: 1, start: 0, end: 10 }));
+          } else if (msg.type === 'error') {
+            this.#mountOrUpdateExplainDoc(`-- SQL Error: ${msg.message || 'failed to explain query'}`);
+            if (this.#explainHeaderMeta) this.#explainHeaderMeta.textContent = 'SQL Error';
+            this.#closeExplainWs();
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const bytes = new Uint8Array(data);
+      if (bytes.length < 2) return;
+      const op = bytes[0];
+
+      if (op === OP_SCHEMA) {
+        schemaBytes = bytes.subarray(1);
+        return;
+      }
+
+      if (op === OP_PAGE && schemaBytes && bytes.length > 5) {
+        try {
+          const table = tableFromIPC([schemaBytes, bytes.subarray(5)]);
+          const typeCol = table.getChild('plan_type') ?? table.getChildAt(0);
+          const planCol = table.getChild('plan') ?? table.getChildAt(1);
+          let logical = '';
+          let physical = '';
+          for (let i = 0; i < table.numRows; i++) {
+            const pt = String(typeCol?.get(i) ?? '').toLowerCase();
+            const txt = String(planCol?.get(i) ?? '');
+            if (pt.includes('logical')) logical = txt;
+            else if (pt.includes('physical')) physical = txt;
+          }
+          this.#explainPlans = { logical, physical };
+          if (this.#explainHeaderMeta) {
+            this.#explainHeaderMeta.textContent = 'DataFusion Logical & Physical Plan · Cedar RLS/CLS Pushed Down';
+          }
+          this.#renderExplainText();
+        } catch {
+          this.#mountOrUpdateExplainDoc('-- Unable to decode EXPLAIN Arrow IPC batch');
+        } finally {
+          this.#closeExplainWs();
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.#explainWs === ws && this.#explainHeaderMeta) {
+        this.#explainHeaderMeta.textContent = 'Plan stream error';
+      }
+    };
+  }
+
+  #formatExplainText() {
+    const { logical, physical } = this.#explainPlans;
+    if (this.#explainTab === 'logical') {
+      return logical ? `=== LOGICAL PLAN ===\n${logical}` : '(no logical plan)';
+    }
+    if (this.#explainTab === 'physical') {
+      return physical ? `=== PHYSICAL PLAN ===\n${physical}` : '(no physical plan)';
+    }
+    const parts = [];
+    if (logical) parts.push(`=== LOGICAL PLAN ===\n${logical}`);
+    if (physical) parts.push(`=== PHYSICAL PLAN ===\n${physical}`);
+    return parts.join('\n\n') || '(no plan returned)';
+  }
+
+  #renderExplainText() {
+    this.#mountOrUpdateExplainDoc(this.#formatExplainText());
+  }
+
+  #mountOrUpdateExplainDoc(text) {
+    if (!this.#explainHost) return;
+    if (!this.#explainView) {
+      const state = EditorState.create({
+        doc: text,
+        extensions: [
+          lineNumbers(),
+          EditorState.readOnly.of(true),
+          EditorView.editable.of(false),
+          datafusionPlanLanguage,
+          syntaxHighlighting(adaptiveHighlightStyle),
+          explainViewerTheme,
+          EditorView.contentAttributes.of({
+            'aria-label': 'Syntax-highlighted DataFusion EXPLAIN plan',
+          }),
+        ],
+      });
+      this.#explainView = new EditorView({ state, parent: this.#explainHost });
+    } else {
+      const curr = this.#explainView.state.doc.toString();
+      if (curr !== text) {
+        this.#explainView.dispatch({
+          changes: { from: 0, to: curr.length, insert: text },
+        });
+      }
+    }
+  }
+
+  disconnectedCallback() {
+    this.#closeExplainWs();
+    this.#sqlView?.destroy();
+    this.#sqlView = null;
+    this.#explainView?.destroy();
+    this.#explainView = null;
+    this.#schemaRole = '';
+    this.#explainLastTicket = '';
+  }
+}
+
+if (!customElements.get('arrow-sql-editor')) {
+  customElements.define('arrow-sql-editor', ArrowSqlEditor);
+}

@@ -11,6 +11,7 @@
   <script type="module" src="/arrow-grid.js"></script>
   <script type="module" src="/arrow-chart.js"></script>
   <script type="module" src="/arrow-kpi.js"></script>
+  <script type="module" src="/arrow-sql-editor.js"></script>
   <style>
     :root {
       color-scheme: light dark;
@@ -838,6 +839,83 @@
       border-top: 1px solid var(--border);
       padding-top: 0.5rem;
     }
+
+    arrow-sql-editor {
+      display: block;
+    }
+
+    .sql-island-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+      padding: 0.75rem 0.9rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .sql-island-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .sql-island-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .sql-schema-badge {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .sql-actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .sql-explain-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      padding-top: 0.55rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .sql-explain-panel[hidden] {
+      display: none;
+    }
+
+    .sql-explain-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .sql-explain-title-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      font-size: 0.84rem;
+    }
+
+    .sql-explain-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
   </style>
 </head>
 <body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', selectedRowFields: '', sqlText: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">
@@ -856,6 +934,10 @@
     <div id="app-root" style="display: flex; flex-direction: column; gap: 0.85rem;">
       <nav id="view-tabs" class="view-tabs" aria-label="Datasets"></nav>
       <div id="toolbar" class="toolbar"></div>
+
+      <arrow-sql-editor id="sql-editor" ws-url="/ws/flight" style="display:none">
+        <div class="sql-cm-mount" data-ignore data-ignore-morph></div>
+      </arrow-sql-editor>
 
       <arrow-kpi id="live-kpi" ws-url="/ws/flight">
         <div class="kpi-mount" data-ignore data-ignore-morph></div>
