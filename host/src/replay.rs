@@ -1,4 +1,4 @@
-//! Opt-in dev hot-reload action replay log (inspired by Joy's dev message replay).
+//! Opt-in dev hot-reload action replay log.
 //!
 //! When `DEV_REPLAY_FILE` is set (e.g. `.dev-replay.jsonl` in `mise run dev`), every
 //! session's boot query and TEA actions are persisted to a lightweight JSONL log.
@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::PathBuf,
@@ -27,12 +27,21 @@ pub struct RecordedAction {
 #[derive(Debug, Clone, Default)]
 pub struct RecordedSession {
     pub boot_query: String,
-    pub actions: Vec<RecordedAction>,
+    pub actions: VecDeque<RecordedAction>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl RecordedSession {
+    fn push_action(&mut self, action: RecordedAction) {
+        if self.actions.len() >= MAX_ACTIONS_PER_SESSION {
+            self.actions.pop_front();
+        }
+        self.actions.push_back(action);
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind")]
-enum LogEntry {
+enum LogEntryOwned {
     Boot {
         session_id: String,
         query: String,
@@ -44,6 +53,20 @@ enum LogEntry {
     },
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum LogEntryRef<'a> {
+    Boot {
+        session_id: &'a str,
+        query: &'a str,
+    },
+    Action {
+        session_id: &'a str,
+        path: &'a str,
+        signals_json: &'a str,
+    },
+}
+
 pub struct ReplayLog {
     path: PathBuf,
     sessions: Mutex<HashMap<String, RecordedSession>>,
@@ -52,36 +75,37 @@ pub struct ReplayLog {
 impl ReplayLog {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let mut sessions: HashMap<String, RecordedSession> = HashMap::new();
-
-        if let Ok(file) = File::open(&path) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) else {
-                    continue;
-                };
-                match entry {
-                    LogEntry::Boot { session_id, query } => {
-                        let rec = sessions.entry(session_id).or_default();
-                        rec.boot_query = query;
-                    }
-                    LogEntry::Action {
-                        session_id,
-                        path,
-                        signals_json,
-                    } => {
-                        let rec = sessions.entry(session_id).or_default();
-                        if rec.actions.len() >= MAX_ACTIONS_PER_SESSION {
-                            rec.actions.remove(0);
+        let sessions = File::open(&path)
+            .ok()
+            .map(|file| {
+                BufReader::new(file)
+                    .lines()
+                    .map_while(Result::ok)
+                    .filter_map(|line| {
+                        let trimmed = line.trim();
+                        (!trimmed.is_empty())
+                            .then(|| serde_json::from_str::<LogEntryOwned>(trimmed).ok())
+                            .flatten()
+                    })
+                    .fold(HashMap::<String, RecordedSession>::new(), |mut acc, entry| {
+                        match entry {
+                            LogEntryOwned::Boot { session_id, query } => {
+                                acc.entry(session_id).or_default().boot_query = query;
+                            }
+                            LogEntryOwned::Action {
+                                session_id,
+                                path,
+                                signals_json,
+                            } => {
+                                acc.entry(session_id)
+                                    .or_default()
+                                    .push_action(RecordedAction { path, signals_json });
+                            }
                         }
-                        rec.actions.push(RecordedAction { path, signals_json });
-                    }
-                }
-            }
-        }
+                        acc
+                    })
+            })
+            .unwrap_or_default();
 
         Self {
             path,
@@ -96,10 +120,7 @@ impl ReplayLog {
                 rec.boot_query = query.to_owned();
             }
         }
-        self.append(&LogEntry::Boot {
-            session_id: session_id.to_owned(),
-            query: query.to_owned(),
-        });
+        self.append(&LogEntryRef::Boot { session_id, query });
     }
 
     pub fn record_action(&self, session_id: &str, path: &str, signals_json: &str) {
@@ -107,33 +128,27 @@ impl ReplayLog {
             return;
         }
         if let Ok(mut map) = self.sessions.lock() {
-            let rec = map.entry(session_id.to_owned()).or_default();
-            if rec.actions.len() >= MAX_ACTIONS_PER_SESSION {
-                rec.actions.remove(0);
-            }
-            rec.actions.push(RecordedAction {
-                path: path.to_owned(),
-                signals_json: signals_json.to_owned(),
-            });
+            map.entry(session_id.to_owned())
+                .or_default()
+                .push_action(RecordedAction {
+                    path: path.to_owned(),
+                    signals_json: signals_json.to_owned(),
+                });
         }
-        self.append(&LogEntry::Action {
-            session_id: session_id.to_owned(),
-            path: path.to_owned(),
-            signals_json: signals_json.to_owned(),
+        self.append(&LogEntryRef::Action {
+            session_id,
+            path,
+            signals_json,
         });
     }
 
     pub fn snapshot(&self, session_id: &str) -> Option<RecordedSession> {
         let map = self.sessions.lock().ok()?;
         let rec = map.get(session_id)?;
-        if rec.actions.is_empty() && rec.boot_query.is_empty() {
-            None
-        } else {
-            Some(rec.clone())
-        }
+        (!(rec.actions.is_empty() && rec.boot_query.is_empty())).then(|| rec.clone())
     }
 
-    fn append(&self, entry: &LogEntry) {
+    fn append(&self, entry: &LogEntryRef<'_>) {
         let Ok(line) = serde_json::to_string(entry) else {
             return;
         };
@@ -162,7 +177,11 @@ mod tests {
         {
             let log = ReplayLog::open(&tmp);
             log.record_boot("s_tab1", "view=trades");
-            log.record_action("s_tab1", "/set-filter", r#"{"filterKey":"side","filterVal":"BUY"}"#);
+            log.record_action(
+                "s_tab1",
+                "/set-filter",
+                r#"{"filterKey":"side","filterVal":"BUY"}"#,
+            );
             log.record_action("s_tab1", "/select-row", r#"{"selectedRow":"42"}"#);
         }
 

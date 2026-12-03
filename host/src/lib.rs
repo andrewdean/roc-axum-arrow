@@ -2253,8 +2253,8 @@ async fn run_http_action_with_boot(
                 let sid_owned = session_id.as_str().to_owned();
                 let replay_count = rec.actions.len();
                 let can_live_owned = can_live_tape_str.to_owned();
-                let out =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<ffi::TeaStepOutput> {
+                let out = tokio::task::spawn_blocking(
+                    move || -> Result<ffi::TeaStepOutput, ffi::FfiWireError> {
                         let flags = serde_json::json!({
                             "session_id": sid_owned,
                             "query": rec.boot_query,

@@ -1,57 +1,58 @@
-//! Type-tagged binary wire codec matching `platform/Wire.roc` (inspired by Joy).
+//! Type-tagged binary wire codec matching `platform/Wire.roc`.
 //! Every value carries a 1-byte type tag so any Rust <-> Roc FFI schema drift
 //! returns a pinpoint error (`WireError::Mismatch`) rather than silent corruption.
 
-use std::fmt;
+use thiserror::Error;
 
-const TAG_U8: u8 = 1;
-const TAG_U32: u8 = 3;
-const TAG_U64: u8 = 4;
-const TAG_BOOL: u8 = 7;
-const TAG_BYTES: u8 = 8;
-const TAG_STR: u8 = 9;
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum WireTag {
+    U8 = 1,
+    U32 = 3,
+    U64 = 4,
+    Bool = 7,
+    Bytes = 8,
+    Str = 9,
+}
 
-fn tag_name(t: u8) -> &'static str {
-    match t {
-        TAG_U8 => "u8",
-        TAG_U32 => "u32",
-        TAG_U64 => "u64",
-        TAG_BOOL => "bool",
-        TAG_BYTES => "bytes",
-        TAG_STR => "str",
-        _ => "unknown",
+impl WireTag {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Bool => "bool",
+            Self::Bytes => "bytes",
+            Self::Str => "str",
+        }
+    }
+
+    const fn name_from_byte(raw: u8) -> &'static str {
+        match raw {
+            1 => Self::U8.name(),
+            3 => Self::U32.name(),
+            4 => Self::U64.name(),
+            7 => Self::Bool.name(),
+            8 => Self::Bytes.name(),
+            9 => Self::Str.name(),
+            _ => "unknown",
+        }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum WireError {
+    #[error("wire payload ended unexpectedly")]
     Ended,
+    #[error("wire type mismatch at value #{value}: expected {wanted}, found {found}")]
     Mismatch {
         value: usize,
         wanted: &'static str,
         found: &'static str,
     },
+    #[error("wire string contained invalid UTF-8")]
     InvalidUtf8,
 }
-
-impl fmt::Display for WireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            WireError::Ended => write!(f, "wire payload ended unexpectedly"),
-            WireError::Mismatch {
-                value,
-                wanted,
-                found,
-            } => write!(
-                f,
-                "wire type mismatch at value #{value}: expected {wanted}, found {found}"
-            ),
-            WireError::InvalidUtf8 => write!(f, "wire string contained invalid UTF-8"),
-        }
-    }
-}
-
-impl std::error::Error for WireError {}
 
 pub struct WireWriter {
     buf: Vec<u8>,
@@ -65,28 +66,28 @@ impl WireWriter {
     }
 
     pub fn u8(&mut self, v: u8) -> &mut Self {
-        self.buf.push(TAG_U8);
+        self.buf.push(WireTag::U8 as u8);
         self.buf.push(v);
         self
     }
 
     #[allow(dead_code)]
     pub fn bool(&mut self, v: bool) -> &mut Self {
-        self.buf.push(TAG_BOOL);
+        self.buf.push(WireTag::Bool as u8);
         self.buf.push(u8::from(v));
         self
     }
 
     #[allow(dead_code)]
     pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.buf.push(TAG_U32);
+        self.buf.push(WireTag::U32 as u8);
         self.buf.extend_from_slice(&v.to_le_bytes());
         self
     }
 
     #[allow(dead_code)]
     pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.buf.push(TAG_U64);
+        self.buf.push(WireTag::U64 as u8);
         self.buf.extend_from_slice(&v.to_le_bytes());
         self
     }
@@ -94,7 +95,7 @@ impl WireWriter {
     #[allow(dead_code)]
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         let len: u32 = b.len().try_into().expect("wire bytes exceed u32::MAX");
-        self.buf.push(TAG_BYTES);
+        self.buf.push(WireTag::Bytes as u8);
         self.buf.extend_from_slice(&len.to_le_bytes());
         self.buf.extend_from_slice(b);
         self
@@ -103,7 +104,7 @@ impl WireWriter {
     pub fn str(&mut self, s: &str) -> &mut Self {
         let b = s.as_bytes();
         let len: u32 = b.len().try_into().expect("wire str exceeds u32::MAX");
-        self.buf.push(TAG_STR);
+        self.buf.push(WireTag::Str as u8);
         self.buf.extend_from_slice(&len.to_le_bytes());
         self.buf.extend_from_slice(b);
         self
@@ -114,83 +115,82 @@ impl WireWriter {
     }
 }
 
+/// Zero-copy slice-splitting reader over a tagged binary wire payload.
 pub struct WireReader<'a> {
-    buf: &'a [u8],
-    at: usize,
+    rest: &'a [u8],
     read: usize,
 }
 
 impl<'a> WireReader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
-        Self {
-            buf,
-            at: 0,
-            read: 0,
-        }
+        Self { rest: buf, read: 0 }
     }
 
-    fn expect_tag(&mut self, wanted: u8) -> Result<(), WireError> {
-        let found = *self.buf.get(self.at).ok_or(WireError::Ended)?;
-        self.at += 1;
+    fn take_byte(&mut self) -> Result<u8, WireError> {
+        let (&first, tail) = self.rest.split_first().ok_or(WireError::Ended)?;
+        self.rest = tail;
+        Ok(first)
+    }
+
+    fn take_chunk<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let (&chunk, tail) = self.rest.split_first_chunk::<N>().ok_or(WireError::Ended)?;
+        self.rest = tail;
+        Ok(chunk)
+    }
+
+    fn take_slice(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        let (head, tail) = self.rest.split_at_checked(n).ok_or(WireError::Ended)?;
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn expect_tag(&mut self, wanted: WireTag) -> Result<(), WireError> {
+        let found = self.take_byte()?;
         self.read += 1;
-        if found == wanted {
+        if found == wanted as u8 {
             Ok(())
         } else {
             Err(WireError::Mismatch {
                 value: self.read,
-                wanted: tag_name(wanted),
-                found: tag_name(found),
+                wanted: wanted.name(),
+                found: WireTag::name_from_byte(found),
             })
         }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        let end = self.at.checked_add(n).ok_or(WireError::Ended)?;
-        if end > self.buf.len() {
-            return Err(WireError::Ended);
-        }
-        let slice = &self.buf[self.at..end];
-        self.at = end;
-        Ok(slice)
-    }
-
     pub fn u8(&mut self) -> Result<u8, WireError> {
-        self.expect_tag(TAG_U8)?;
-        Ok(self.take(1)?[0])
+        self.expect_tag(WireTag::U8)?;
+        self.take_byte()
     }
 
     #[allow(dead_code)]
     pub fn bool(&mut self) -> Result<bool, WireError> {
-        self.expect_tag(TAG_BOOL)?;
-        Ok(self.take(1)?[0] != 0)
+        self.expect_tag(WireTag::Bool)?;
+        Ok(self.take_byte()? != 0)
     }
 
     pub fn u32(&mut self) -> Result<u32, WireError> {
-        self.expect_tag(TAG_U32)?;
-        let bytes: [u8; 4] = self.take(4)?.try_into().unwrap();
-        Ok(u32::from_le_bytes(bytes))
+        self.expect_tag(WireTag::U32)?;
+        Ok(u32::from_le_bytes(self.take_chunk::<4>()?))
     }
 
     #[allow(dead_code)]
     pub fn u64(&mut self) -> Result<u64, WireError> {
-        self.expect_tag(TAG_U64)?;
-        let bytes: [u8; 8] = self.take(8)?.try_into().unwrap();
-        Ok(u64::from_le_bytes(bytes))
+        self.expect_tag(WireTag::U64)?;
+        Ok(u64::from_le_bytes(self.take_chunk::<8>()?))
     }
 
     #[allow(dead_code)]
     pub fn bytes(&mut self) -> Result<&'a [u8], WireError> {
-        self.expect_tag(TAG_BYTES)?;
-        let len_bytes: [u8; 4] = self.take(4)?.try_into().unwrap();
-        let len = u32::from_le_bytes(len_bytes) as usize;
-        self.take(len)
+        self.expect_tag(WireTag::Bytes)?;
+        let len = u32::from_le_bytes(self.take_chunk::<4>()?) as usize;
+        self.take_slice(len)
     }
 
     pub fn str(&mut self) -> Result<String, WireError> {
-        self.expect_tag(TAG_STR)?;
-        let len_bytes: [u8; 4] = self.take(4)?.try_into().unwrap();
-        let len = u32::from_le_bytes(len_bytes) as usize;
-        let bytes = self.take(len)?;
+        self.expect_tag(WireTag::Str)?;
+        let len = u32::from_le_bytes(self.take_chunk::<4>()?) as usize;
+        let bytes = self.take_slice(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| WireError::InvalidUtf8)
@@ -204,13 +204,20 @@ mod tests {
     #[test]
     fn wire_roundtrip_and_mismatch_diagnostics() {
         let mut w = WireWriter::new();
-        w.u8(2).u32(987_654).bool(true).str("<div id=\"x\">ok</div>");
+        w.u8(2)
+            .u32(987_654)
+            .u64(123_456_789_012)
+            .bool(true)
+            .bytes(&[0xDE, 0xAD])
+            .str("<div id=\"x\">ok</div>");
         let bytes = w.finish();
 
         let mut r = WireReader::new(&bytes);
         assert_eq!(r.u8().unwrap(), 2);
         assert_eq!(r.u32().unwrap(), 987_654);
+        assert_eq!(r.u64().unwrap(), 123_456_789_012);
         assert!(r.bool().unwrap());
+        assert_eq!(r.bytes().unwrap(), &[0xDE, 0xAD]);
         assert_eq!(r.str().unwrap(), "<div id=\"x\">ok</div>");
         assert_eq!(r.u8(), Err(WireError::Ended));
 

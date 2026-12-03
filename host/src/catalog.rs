@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arrow_array::{
     Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
     Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
@@ -12,19 +12,20 @@ use parquet::{
     basic::Compression,
     file::properties::WriterProperties,
 };
-use query_core::{
-    DatasetSource, GroupRow, Predicate, PredicateOp, QuerySpec, cap_top_groups,
-};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use query_core::{DatasetSource, GroupRow, Predicate, PredicateOp, QuerySpec, cap_top_groups};
+use rayon::prelude::*;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,71 @@ const MAX_BUCKET_CARDINALITY: usize = 4_096;
 const QUERY_CACHE_MAX_ENTRIES: usize = 32;
 const QUERY_CACHE_TTL_SECS: u64 = 60;
 const MAX_EXPORT_ROWS: usize = 500_000;
+
+// ---------------------------------------------------------------------------
+// Zero-Cost Domain Newtypes: RowLoc & OrderKey
+// ---------------------------------------------------------------------------
+
+/// Compact packed `(batch_idx << 32) | row_idx` pointer into a cached `Vec<RecordBatch>`.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+struct RowLoc(u64);
+
+impl RowLoc {
+    #[inline(always)]
+    const fn pack(batch_idx: usize, row_idx: usize) -> Self {
+        Self(((batch_idx as u64) << 32) | (row_idx as u64))
+    }
+
+    #[inline(always)]
+    const fn batch_idx(self) -> usize {
+        (self.0 >> 32) as usize
+    }
+
+    #[inline(always)]
+    const fn row_idx_u32(self) -> u32 {
+        (self.0 & 0xFFFF_FFFF) as u32
+    }
+
+    #[inline(always)]
+    const fn unpack(self) -> (usize, usize) {
+        (self.batch_idx(), (self.0 & 0xFFFF_FFFF) as usize)
+    }
+}
+
+/// Order-preserving unsigned 64-bit sort key for fixed-width Arrow scalar types.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+struct OrderKey(u64);
+
+impl OrderKey {
+    const MAX: Self = Self(u64::MAX);
+
+    #[inline(always)]
+    const fn from_signed(v: i64) -> Self {
+        Self((v as u64) ^ (1u64 << 63))
+    }
+
+    #[inline(always)]
+    const fn from_unsigned(v: u64) -> Self {
+        Self(v)
+    }
+
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        // Normalize -0.0 to +0.0 and flip IEEE-754 bits so unsigned ordering matches float ordering.
+        let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+        let mask = if (bits >> 63) != 0 { !0u64 } else { 1u64 << 63 };
+        Self(bits ^ mask)
+    }
+
+    #[inline(always)]
+    const fn invert(self) -> Self {
+        Self(!self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog & Cached Table Structures
+// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct CachedQueryEntry {
@@ -44,18 +110,18 @@ struct CachedQueryEntry {
 struct CachedTable {
     schema: Arc<Schema>,
     batches: Arc<Vec<RecordBatch>>,
-    /// Starting global row index for each batch (len == batches.len() + 1; last == total_rows).
+    /// Starting global row index for each batch (`len == batches.len() + 1`; last == `total_rows`).
     batch_offsets: Arc<Vec<usize>>,
     total_rows: usize,
     /// Columns verified as monotonically non-decreasing (non-null) across the entire table.
     sorted_asc_cols: Arc<Vec<bool>>,
 }
 
-/// Schema-agnostic CSV -> Apache Arrow table catalog.
-/// Lazily infers Arrow schemas from any `.csv` in `data_dir`, caches chunked 65,536-row
-/// `RecordBatch`es (deduplicating concurrent cold loads per file), and provides both:
+/// Schema-agnostic CSV / Parquet -> Apache Arrow table catalog.
+/// Lazily infers Arrow schemas from any `.csv` / `.parquet` in `data_dir`, caches chunked
+/// 65,536-row `RecordBatch`es (deduplicating concurrent cold loads per file), and provides:
 /// - `open_stream`: lazy streaming Arrow IPC chunks (`mode=stream`)
-/// - `open_paged`: parallel key-packed Top-K / sorted random-access viewport paging (`mode=paged`)
+/// - `open_paged`: Rayon-parallel key-packed Top-K / sorted random-access paging (`mode=paged`)
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiscoveredDataset {
     pub dataset: String,
@@ -80,14 +146,44 @@ pub struct DataCatalog {
 enum CompiledPredicate {
     IsNull(usize),
     IsNotNull(usize),
-    StrEq { col: usize, needle_lower: String, raw: String },
-    StrNe { col: usize, needle_lower: String, raw: String },
-    StrIn { col: usize, values_lower: Vec<String> },
-    IntCmp { col: usize, op: CmpOp, target: i64 },
-    FloatCmp { col: usize, op: CmpOp, target: f64 },
-    BoolEq { col: usize, expected: bool },
-    DateCmp { col: usize, op: CmpOp, target: i32 },
-    Generic { col: usize, op: PredicateOp, val: String },
+    StrEq {
+        col: usize,
+        needle_lower: String,
+        raw: String,
+    },
+    StrNe {
+        col: usize,
+        needle_lower: String,
+        raw: String,
+    },
+    StrIn {
+        col: usize,
+        values_lower: Vec<String>,
+    },
+    IntCmp {
+        col: usize,
+        op: CmpOp,
+        target: i64,
+    },
+    FloatCmp {
+        col: usize,
+        op: CmpOp,
+        target: f64,
+    },
+    BoolEq {
+        col: usize,
+        expected: bool,
+    },
+    DateCmp {
+        col: usize,
+        op: CmpOp,
+        target: i32,
+    },
+    Generic {
+        col: usize,
+        op: PredicateOp,
+        val: String,
+    },
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -98,6 +194,20 @@ enum CmpOp {
     Lte,
     Gt,
     Gte,
+}
+
+impl CmpOp {
+    #[inline(always)]
+    fn eval_ord(self, ord: Ordering) -> bool {
+        match self {
+            Self::Eq => ord == Ordering::Equal,
+            Self::Ne => ord != Ordering::Equal,
+            Self::Lt => ord == Ordering::Less,
+            Self::Lte => ord != Ordering::Greater,
+            Self::Gt => ord == Ordering::Greater,
+            Self::Gte => ord != Ordering::Less,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,25 +306,25 @@ impl<'a> TypedCol<'a> {
         }
     }
 
-    /// Maps fixed-width scalar values to an order-preserving `u64` key (None if null).
+    /// Maps fixed-width scalar values to an order-preserving [`OrderKey`] (`None` if null).
     #[inline(always)]
-    fn scalar_sort_key(&self, row: usize) -> Option<u64> {
+    fn scalar_sort_key(&self, row: usize) -> Option<OrderKey> {
         if self.is_null(row) {
             return None;
         }
         Some(match self {
-            Self::Int8(a) => ((a.value(row) as i64) as u64) ^ (1u64 << 63),
-            Self::Int16(a) => ((a.value(row) as i64) as u64) ^ (1u64 << 63),
-            Self::Int32(a) => ((a.value(row) as i64) as u64) ^ (1u64 << 63),
-            Self::Int64(a) => (a.value(row) as u64) ^ (1u64 << 63),
-            Self::UInt8(a) => a.value(row) as u64,
-            Self::UInt16(a) => a.value(row) as u64,
-            Self::UInt32(a) => a.value(row) as u64,
-            Self::UInt64(a) => a.value(row),
-            Self::Float32(a) => f64_order_key(a.value(row) as f64),
-            Self::Float64(a) => f64_order_key(a.value(row)),
-            Self::Bool(a) => a.value(row) as u64,
-            Self::Date32(a) => ((a.value(row) as i64) as u64) ^ (1u64 << 63),
+            Self::Int8(a) => OrderKey::from_signed(a.value(row) as i64),
+            Self::Int16(a) => OrderKey::from_signed(a.value(row) as i64),
+            Self::Int32(a) => OrderKey::from_signed(a.value(row) as i64),
+            Self::Int64(a) => OrderKey::from_signed(a.value(row)),
+            Self::UInt8(a) => OrderKey::from_unsigned(a.value(row) as u64),
+            Self::UInt16(a) => OrderKey::from_unsigned(a.value(row) as u64),
+            Self::UInt32(a) => OrderKey::from_unsigned(a.value(row) as u64),
+            Self::UInt64(a) => OrderKey::from_unsigned(a.value(row)),
+            Self::Float32(a) => OrderKey::from_f64(a.value(row) as f64),
+            Self::Float64(a) => OrderKey::from_f64(a.value(row)),
+            Self::Bool(a) => OrderKey::from_unsigned(a.value(row) as u64),
+            Self::Date32(a) => OrderKey::from_signed(a.value(row) as i64),
             Self::Utf8(_) | Self::LargeUtf8(_) | Self::Other => return None,
         })
     }
@@ -230,14 +340,6 @@ impl<'a> TypedCol<'a> {
             _ => None,
         }
     }
-}
-
-#[inline(always)]
-fn f64_order_key(v: f64) -> u64 {
-    // Normalize -0.0 to +0.0 and flip IEEE-754 bits so unsigned ordering matches float ordering.
-    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
-    let mask = if (bits >> 63) != 0 { !0u64 } else { 1u64 << 63 };
-    bits ^ mask
 }
 
 #[inline(always)]
@@ -259,19 +361,65 @@ fn is_scalar_sortable(dt: &DataType) -> bool {
     )
 }
 
+/// Maps a global row index into `(batch_idx, row_offset)` via binary search over `batch_offsets`.
 #[inline(always)]
-fn pack_loc(batch_idx: usize, row_idx: usize) -> u64 {
-    ((batch_idx as u64) << 32) | (row_idx as u64)
+fn locate_global_row(batch_offsets: &[usize], global_idx: usize) -> (usize, usize) {
+    let b_idx = match batch_offsets.binary_search(&global_idx) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    (b_idx, global_idx - batch_offsets[b_idx])
 }
 
-#[inline(always)]
-fn unpack_loc(loc: u64) -> (usize, usize) {
-    ((loc >> 32) as usize, (loc & 0xFFFF_FFFF) as usize)
+/// Pure `try_fold` collector computing `(non_empty_batches, cumulative_offsets, total_rows)`.
+fn collect_batches_with_offsets<E>(
+    iter: impl IntoIterator<Item = std::result::Result<RecordBatch, E>>,
+) -> std::result::Result<(Vec<RecordBatch>, Vec<usize>, usize), E> {
+    let (batches, mut offsets, total) = iter.into_iter().try_fold(
+        (Vec::new(), Vec::new(), 0usize),
+        |(mut bs, mut offs, mut tot), res| {
+            let b = res?;
+            if b.num_rows() > 0 {
+                offs.push(tot);
+                tot += b.num_rows();
+                bs.push(b);
+            }
+            Ok((bs, offs, tot))
+        },
+    )?;
+    offsets.push(total);
+    Ok((batches, offsets, total))
 }
+
+/// Lazily slices an iterator of `RecordBatch`es so total yielded rows never exceed `max_rows`.
+fn capped_batches(
+    batches: &[RecordBatch],
+    max_rows: usize,
+) -> impl Iterator<Item = RecordBatch> + '_ {
+    batches.iter().scan(max_rows, |remaining, batch| {
+        if *remaining == 0 {
+            return None;
+        }
+        let take = (*remaining).min(batch.num_rows());
+        *remaining -= take;
+        if take == 0 {
+            Some(None)
+        } else if take < batch.num_rows() {
+            Some(Some(batch.slice(0, take)))
+        } else {
+            Some(Some(batch.clone()))
+        }
+    })
+    .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Random-Access PagedQuery & Lazy QueryStream
+// ---------------------------------------------------------------------------
 
 /// Random-access viewport query result held per active paged WebSocket connection.
-/// Computes filtering/sorting once (using parallel key-packed Top-K or O(1) sorted fast paths),
-/// then serves any `[start, end)` page in sub-millisecond time.
+/// Computes filtering/sorting once (using Rayon-parallel key-packed Top-K or O(1) sorted fast
+/// paths), then serves any `[start, end)` page in sub-millisecond time.
 pub struct PagedQuery {
     schema: Arc<Schema>,
     total_rows: usize,
@@ -286,10 +434,10 @@ enum PagedSource {
         source_total_rows: usize,
         reverse: bool,
     },
-    /// Compact packed `(batch_idx << 32 | row_idx)` indices (8 bytes/row).
+    /// Compact packed [`RowLoc`] indices (8 bytes/row).
     Indexed {
         batches: Arc<Vec<RecordBatch>>,
-        locs: Vec<u64>,
+        locs: Vec<RowLoc>,
     },
 }
 
@@ -318,27 +466,19 @@ impl PagedQuery {
                 reverse,
             } => {
                 if !*reverse {
-                    // Find starting batch via binary search on batch_offsets.
-                    let mut b_idx = match batch_offsets.binary_search(&start) {
-                        Ok(i) => i,
-                        Err(i) => i - 1,
-                    };
-                    let offset_in_first = start - batch_offsets[b_idx];
+                    let (mut b_idx, offset_in_first) = locate_global_row(batch_offsets, start);
                     let first_avail = batches[b_idx].num_rows() - offset_in_first;
                     if len <= first_avail {
                         // Single-batch O(1) zero-copy slice!
                         return Ok(Some(batches[b_idx].slice(offset_in_first, len)));
                     }
-                    // Spans 2+ batches: gather exact `(batch_idx, row_idx)` tuples.
                     let mut pairs = Vec::with_capacity(len);
                     let mut rem = len;
                     let mut row_off = offset_in_first;
                     while rem > 0 && b_idx < batches.len() {
                         let avail = batches[b_idx].num_rows() - row_off;
                         let take_n = rem.min(avail);
-                        for r in row_off..(row_off + take_n) {
-                            pairs.push((b_idx, r));
-                        }
+                        pairs.extend((row_off..(row_off + take_n)).map(|r| (b_idx, r)));
                         rem -= take_n;
                         b_idx += 1;
                         row_off = 0;
@@ -346,17 +486,9 @@ impl PagedQuery {
                     let refs: Vec<&RecordBatch> = batches.iter().collect();
                     Ok(Some(interleave_record_batch(&refs, &pairs)?))
                 } else {
-                    // Reversed O(1) lookup from end of table (e.g., `trade_id DESC`).
-                    let mut pairs = Vec::with_capacity(len);
-                    for pos in start..clamped_end {
-                        let global_idx = source_total_rows - 1 - pos;
-                        let b_idx = match batch_offsets.binary_search(&global_idx) {
-                            Ok(i) => i,
-                            Err(i) => i - 1,
-                        };
-                        let r_idx = global_idx - batch_offsets[b_idx];
-                        pairs.push((b_idx, r_idx));
-                    }
+                    let pairs: Vec<(usize, usize)> = (start..clamped_end)
+                        .map(|pos| locate_global_row(batch_offsets, source_total_rows - 1 - pos))
+                        .collect();
                     Ok(Some(gather_pairs(batches, &pairs)?))
                 }
             }
@@ -368,20 +500,10 @@ impl PagedQuery {
         }
     }
 
-    /// Wraps an already-filtered/sorted sequence of Arrow `RecordBatch`es (e.g. from DataFusion
-    /// or an external Arrow Flight `do_get` stream) as a random-access `PagedQuery`.
+    /// Wraps an already-filtered/sorted sequence of Arrow `RecordBatch`es as a `PagedQuery`.
     pub fn from_batches(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> Self {
-        let mut batch_offsets = Vec::with_capacity(batches.len() + 1);
-        let mut total_rows = 0usize;
-        let non_empty: Vec<RecordBatch> = batches
-            .into_iter()
-            .filter(|b| b.num_rows() > 0)
-            .inspect(|b| {
-                batch_offsets.push(total_rows);
-                total_rows += b.num_rows();
-            })
-            .collect();
-        batch_offsets.push(total_rows);
+        let Ok((non_empty, batch_offsets, total_rows)) =
+            collect_batches_with_offsets::<std::convert::Infallible>(batches.into_iter().map(Ok));
 
         Self {
             schema,
@@ -397,23 +519,28 @@ impl PagedQuery {
 }
 
 fn gather_pairs(batches: &[RecordBatch], pairs: &[(usize, usize)]) -> Result<RecordBatch> {
-    let first_b = pairs[0].0;
+    let Some(&(first_b, _)) = pairs.first() else {
+        bail!("gather_pairs called with empty pairs slice");
+    };
     if pairs.iter().all(|&(b, _)| b == first_b) {
-        let row_ids: Vec<u32> = pairs.iter().map(|&(_, r)| r as u32).collect();
-        Ok(take_record_batch(&batches[first_b], &UInt32Array::from(row_ids))?)
+        let row_ids = UInt32Array::from_iter_values(pairs.iter().map(|&(_, r)| r as u32));
+        Ok(take_record_batch(&batches[first_b], &row_ids)?)
     } else {
         let refs: Vec<&RecordBatch> = batches.iter().collect();
         Ok(interleave_record_batch(&refs, pairs)?)
     }
 }
 
-fn gather_packed(batches: &[RecordBatch], locs: &[u64]) -> Result<RecordBatch> {
-    let first_b = (locs[0] >> 32) as usize;
-    if locs.iter().all(|&l| (l >> 32) as usize == first_b) {
-        let row_ids: Vec<u32> = locs.iter().map(|&l| (l & 0xFFFF_FFFF) as u32).collect();
-        Ok(take_record_batch(&batches[first_b], &UInt32Array::from(row_ids))?)
+fn gather_packed(batches: &[RecordBatch], locs: &[RowLoc]) -> Result<RecordBatch> {
+    let Some(&first) = locs.first() else {
+        bail!("gather_packed called with empty locs slice");
+    };
+    let first_b = first.batch_idx();
+    if locs.iter().all(|loc| loc.batch_idx() == first_b) {
+        let row_ids = UInt32Array::from_iter_values(locs.iter().map(|loc| loc.row_idx_u32()));
+        Ok(take_record_batch(&batches[first_b], &row_ids)?)
     } else {
-        let pairs: Vec<(usize, usize)> = locs.iter().map(|&l| unpack_loc(l)).collect();
+        let pairs: Vec<(usize, usize)> = locs.iter().map(|loc| loc.unpack()).collect();
         let refs: Vec<&RecordBatch> = batches.iter().collect();
         Ok(interleave_record_batch(&refs, &pairs)?)
     }
@@ -455,16 +582,13 @@ impl QueryStream {
     }
 
     pub fn next_chunk(&mut self) -> Result<Option<RecordBatch>> {
-        if let Some(lim) = self.limit
-            && self.emitted >= lim
-        {
+        if self.limit.is_some_and(|lim| self.emitted >= lim) {
             return Ok(None);
         }
 
-        let max_rows = match self.limit {
-            Some(lim) => self.chunk_size.min(lim - self.emitted),
-            None => self.chunk_size,
-        };
+        let max_rows = self
+            .limit
+            .map_or(self.chunk_size, |lim| self.chunk_size.min(lim - self.emitted));
         if max_rows == 0 {
             return Ok(None);
         }
@@ -515,8 +639,7 @@ impl QueryStream {
 
                 let cur_idx = *batch_idx;
                 *batch_idx += 1;
-                let batch = &batches[cur_idx];
-                let matched = filter_batch_indices(batch, predicates, grid_filters);
+                let matched = filter_batch_indices(&batches[cur_idx], predicates, grid_filters);
                 if !matched.is_empty() {
                     *pending_batch_idx = cur_idx;
                     *pending_rows = matched;
@@ -537,6 +660,10 @@ impl QueryStream {
         Ok(next)
     }
 }
+
+// ---------------------------------------------------------------------------
+// DataCatalog Implementation
+// ---------------------------------------------------------------------------
 
 impl DataCatalog {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -559,71 +686,60 @@ impl DataCatalog {
     /// Scans `data_dir` for safe `.parquet` / `.csv` datasets, preferring `<stem>.parquet`
     /// when both exist alongside one another, and maps canonical SQL aliases.
     pub fn list_datasets(&self) -> Result<Vec<DiscoveredDataset>> {
-        let mut by_stem: std::collections::BTreeMap<String, (Option<u64>, Option<u64>)> =
-            std::collections::BTreeMap::new();
-        for entry in std::fs::read_dir(&self.data_dir)
-            .with_context(|| format!("failed to read data_dir {}", self.data_dir.display()))?
-        {
-            let Ok(entry) = entry else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if validate_source_name(&fname).is_err() {
-                continue;
-            }
-            if let Some(stem) = fname.strip_suffix(".parquet") {
-                by_stem.entry(stem.to_owned()).or_default().0 = Some(meta.len());
-            } else if let Some(stem) = fname.strip_suffix(".csv") {
-                by_stem.entry(stem.to_owned()).or_default().1 = Some(meta.len());
-            }
-        }
+        let dir = std::fs::read_dir(&self.data_dir)
+            .with_context(|| format!("failed to read data_dir {}", self.data_dir.display()))?;
 
-        let mut out = Vec::with_capacity(by_stem.len());
-        for (stem, (pq_sz, csv_sz)) in by_stem {
-            let (dataset, format, size_bytes) = match (pq_sz, csv_sz) {
-                (Some(sz), Some(_)) => (format!("{stem}.csv"), "parquet", sz),
-                (Some(sz), None) => (format!("{stem}.parquet"), "parquet", sz),
-                (None, Some(sz)) => (format!("{stem}.csv"), "csv", sz),
-                (None, None) => continue,
-            };
-            let alias = match dataset.as_str() {
-                "equity-000.csv" => "equities".to_owned(),
-                "account-000.csv" => "accounts".to_owned(),
-                "trades-10m.csv" | "trades-10m.parquet" => "trades".to_owned(),
-                "venues-000.csv" => "venues".to_owned(),
-                _ => stem
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect(),
-            };
-            out.push(DiscoveredDataset {
-                dataset,
-                alias,
-                format: format.to_owned(),
-                size_bytes,
-            });
-        }
-        Ok(out)
+        let by_stem = dir
+            .flatten()
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let fname = entry.file_name().to_str()?.to_owned();
+                DatasetSource::parse(&fname).ok()?;
+                Some((fname, meta.len()))
+            })
+            .fold(
+                BTreeMap::<String, (Option<u64>, Option<u64>)>::new(),
+                |mut acc, (fname, size)| {
+                    if let Some(stem) = fname.strip_suffix(".parquet") {
+                        acc.entry(stem.to_owned()).or_default().0 = Some(size);
+                    } else if let Some(stem) = fname.strip_suffix(".csv") {
+                        acc.entry(stem.to_owned()).or_default().1 = Some(size);
+                    }
+                    acc
+                },
+            );
+
+        let discovered = by_stem
+            .into_iter()
+            .filter_map(|(stem, (pq_sz, csv_sz))| {
+                let (dataset, format, size_bytes) = match (pq_sz, csv_sz) {
+                    (Some(sz), Some(_)) => (format!("{stem}.csv"), "parquet", sz),
+                    (Some(sz), None) => (format!("{stem}.parquet"), "parquet", sz),
+                    (None, Some(sz)) => (format!("{stem}.csv"), "csv", sz),
+                    (None, None) => return None,
+                };
+                let alias = canonical_alias(&dataset, &stem);
+                Some(DiscoveredDataset {
+                    dataset,
+                    alias,
+                    format: format.to_owned(),
+                    size_bytes,
+                })
+            })
+            .collect();
+        Ok(discovered)
     }
 
     /// Returns `(sql_alias, dataset_source)` pairs for every safe `.parquet` / `.csv` file in
     /// `data_dir` so DataFusion SQL Workbench & Arrow Flight dynamically discover dropped files.
     pub fn sql_logical_tables(&self) -> Vec<(String, String)> {
         match self.list_datasets() {
-            Ok(list) if !list.is_empty() => list
-                .into_iter()
-                .map(|d| (d.alias, d.dataset))
-                .collect(),
+            Ok(list) if !list.is_empty() => {
+                list.into_iter().map(|d| (d.alias, d.dataset)).collect()
+            }
             _ => crate::authz::SQL_LOGICAL_TABLES
                 .iter()
                 .map(|&(a, s)| (a.to_owned(), s.to_owned()))
@@ -647,18 +763,14 @@ impl DataCatalog {
     /// Resolves a `.parquet` file directly, or a companion `<stem>.parquet` next to `<stem>.csv`
     /// when present in `data_dir`.
     pub fn resolve_parquet_path(&self, source: &str) -> Result<Option<PathBuf>> {
-        validate_source_name(source)?;
-        let direct = self.data_dir.join(source);
+        DatasetSource::parse(source)?;
         if source.ends_with(".parquet") {
-            return Ok(Some(direct));
+            return Ok(Some(self.data_dir.join(source)));
         }
-        if let Some(stem) = source.strip_suffix(".csv") {
-            let companion = self.data_dir.join(format!("{stem}.parquet"));
-            if companion.is_file() {
-                return Ok(Some(companion));
-            }
-        }
-        Ok(None)
+        Ok(source
+            .strip_suffix(".csv")
+            .map(|stem| self.data_dir.join(format!("{stem}.parquet")))
+            .filter(|p| p.is_file()))
     }
 
     /// Returns cached Arrow `(Schema, Vec<RecordBatch>)` for zero-copy DataFusion `MemTable` registration.
@@ -667,30 +779,21 @@ impl DataCatalog {
         Ok((table.schema, (*table.batches).clone()))
     }
 
-    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` (e.g. from DataFusion joins or Arrow Flight)
-    /// as CSV bytes (capped at `MAX_EXPORT_ROWS`).
+    /// Exports any Arrow `RecordBatch`es as CSV bytes (capped at `MAX_EXPORT_ROWS`).
     pub fn export_batches_to_csv(batches: &[RecordBatch]) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         {
             let mut writer = arrow_csv::WriterBuilder::new()
                 .with_header(true)
                 .build(&mut buf);
-            let mut written = 0usize;
-            for b in batches {
-                if written >= MAX_EXPORT_ROWS {
-                    break;
-                }
-                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
-                if take > 0 {
-                    writer.write(&b.slice(0, take))?;
-                    written += take;
-                }
+            for batch in capped_batches(batches, MAX_EXPORT_ROWS) {
+                writer.write(&batch)?;
             }
         }
         Ok(buf)
     }
 
-    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` as Zstd-compressed Apache Parquet bytes.
+    /// Exports any Arrow `RecordBatch`es as Zstd-compressed Apache Parquet bytes.
     pub fn export_batches_to_parquet(
         schema: Arc<Schema>,
         batches: &[RecordBatch],
@@ -701,24 +804,15 @@ impl DataCatalog {
         let mut buf = Vec::new();
         {
             let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))?;
-            let mut written = 0usize;
-            for b in batches {
-                if written >= MAX_EXPORT_ROWS {
-                    break;
-                }
-                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
-                if take > 0 {
-                    writer.write(&b.slice(0, take))?;
-                    written += take;
-                }
+            for batch in capped_batches(batches, MAX_EXPORT_ROWS) {
+                writer.write(&batch)?;
             }
             writer.close()?;
         }
         Ok(buf)
     }
 
-    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` as a zero-copy Apache Arrow IPC Stream
-    /// (`application/vnd.apache.arrow.stream`, readable directly by PyArrow, Polars, DuckDB, and Arrow JS).
+    /// Exports any Arrow `RecordBatch`es as a zero-copy Apache Arrow IPC Stream.
     pub fn export_batches_to_arrow_ipc(
         schema: Arc<Schema>,
         batches: &[RecordBatch],
@@ -726,67 +820,25 @@ impl DataCatalog {
         let mut buf = Vec::new();
         {
             let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &schema)?;
-            let mut written = 0usize;
-            for b in batches {
-                if written >= MAX_EXPORT_ROWS {
-                    break;
-                }
-                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
-                if take > 0 {
-                    writer.write(&b.slice(0, take))?;
-                    written += take;
-                }
+            for batch in capped_batches(batches, MAX_EXPORT_ROWS) {
+                writer.write(&batch)?;
             }
             writer.finish()?;
         }
         Ok(buf)
     }
 
-    /// Exports the exact authorized filtered/sorted slice as CSV bytes (capped at `MAX_EXPORT_ROWS`).
-    #[allow(dead_code)]
-    pub fn export_filtered_csv(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
-        let paged = self.open_paged_cached(source, filter_json)?;
-        let mut buf = Vec::new();
-        {
-            let mut writer = arrow_csv::WriterBuilder::new()
-                .with_header(true)
-                .build(&mut buf);
-            let total = paged.total_rows().min(MAX_EXPORT_ROWS);
-            let mut offset = 0usize;
-            while offset < total {
-                let end = (offset + 16_384).min(total);
-                if let Some(batch) = paged.slice_page(offset, end)? {
-                    writer.write(&batch)?;
-                }
-                offset = end;
-            }
-        }
-        Ok(buf)
-    }
-
-    /// Exports the exact authorized filtered/sorted slice as Zstd-compressed Apache Parquet bytes.
-    #[allow(dead_code)]
+    /// Exports the exact authorized filtered/sorted slice as Zstd-compressed Parquet bytes.
+    #[cfg(test)]
     pub fn export_filtered_parquet(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
         let paged = self.open_paged_cached(source, filter_json)?;
         let schema = paged.schema();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(Default::default()))
-            .build();
-        let mut buf = Vec::new();
-        {
-            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))?;
-            let total = paged.total_rows().min(MAX_EXPORT_ROWS);
-            let mut offset = 0usize;
-            while offset < total {
-                let end = (offset + 65_536).min(total);
-                if let Some(batch) = paged.slice_page(offset, end)? {
-                    writer.write(&batch)?;
-                }
-                offset = end;
-            }
-            writer.close()?;
-        }
-        Ok(buf)
+        let total = paged.total_rows().min(MAX_EXPORT_ROWS);
+        let batches: Vec<RecordBatch> = (0..total)
+            .step_by(65_536)
+            .filter_map(|offset| paged.slice_page(offset, (offset + 65_536).min(total)).transpose())
+            .collect::<Result<_>>()?;
+        Self::export_batches_to_parquet(schema, &batches)
     }
 
     /// Converts Arrow `RecordBatch`es into typed JSON row objects (capped at `max_rows`)
@@ -797,42 +849,26 @@ impl DataCatalog {
         max_rows: usize,
     ) -> Vec<serde_json::Value> {
         let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        let mut rows = Vec::new();
-        for batch in batches {
-            if rows.len() >= max_rows {
-                break;
-            }
-            let cols: Vec<TypedCol<'_>> = (0..batch.num_columns())
-                .map(|c| TypedCol::from_array(batch.column(c).as_ref()))
-                .collect();
-            let take = batch.num_rows().min(max_rows - rows.len());
-            for r in 0..take {
-                let mut obj = serde_json::Map::with_capacity(field_names.len());
-                for (c, &name) in field_names.iter().enumerate() {
-                    let val = match cols[c].cell(r) {
-                        CellValue::Null => serde_json::Value::Null,
-                        CellValue::Int(n) => serde_json::json!(n),
-                        CellValue::Float(f) => {
-                            if f.is_finite() {
-                                serde_json::json!(f)
-                            } else {
-                                serde_json::Value::Null
-                            }
-                        }
-                        CellValue::Bool(b) => serde_json::Value::Bool(b),
-                        CellValue::Date32(d) => serde_json::Value::String(date32_to_iso(d)),
-                        CellValue::Str(s) => serde_json::Value::String(s.to_owned()),
-                    };
-                    obj.insert(name.to_owned(), val);
-                }
-                rows.push(serde_json::Value::Object(obj));
-            }
-        }
-        rows
+        capped_batches(batches, max_rows)
+            .flat_map(|batch| {
+                let cols: Vec<TypedCol<'_>> = (0..batch.num_columns())
+                    .map(|c| TypedCol::from_array(batch.column(c).as_ref()))
+                    .collect();
+                (0..batch.num_rows())
+                    .map(|r| {
+                        let obj: serde_json::Map<String, serde_json::Value> = field_names
+                            .iter()
+                            .enumerate()
+                            .map(|(c, &name)| (name.to_owned(), cell_to_json(cols[c].cell(r))))
+                            .collect();
+                        serde_json::Value::Object(obj)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
-    /// Shared ticket-keyed `PagedQuery` cache (bounded 32 entries, 60s TTL) so multiple
-    /// islands or tabs sharing `(dataset, filter)` reuse one filtered/sorted result.
+    /// Shared ticket-keyed `PagedQuery` cache (bounded 32 entries, 60s TTL).
     pub fn open_paged_cached(&self, source: &str, filter_json: &str) -> Result<Arc<PagedQuery>> {
         let key = (source.to_owned(), filter_json.to_owned());
         let ttl = Duration::from_secs(QUERY_CACHE_TTL_SECS);
@@ -878,7 +914,7 @@ impl DataCatalog {
     }
 
     fn load_table(&self, source: &str) -> Result<CachedTable> {
-        validate_source_name(source)?;
+        DatasetSource::parse(source)?;
 
         if let Ok(guard) = self.cache.read()
             && let Some(hit) = guard.get(source)
@@ -905,20 +941,8 @@ impl DataCatalog {
                 let builder = ParquetRecordBatchReaderBuilder::try_new(pq_file)?
                     .with_batch_size(CSV_READ_BATCH_SIZE);
                 let schema = builder.schema().clone();
-                let pq_reader = builder.build()?;
-
-                let mut batches = Vec::new();
-                let mut batch_offsets = Vec::new();
-                let mut total_rows = 0usize;
-                for batch_res in pq_reader {
-                    let b = batch_res?;
-                    if b.num_rows() > 0 {
-                        batch_offsets.push(total_rows);
-                        total_rows += b.num_rows();
-                        batches.push(b);
-                    }
-                }
-                batch_offsets.push(total_rows);
+                let (batches, batch_offsets, total_rows) =
+                    collect_batches_with_offsets(builder.build()?)?;
                 (schema, batches, batch_offsets, total_rows)
             } else {
                 let full_path = self.data_dir.join(source);
@@ -946,24 +970,11 @@ impl DataCatalog {
                     .with_header(true)
                     .with_batch_size(CSV_READ_BATCH_SIZE)
                     .build(reader)?;
-
-                let mut batches = Vec::new();
-                let mut batch_offsets = Vec::new();
-                let mut total_rows = 0usize;
-
-                for batch_res in csv_reader {
-                    let b = batch_res?;
-                    if b.num_rows() > 0 {
-                        batch_offsets.push(total_rows);
-                        total_rows += b.num_rows();
-                        batches.push(b);
-                    }
-                }
-                batch_offsets.push(total_rows);
+                let (batches, batch_offsets, total_rows) =
+                    collect_batches_with_offsets(csv_reader)?;
                 (schema, batches, batch_offsets, total_rows)
             };
 
-        // Detect monotonically non-decreasing scalar columns once on load (enables O(1) ASC/DESC sort).
         let sorted_asc_cols = detect_sorted_asc_columns(&schema, &batches);
 
         let cached = CachedTable {
@@ -981,27 +992,13 @@ impl DataCatalog {
         Ok(cached)
     }
 
-    /// Prepares a random-access `PagedQuery` using parallel key-packed Top-K / bucket sort /
-    /// O(1) pre-sorted fast paths. Ideal for AG Grid `infinite` viewport paging.
+    /// Prepares a random-access `PagedQuery` using Rayon-parallel key-packed Top-K / bucket sort /
+    /// O(1) pre-sorted fast paths.
     pub fn open_paged(&self, source: &str, filter_json: &str) -> Result<PagedQuery> {
         let table = self.load_table(source)?;
         let spec = QuerySpec::parse_json(filter_json)?;
-
         let limit = spec.limit.map(|l| l.get());
-
-        let compiled_preds: Vec<CompiledPredicate> = spec
-            .predicates
-            .iter()
-            .filter_map(|p| compile_predicate(&table.schema, p))
-            .collect();
-
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
-            .grid_query
-            .as_ref()
-            .into_iter()
-            .flat_map(|gq| gq.filter.iter())
-            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
-            .collect();
+        let (compiled_preds, resolved_grid_filters) = compile_filters(&table.schema, &spec);
 
         let sort_cols: Vec<(usize, bool)> = spec
             .effective_sort()
@@ -1017,38 +1014,26 @@ impl DataCatalog {
 
         let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
 
-        // Fast path 1: Unfiltered & unsorted OR single-column sort on a pre-sorted column!
-        if unfiltered {
-            if sort_cols.is_empty() {
-                let effective_rows = limit.map_or(table.total_rows, |l| l.min(table.total_rows));
-                return Ok(PagedQuery {
-                    schema: table.schema,
-                    total_rows: effective_rows,
-                    source: PagedSource::ZeroCopyRange {
-                        batches: table.batches,
-                        batch_offsets: table.batch_offsets,
-                        source_total_rows: table.total_rows,
-                        reverse: false,
-                    },
-                });
-            }
-            if sort_cols.len() == 1 && table.sorted_asc_cols[sort_cols[0].0] {
-                let desc = sort_cols[0].1;
-                let effective_rows = limit.map_or(table.total_rows, |l| l.min(table.total_rows));
-                return Ok(PagedQuery {
-                    schema: table.schema,
-                    total_rows: effective_rows,
-                    source: PagedSource::ZeroCopyRange {
-                        batches: table.batches,
-                        batch_offsets: table.batch_offsets,
-                        source_total_rows: table.total_rows,
-                        reverse: desc,
-                    },
-                });
-            }
+        // Fast path 1: Unfiltered & unsorted OR single-column sort on a pre-sorted column.
+        if unfiltered
+            && (sort_cols.is_empty()
+                || (sort_cols.len() == 1 && table.sorted_asc_cols[sort_cols[0].0]))
+        {
+            let reverse = sort_cols.first().is_some_and(|&(_, desc)| desc);
+            let effective_rows = limit.map_or(table.total_rows, |l| l.min(table.total_rows));
+            return Ok(PagedQuery {
+                schema: table.schema,
+                total_rows: effective_rows,
+                source: PagedSource::ZeroCopyRange {
+                    batches: table.batches,
+                    batch_offsets: table.batch_offsets,
+                    source_total_rows: table.total_rows,
+                    reverse,
+                },
+            });
         }
 
-        // Fast path 2: Filtered but unsorted (parallel per-batch filter, stops at limit if set).
+        // Fast path 2: Filtered but unsorted (Rayon-parallel per-batch filter).
         if sort_cols.is_empty() {
             let locs = parallel_filter_locs(
                 &table.batches,
@@ -1056,10 +1041,10 @@ impl DataCatalog {
                 &resolved_grid_filters,
                 limit,
             );
-            let total = locs.len();
+            let total_rows = locs.len();
             return Ok(PagedQuery {
                 schema: table.schema,
-                total_rows: total,
+                total_rows,
                 source: PagedSource::Indexed {
                     batches: table.batches,
                     locs,
@@ -1067,51 +1052,51 @@ impl DataCatalog {
             });
         }
 
-        // Fast path 3: Single-column sort (parallel key-packed Top-K / counting bucket sort!).
-        let locs = if sort_cols.len() == 1 {
-            let (col_idx, desc) = sort_cols[0];
-            let dt = table.schema.field(col_idx).data_type();
-            if is_scalar_sortable(dt) {
-                parallel_scalar_sort(
-                    &table.batches,
-                    col_idx,
-                    desc,
-                    &compiled_preds,
-                    &resolved_grid_filters,
-                    limit,
-                )
-            } else if matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
-                parallel_string_sort(
-                    &table.batches,
-                    col_idx,
-                    desc,
-                    &compiled_preds,
-                    &resolved_grid_filters,
-                    limit,
-                )
-            } else {
-                parallel_multi_col_sort(
-                    &table.batches,
-                    &sort_cols,
-                    &compiled_preds,
-                    &resolved_grid_filters,
-                    limit,
-                )
+        // Fast path 3: Single-column or multi-column parallel sort.
+        let locs = match sort_cols.as_slice() {
+            &[(col_idx, desc)] => {
+                let dt = table.schema.field(col_idx).data_type();
+                if is_scalar_sortable(dt) {
+                    parallel_scalar_sort(
+                        &table.batches,
+                        col_idx,
+                        desc,
+                        &compiled_preds,
+                        &resolved_grid_filters,
+                        limit,
+                    )
+                } else if matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
+                    parallel_string_sort(
+                        &table.batches,
+                        col_idx,
+                        desc,
+                        &compiled_preds,
+                        &resolved_grid_filters,
+                        limit,
+                    )
+                } else {
+                    parallel_multi_col_sort(
+                        &table.batches,
+                        &sort_cols,
+                        &compiled_preds,
+                        &resolved_grid_filters,
+                        limit,
+                    )
+                }
             }
-        } else {
-            parallel_multi_col_sort(
+            _ => parallel_multi_col_sort(
                 &table.batches,
                 &sort_cols,
                 &compiled_preds,
                 &resolved_grid_filters,
                 limit,
-            )
+            ),
         };
 
-        let total = locs.len();
+        let total_rows = locs.len();
         Ok(PagedQuery {
             schema: table.schema,
-            total_rows: total,
+            total_rows,
             source: PagedSource::Indexed {
                 batches: table.batches,
                 locs,
@@ -1126,20 +1111,7 @@ impl DataCatalog {
 
         let chunk_size = spec.resolved_batch_size().get();
         let limit = spec.limit.map(|l| l.get());
-
-        let compiled_preds: Vec<CompiledPredicate> = spec
-            .predicates
-            .iter()
-            .filter_map(|p| compile_predicate(&table.schema, p))
-            .collect();
-
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
-            .grid_query
-            .as_ref()
-            .into_iter()
-            .flat_map(|gq| gq.filter.iter())
-            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
-            .collect();
+        let (compiled_preds, resolved_grid_filters) = compile_filters(&table.schema, &spec);
 
         if spec.effective_sort().is_empty() {
             let mode = if compiled_preds.is_empty() && resolved_grid_filters.is_empty() {
@@ -1168,7 +1140,6 @@ impl DataCatalog {
             });
         }
 
-        // Delegate sorted streams to the fast parallel `open_paged` implementation.
         let paged = self.open_paged(source, filter_json)?;
         Ok(QueryStream {
             schema: paged.schema(),
@@ -1179,9 +1150,6 @@ impl DataCatalog {
         })
     }
 
-    /// Computes a generic group-by aggregation (`group: Utf8`, `count: Int64`, `total: Float64`)
-    /// over the exact filtered (and optionally limited/sorted) row set matching the table.
-    /// Uses parallel per-shard aggregation for full-table scans (10M rows in ~20-35 ms).
     #[cfg(test)]
     pub fn aggregate_by(
         &self,
@@ -1190,99 +1158,12 @@ impl DataCatalog {
         group_by: &str,
         value_col: Option<&str>,
     ) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
-        let table = self.load_table(source)?;
-        let group_idx = table
-            .schema
-            .index_of(group_by)
-            .with_context(|| format!("unknown group_by column: {group_by}"))?;
-        let val_idx = match value_col.filter(|s| !s.trim().is_empty()) {
-            Some(name) => table.schema.index_of(name).ok(),
-            None => None,
-        };
-
-        let spec = QuerySpec::parse_json(filter_json)?;
-        let limit = spec.limit.map(|l| l.get());
-
-        let compiled_preds: Vec<CompiledPredicate> = spec
-            .predicates
-            .iter()
-            .filter_map(|p| compile_predicate(&table.schema, p))
-            .collect();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
-            .grid_query
-            .as_ref()
-            .into_iter()
-            .flat_map(|gq| gq.filter.iter())
-            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
-            .collect();
-
-        let has_sort = !spec.effective_sort().is_empty();
-        let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
-
-        let (counts_map, total_matched): (HashMap<String, (i64, f64)>, usize) =
-            if let Some(lim) = limit {
-                if has_sort {
-                    // When both sort and limit are active, aggregate the exact top-K rows in the table.
-                    let paged = self.open_paged(source, filter_json)?;
-                    aggregate_paged(&paged, group_idx, val_idx)
-                } else {
-                    // Unsorted with limit: scan batches in order and stop immediately at `lim`.
-                    aggregate_sequential_limit(
-                        &table.batches,
-                        group_idx,
-                        val_idx,
-                        &compiled_preds,
-                        &resolved_grid_filters,
-                        lim,
-                    )
-                }
-            } else {
-                // Full filtered scan (sorting does not change group totals when all rows are included).
-                aggregate_parallel(
-                    &table.batches,
-                    group_idx,
-                    val_idx,
-                    unfiltered,
-                    &compiled_preds,
-                    &resolved_grid_filters,
-                )
-            };
-
-        let agg_schema = Arc::new(Schema::new(vec![
-            Field::new("group", DataType::Utf8, false),
-            Field::new("count", DataType::Int64, false),
-            Field::new("total", DataType::Float64, false),
-        ]));
-
-        if counts_map.is_empty() {
-            return Ok((agg_schema, None, 0));
-        }
-
-        let entries = cap_top_groups(
-            counts_map
-                .into_iter()
-                .map(|(group, (count, total))| GroupRow {
-                    group,
-                    count,
-                    total,
-                })
-                .collect(),
-            20,
-        );
-
-        let groups = StringArray::from_iter_values(entries.iter().map(|e| e.group.as_str()));
-        let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.count));
-        let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.total));
-
-        let batch = RecordBatch::try_new(
-            agg_schema.clone(),
-            vec![Arc::new(groups), Arc::new(counts), Arc::new(totals)],
-        )?;
-        Ok((agg_schema, Some(batch), total_matched))
+        let state = self.open_aggregate_state(source, filter_json, group_by, value_col)?;
+        let batch = state.to_record_batch()?;
+        Ok((state.schema(), batch, state.total_rows()))
     }
 
-    /// Returns the dataset's schema, a representative strided sample batch (up to 512 rows
-    /// evenly spaced across the full dataset so sorted/grouped files cover all categories),
+    /// Returns the dataset's schema, a representative strided sample batch (up to 512 rows),
     /// and total rows so `LiveFeed` can synthesize realistic schema-matching CDC ticks.
     pub fn sample_schema_and_batch(
         &self,
@@ -1293,26 +1174,21 @@ impl DataCatalog {
             return Ok((table.schema, None, 0));
         }
         let sample_n = table.total_rows.min(512);
-        let mut pairs = Vec::with_capacity(sample_n);
-        for i in 0..sample_n {
-            let global_idx = if sample_n == 1 {
-                0
-            } else {
-                (i * (table.total_rows - 1)) / (sample_n - 1)
-            };
-            let b_idx = match table.batch_offsets.binary_search(&global_idx) {
-                Ok(idx) => idx,
-                Err(idx) => idx.saturating_sub(1),
-            };
-            let r_idx = global_idx - table.batch_offsets[b_idx];
-            pairs.push((b_idx, r_idx));
-        }
+        let pairs: Vec<(usize, usize)> = (0..sample_n)
+            .map(|i| {
+                let global_idx = if sample_n == 1 {
+                    0
+                } else {
+                    (i * (table.total_rows - 1)) / (sample_n - 1)
+                };
+                locate_global_row(&table.batch_offsets, global_idx)
+            })
+            .collect();
         let sample = gather_pairs(&table.batches, &pairs)?;
         Ok((table.schema, Some(sample), table.total_rows))
     }
 
-    /// Filters a single incoming Arrow `RecordBatch` (e.g. a live CDC tick) using the
-    /// exact same compiled predicate + AG Grid filter JSON carried in an HMAC ticket.
+    /// Filters a single incoming Arrow `RecordBatch` (e.g. a live CDC tick).
     pub fn filter_single_batch(
         &self,
         batch: &RecordBatch,
@@ -1323,18 +1199,7 @@ impl DataCatalog {
         }
         let spec = QuerySpec::parse_json(filter_json)?;
         let schema = batch.schema();
-        let compiled_preds: Vec<CompiledPredicate> = spec
-            .predicates
-            .iter()
-            .filter_map(|p| compile_predicate(&schema, p))
-            .collect();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
-            .grid_query
-            .as_ref()
-            .into_iter()
-            .flat_map(|gq| gq.filter.iter())
-            .filter_map(|(col, val)| schema.index_of(col).ok().map(|idx| (idx, val.clone())))
-            .collect();
+        let (compiled_preds, resolved_grid_filters) = compile_filters(&schema, &spec);
 
         if compiled_preds.is_empty() && resolved_grid_filters.is_empty() {
             return Ok(Some(batch.clone()));
@@ -1347,8 +1212,7 @@ impl DataCatalog {
         if idxs.len() == batch.num_rows() {
             return Ok(Some(batch.clone()));
         }
-        let idx_arr = UInt32Array::from(idxs);
-        Ok(Some(take_record_batch(batch, &idx_arr)?))
+        Ok(Some(take_record_batch(batch, &UInt32Array::from(idxs))?))
     }
 
     /// Builds a mutable incremental aggregation state for `mode=aggregate` (including live CDC ticks).
@@ -1364,55 +1228,40 @@ impl DataCatalog {
             .schema
             .index_of(group_by)
             .with_context(|| format!("unknown group_by column: {group_by}"))?;
-        let val_idx = match value_col.filter(|s| !s.trim().is_empty()) {
-            Some(name) => table.schema.index_of(name).ok(),
-            None => None,
-        };
+        let val_idx = value_col
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| table.schema.index_of(name).ok());
 
         let spec = QuerySpec::parse_json(filter_json)?;
         let limit = spec.limit.map(|l| l.get());
-
-        let compiled_preds: Vec<CompiledPredicate> = spec
-            .predicates
-            .iter()
-            .filter_map(|p| compile_predicate(&table.schema, p))
-            .collect();
-        let resolved_grid_filters: Vec<(usize, serde_json::Value)> = spec
-            .grid_query
-            .as_ref()
-            .into_iter()
-            .flat_map(|gq| gq.filter.iter())
-            .filter_map(|(col, val)| table.schema.index_of(col).ok().map(|idx| (idx, val.clone())))
-            .collect();
+        let (compiled_preds, resolved_grid_filters) = compile_filters(&table.schema, &spec);
 
         let has_sort = !spec.effective_sort().is_empty();
         let unfiltered = compiled_preds.is_empty() && resolved_grid_filters.is_empty();
 
-        let (counts_map, total_matched): (HashMap<String, (i64, f64)>, usize) =
-            if let Some(lim) = limit {
-                if has_sort {
-                    let paged = self.open_paged(source, filter_json)?;
-                    aggregate_paged(&paged, group_idx, val_idx)
-                } else {
-                    aggregate_sequential_limit(
-                        &table.batches,
-                        group_idx,
-                        val_idx,
-                        &compiled_preds,
-                        &resolved_grid_filters,
-                        lim,
-                    )
-                }
-            } else {
-                aggregate_parallel(
-                    &table.batches,
-                    group_idx,
-                    val_idx,
-                    unfiltered,
-                    &compiled_preds,
-                    &resolved_grid_filters,
-                )
-            };
+        let (counts_map, total_matched) = match limit {
+            Some(_) if has_sort => {
+                let paged = self.open_paged(source, filter_json)?;
+                aggregate_paged(&paged, group_idx, val_idx)
+            }
+            Some(lim) => aggregate_sequential_limit(
+                &table.batches,
+                group_idx,
+                val_idx,
+                &compiled_preds,
+                &resolved_grid_filters,
+                lim,
+            ),
+            None => aggregate_parallel(
+                &table.batches,
+                group_idx,
+                val_idx,
+                unfiltered,
+                &compiled_preds,
+                &resolved_grid_filters,
+            ),
+        };
 
         let agg_schema = Arc::new(Schema::new(vec![
             Field::new("group", DataType::Utf8, false),
@@ -1475,29 +1324,18 @@ impl AggregateState {
             .map(|i| TypedCol::from_array(batch.column(i).as_ref()));
         let sign_f = sign as f64;
         for row in 0..batch.num_rows() {
-            let key = if let Some(s) = g_col.str_val(row) {
-                s.to_owned()
-            } else {
-                match g_col.cell(row) {
-                    CellValue::Null => "(null)".to_owned(),
-                    other => cell_to_display_string(&other),
-                }
-            };
-            let val = v_col.as_ref().map_or(1.0, |vc| match vc.cell(row) {
-                CellValue::Int(v) => v as f64,
-                CellValue::Float(v) => v,
-                _ => 0.0,
-            });
+            let key = group_key_for_row(&g_col, row);
+            let val = numeric_val_for_row(v_col.as_ref(), row);
             let entry = self.counts.entry(key).or_insert((0, 0.0));
             entry.0 = (entry.0 + sign).max(0);
             entry.1 = (entry.1 + sign_f * val).max(0.0);
         }
         self.counts.retain(|_, (c, _)| *c > 0);
-        if sign >= 0 {
-            self.total_rows = self.total_rows.saturating_add(batch.num_rows());
+        self.total_rows = if sign >= 0 {
+            self.total_rows.saturating_add(batch.num_rows())
         } else {
-            self.total_rows = self.total_rows.saturating_sub(batch.num_rows());
-        }
+            self.total_rows.saturating_sub(batch.num_rows())
+        };
     }
 
     pub fn to_record_batch(&self) -> Result<Option<RecordBatch>> {
@@ -1528,52 +1366,45 @@ impl AggregateState {
     }
 }
 
-fn worker_count(num_batches: usize) -> usize {
-    if num_batches <= 1 {
-        return 1;
-    }
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    cpus.min(num_batches).clamp(1, 16)
+// ---------------------------------------------------------------------------
+// Rayon Parallel Filtering, Sorting & Aggregation Pipelines
+// ---------------------------------------------------------------------------
+
+fn shard_batch_size(num_batches: usize) -> usize {
+    let workers = rayon::current_num_threads().min(num_batches).clamp(1, 16);
+    num_batches.div_ceil(workers)
 }
 
-/// Checks each scalar column across all batches in one linear pass to identify
-/// monotonically non-decreasing (non-null) columns (e.g., `trade_id`, `instrument_id`).
+/// Checks each scalar column across all batches in parallel to identify monotonically
+/// non-decreasing (non-null) columns (e.g. `trade_id`, `instrument_id`).
 fn detect_sorted_asc_columns(schema: &Schema, batches: &[RecordBatch]) -> Vec<bool> {
-    let mut flags = vec![false; schema.fields().len()];
     if batches.is_empty() {
-        return flags;
+        return vec![false; schema.fields().len()];
     }
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        if !is_scalar_sortable(field.data_type()) {
-            continue;
-        }
-        let mut prev: Option<u64> = None;
-        let mut sorted = true;
-        'outer: for batch in batches {
-            let col = TypedCol::from_array(batch.column(col_idx).as_ref());
-            for row in 0..batch.num_rows() {
-                match col.scalar_sort_key(row) {
-                    Some(k) => {
-                        if let Some(p) = prev
-                            && k < p
-                        {
-                            sorted = false;
-                            break 'outer;
-                        }
-                        prev = Some(k);
+    schema
+        .fields()
+        .par_iter()
+        .enumerate()
+        .map(|(col_idx, field)| {
+            if !is_scalar_sortable(field.data_type()) {
+                return false;
+            }
+            let mut prev: Option<OrderKey> = None;
+            for batch in batches {
+                let col = TypedCol::from_array(batch.column(col_idx).as_ref());
+                for row in 0..batch.num_rows() {
+                    let Some(k) = col.scalar_sort_key(row) else {
+                        return false;
+                    };
+                    if prev.is_some_and(|p| k < p) {
+                        return false;
                     }
-                    None => {
-                        sorted = false;
-                        break 'outer;
-                    }
+                    prev = Some(k);
                 }
             }
-        }
-        flags[col_idx] = sorted;
-    }
-    flags
+            true
+        })
+        .collect()
 }
 
 fn parallel_filter_locs(
@@ -1581,17 +1412,14 @@ fn parallel_filter_locs(
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
     limit: Option<usize>,
-) -> Vec<u64> {
-    let n_workers = worker_count(batches.len());
-    if n_workers == 1 {
+) -> Vec<RowLoc> {
+    if batches.len() <= 1 {
         let mut out = Vec::new();
         for (b_idx, batch) in batches.iter().enumerate() {
             let rows = filter_batch_indices(batch, predicates, grid_filters);
             for r in rows {
-                out.push(pack_loc(b_idx, r as usize));
-                if let Some(lim) = limit
-                    && out.len() >= lim
-                {
+                out.push(RowLoc::pack(b_idx, r as usize));
+                if limit.is_some_and(|lim| out.len() >= lim) {
                     return out;
                 }
             }
@@ -1599,57 +1427,37 @@ fn parallel_filter_locs(
         return out;
     }
 
-    let chunk_batches = batches.len().div_ceil(n_workers);
-    let parts: Vec<Vec<u64>> = std::thread::scope(|s| {
-        let handles: Vec<_> = batches
-            .chunks(chunk_batches)
-            .enumerate()
-            .map(|(w_idx, slice)| {
-                let start_b = w_idx * chunk_batches;
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    for (rel_b, batch) in slice.iter().enumerate() {
-                        let b_idx = start_b + rel_b;
-                        let rows = filter_batch_indices(batch, predicates, grid_filters);
-                        local.extend(rows.into_iter().map(|r| pack_loc(b_idx, r as usize)));
-                        if let Some(lim) = limit
-                            && local.len() >= lim
-                        {
-                            local.truncate(lim);
-                            break;
-                        }
-                    }
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let total_len: usize = parts.iter().map(Vec::len).sum();
-    let cap = limit.map_or(total_len, |l| l.min(total_len));
-    let mut out = Vec::with_capacity(cap);
-    for p in parts {
-        if let Some(lim) = limit {
-            let rem = lim.saturating_sub(out.len());
-            if rem == 0 {
-                break;
+    let chunk_batches = shard_batch_size(batches.len());
+    let parts: Vec<Vec<RowLoc>> = batches
+        .par_chunks(chunk_batches)
+        .enumerate()
+        .map(|(w_idx, slice)| {
+            let start_b = w_idx * chunk_batches;
+            let mut local = Vec::new();
+            for (rel_b, batch) in slice.iter().enumerate() {
+                let b_idx = start_b + rel_b;
+                let rows = filter_batch_indices(batch, predicates, grid_filters);
+                local.extend(rows.into_iter().map(|r| RowLoc::pack(b_idx, r as usize)));
+                if let Some(lim) = limit
+                    && local.len() >= lim
+                {
+                    local.truncate(lim);
+                    break;
+                }
             }
-            out.extend_from_slice(&p[..p.len().min(rem)]);
-        } else {
-            out.extend_from_slice(&p);
-        }
-    }
-    out
+            local
+        })
+        .collect();
+
+    concat_capped(parts, limit)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct KeyLoc {
-    /// Order-preserving sort key (already inverted for DESC; nulls use `u64::MAX` + `is_null=true`).
-    key: u64,
+    key: OrderKey,
     /// `0` for non-null, `1` for null (ensures nulls always sort last regardless of ASC/DESC).
     null_rank: u8,
-    loc: u64,
+    loc: RowLoc,
 }
 
 impl Ord for KeyLoc {
@@ -1669,8 +1477,7 @@ impl PartialOrd for KeyLoc {
     }
 }
 
-/// Option 1: Parallel key-packed Top-K selection (`select_nth_unstable`) + parallel merge.
-/// Zero pointer chasing during comparisons: every sort key is packed inline as a `u64`.
+/// Rayon-parallel key-packed Top-K selection (`select_nth_unstable`) + parallel pairwise merge.
 fn parallel_scalar_sort(
     batches: &[RecordBatch],
     col_idx: usize,
@@ -1678,56 +1485,47 @@ fn parallel_scalar_sort(
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
     limit: Option<usize>,
-) -> Vec<u64> {
+) -> Vec<RowLoc> {
     let unfiltered = predicates.is_empty() && grid_filters.is_empty();
-    let n_workers = worker_count(batches.len());
-    let chunk_batches = batches.len().div_ceil(n_workers);
+    let chunk_batches = shard_batch_size(batches.len());
 
-    let mut shards: Vec<Vec<KeyLoc>> = std::thread::scope(|s| {
-        let handles: Vec<_> = batches
-            .chunks(chunk_batches)
-            .enumerate()
-            .map(|(w_idx, slice)| {
-                let start_b = w_idx * chunk_batches;
-                s.spawn(move || {
-                    let est: usize = if unfiltered {
-                        slice.iter().map(RecordBatch::num_rows).sum()
-                    } else {
-                        1024
-                    };
-                    let mut local = Vec::with_capacity(est);
+    let mut shards: Vec<Vec<KeyLoc>> = batches
+        .par_chunks(chunk_batches)
+        .enumerate()
+        .map(|(w_idx, slice)| {
+            let start_b = w_idx * chunk_batches;
+            let est: usize = if unfiltered {
+                slice.iter().map(RecordBatch::num_rows).sum()
+            } else {
+                1024
+            };
+            let mut local = Vec::with_capacity(est);
 
-                    for (rel_b, batch) in slice.iter().enumerate() {
-                        let b_idx = start_b + rel_b;
-                        let col = TypedCol::from_array(batch.column(col_idx).as_ref());
-                        if unfiltered {
-                            for r in 0..batch.num_rows() {
-                                local.push(make_key_loc(&col, b_idx, r, desc));
-                            }
-                        } else {
-                            let rows = filter_batch_indices(batch, predicates, grid_filters);
-                            for r in rows {
-                                local.push(make_key_loc(&col, b_idx, r as usize, desc));
-                            }
-                        }
-                    }
+            for (rel_b, batch) in slice.iter().enumerate() {
+                let b_idx = start_b + rel_b;
+                let col = TypedCol::from_array(batch.column(col_idx).as_ref());
+                if unfiltered {
+                    local.extend((0..batch.num_rows()).map(|r| make_key_loc(&col, b_idx, r, desc)));
+                } else {
+                    let rows = filter_batch_indices(batch, predicates, grid_filters);
+                    local.extend(
+                        rows.into_iter()
+                            .map(|r| make_key_loc(&col, b_idx, r as usize, desc)),
+                    );
+                }
+            }
 
-                    if let Some(k) = limit {
-                        if local.len() > k {
-                            // O(N/P) linear-time Top-K selection per thread!
-                            local.select_nth_unstable(k);
-                            local.truncate(k);
-                        }
-                    } else {
-                        // Full-table sort: sort each shard in parallel!
-                        local.sort_unstable();
-                    }
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            if let Some(k) = limit {
+                if local.len() > k {
+                    local.select_nth_unstable(k);
+                    local.truncate(k);
+                }
+            } else {
+                local.sort_unstable();
+            }
+            local
+        })
+        .collect();
 
     if let Some(k) = limit {
         let total: usize = shards.iter().map(Vec::len).sum();
@@ -1752,41 +1550,31 @@ fn parallel_scalar_sort(
 fn make_key_loc(col: &TypedCol<'_>, b_idx: usize, r: usize, desc: bool) -> KeyLoc {
     match col.scalar_sort_key(r) {
         Some(k) => KeyLoc {
-            key: if desc { !k } else { k },
+            key: if desc { k.invert() } else { k },
             null_rank: 0,
-            loc: pack_loc(b_idx, r),
+            loc: RowLoc::pack(b_idx, r),
         },
         None => KeyLoc {
-            key: u64::MAX,
+            key: OrderKey::MAX,
             null_rank: 1,
-            loc: pack_loc(b_idx, r),
+            loc: RowLoc::pack(b_idx, r),
         },
     }
 }
 
-/// Fast pairwise parallel merge of pre-sorted shards into a single sorted `Vec<u64>`.
-fn kway_merge_key_locs(mut shards: Vec<Vec<KeyLoc>>) -> Vec<u64> {
+/// Pairwise Rayon-parallel merge of pre-sorted shards into a single sorted `Vec<RowLoc>`.
+fn kway_merge_key_locs(mut shards: Vec<Vec<KeyLoc>>) -> Vec<RowLoc> {
     while shards.len() > 1 {
-        let pairs: Vec<(Vec<KeyLoc>, Option<Vec<KeyLoc>>)> = {
-            let mut it = shards.into_iter();
-            let mut p = Vec::new();
-            while let Some(a) = it.next() {
-                p.push((a, it.next()));
-            }
-            p
-        };
-        shards = std::thread::scope(|s| {
-            let handles: Vec<_> = pairs
-                .into_iter()
-                .map(|(a, b_opt)| {
-                    s.spawn(move || match b_opt {
-                        None => a,
-                        Some(b) => merge_two_sorted(a, b),
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+        let mut it = shards.into_iter();
+        let pairs: Vec<(Vec<KeyLoc>, Option<Vec<KeyLoc>>)> =
+            std::iter::from_fn(|| it.next().map(|a| (a, it.next()))).collect();
+        shards = pairs
+            .into_par_iter()
+            .map(|(a, b_opt)| match b_opt {
+                None => a,
+                Some(b) => merge_two_sorted(a, b),
+            })
+            .collect();
     }
     shards
         .pop()
@@ -1817,9 +1605,8 @@ fn merge_two_sorted(a: Vec<KeyLoc>, b: Vec<KeyLoc>) -> Vec<KeyLoc> {
     out
 }
 
-/// Parallel low-cardinality dictionary counting sort for `Utf8` columns (e.g. `symbol`, `side`,
-/// `venue`, `share_class`, `currency_code`). Falls back to parallel comparison sort if distinct
-/// values exceed `MAX_BUCKET_CARDINALITY`.
+/// Rayon-parallel low-cardinality dictionary counting sort for `Utf8` columns.
+/// Falls back to comparison sort if distinct values exceed `MAX_BUCKET_CARDINALITY`.
 fn parallel_string_sort(
     batches: &[RecordBatch],
     col_idx: usize,
@@ -1827,141 +1614,109 @@ fn parallel_string_sort(
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
     limit: Option<usize>,
-) -> Vec<u64> {
+) -> Vec<RowLoc> {
     let unfiltered = predicates.is_empty() && grid_filters.is_empty();
-    let n_workers = worker_count(batches.len());
-    let chunk_batches = batches.len().div_ceil(n_workers);
+    let chunk_batches = shard_batch_size(batches.len());
 
-    // Step 1: Parallel per-shard bucketing into `HashMap<String, Vec<u64>>` (aborts to None if high cardinality).
-    type BucketShard = (HashMap<String, Vec<u64>>, Vec<u64>);
-    let shard_results: Vec<Option<BucketShard>> = std::thread::scope(|s| {
-        let handles: Vec<_> = batches
-            .chunks(chunk_batches)
-            .enumerate()
-            .map(|(w_idx, slice)| {
-                let start_b = w_idx * chunk_batches;
-                s.spawn(move || {
-                    let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
-                    let mut nulls: Vec<u64> = Vec::new();
-                    for (rel_b, batch) in slice.iter().enumerate() {
-                        let b_idx = start_b + rel_b;
-                        let col = TypedCol::from_array(batch.column(col_idx).as_ref());
-                        let mut push_row = |r: usize| -> bool {
-                            let loc = pack_loc(b_idx, r);
-                            match col.str_val(r) {
-                                Some(sv) => {
-                                    if let Some(vec) = buckets.get_mut(sv) {
-                                        vec.push(loc);
-                                    } else {
-                                        if buckets.len() >= MAX_BUCKET_CARDINALITY {
-                                            return false;
-                                        }
-                                        buckets.insert(sv.to_owned(), vec![loc]);
-                                    }
+    type BucketShard = (HashMap<String, Vec<RowLoc>>, Vec<RowLoc>);
+    let shard_results: Option<Vec<BucketShard>> = batches
+        .par_chunks(chunk_batches)
+        .enumerate()
+        .map(|(w_idx, slice)| {
+            let start_b = w_idx * chunk_batches;
+            let mut buckets: HashMap<String, Vec<RowLoc>> = HashMap::new();
+            let mut nulls: Vec<RowLoc> = Vec::new();
+            for (rel_b, batch) in slice.iter().enumerate() {
+                let b_idx = start_b + rel_b;
+                let col = TypedCol::from_array(batch.column(col_idx).as_ref());
+                let mut push_row = |r: usize| -> bool {
+                    let loc = RowLoc::pack(b_idx, r);
+                    match col.str_val(r) {
+                        Some(sv) => {
+                            if let Some(vec) = buckets.get_mut(sv) {
+                                vec.push(loc);
+                            } else {
+                                if buckets.len() >= MAX_BUCKET_CARDINALITY {
+                                    return false;
                                 }
-                                None => nulls.push(loc),
-                            }
-                            true
-                        };
-                        if unfiltered {
-                            for r in 0..batch.num_rows() {
-                                if !push_row(r) {
-                                    return None;
-                                }
-                            }
-                        } else {
-                            for r in filter_batch_indices(batch, predicates, grid_filters) {
-                                if !push_row(r as usize) {
-                                    return None;
-                                }
+                                buckets.insert(sv.to_owned(), vec![loc]);
                             }
                         }
+                        None => nulls.push(loc),
                     }
-                    Some((buckets, nulls))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    if shard_results.iter().any(Option::is_none) {
-        return parallel_multi_col_sort(batches, &[(col_idx, desc)], predicates, grid_filters, limit);
-    }
-
-    // Step 2: Gather global sorted distinct keys, then concatenate matching buckets up to `limit`!
-    let mut keys: Vec<String> = {
-        let mut set = std::collections::BTreeSet::new();
-        for (map, _) in shard_results.iter().flatten() {
-            for k in map.keys() {
-                set.insert(k.clone());
+                    true
+                };
+                if unfiltered {
+                    for r in 0..batch.num_rows() {
+                        if !push_row(r) {
+                            return None;
+                        }
+                    }
+                } else {
+                    for r in filter_batch_indices(batch, predicates, grid_filters) {
+                        if !push_row(r as usize) {
+                            return None;
+                        }
+                    }
+                }
             }
-        }
-        set.into_iter().collect()
+            Some((buckets, nulls))
+        })
+        .collect();
+
+    let Some(shards) = shard_results else {
+        return parallel_multi_col_sort(batches, &[(col_idx, desc)], predicates, grid_filters, limit);
     };
+
+    let mut keys: Vec<String> = shards
+        .iter()
+        .flat_map(|(map, _)| map.keys().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if desc {
         keys.reverse();
     }
 
-    let total_rows: usize = shard_results
+    let total_rows: usize = shards
         .iter()
-        .flatten()
         .map(|(m, n)| m.values().map(Vec::len).sum::<usize>() + n.len())
         .sum();
     let cap = limit.map_or(total_rows, |l| l.min(total_rows));
     let mut out = Vec::with_capacity(cap);
 
     'keys: for key in &keys {
-        for res in &shard_results {
-            if let Some((map, _)) = res
-                && let Some(locs) = map.get(key)
+        for (map, _) in &shards {
+            if let Some(locs) = map.get(key)
+                && extend_capped(&mut out, locs, limit)
             {
-                if let Some(lim) = limit {
-                    let rem = lim.saturating_sub(out.len());
-                    if rem == 0 {
-                        break 'keys;
-                    }
-                    out.extend_from_slice(&locs[..locs.len().min(rem)]);
-                } else {
-                    out.extend_from_slice(locs);
-                }
+                break 'keys;
             }
         }
     }
-
-    // Nulls always sort last.
-    for (_, nulls) in shard_results.iter().flatten() {
-        if let Some(lim) = limit {
-            let rem = lim.saturating_sub(out.len());
-            if rem == 0 {
-                break;
-            }
-            out.extend_from_slice(&nulls[..nulls.len().min(rem)]);
-        } else {
-            out.extend_from_slice(nulls);
+    for (_, nulls) in &shards {
+        if extend_capped(&mut out, nulls, limit) {
+            break;
         }
     }
-
     out
 }
 
-/// Multi-column / high-cardinality fallback sort (parallel filter + hoisted column compare + Top-K).
+/// Multi-column / high-cardinality fallback sort (Rayon filter + hoisted column compare + Top-K).
 fn parallel_multi_col_sort(
     batches: &[RecordBatch],
     sort_cols: &[(usize, bool)],
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
     limit: Option<usize>,
-) -> Vec<u64> {
+) -> Vec<RowLoc> {
     let unfiltered = predicates.is_empty() && grid_filters.is_empty();
-    let mut locs: Vec<u64> = if unfiltered {
-        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        let mut v = Vec::with_capacity(total);
-        for (b_idx, batch) in batches.iter().enumerate() {
-            for r in 0..batch.num_rows() {
-                v.push(pack_loc(b_idx, r));
-            }
-        }
-        v
+    let mut locs: Vec<RowLoc> = if unfiltered {
+        batches
+            .iter()
+            .enumerate()
+            .flat_map(|(b_idx, batch)| (0..batch.num_rows()).map(move |r| RowLoc::pack(b_idx, r)))
+            .collect()
     } else {
         parallel_filter_locs(batches, predicates, grid_filters, None)
     };
@@ -1977,13 +1732,11 @@ fn parallel_multi_col_sort(
         })
         .collect();
 
-    let cmp = |&a: &u64, &b: &u64| {
-        let (ba, ra) = unpack_loc(a);
-        let (bb, rb) = unpack_loc(b);
+    let cmp = |&a: &RowLoc, &b: &RowLoc| {
+        let (ba, ra) = a.unpack();
+        let (bb, rb) = b.unpack();
         for (per_batch, desc) in &hoisted {
-            let va = per_batch[ba].cell(ra);
-            let vb = per_batch[bb].cell(rb);
-            let ord = compare_cells(&va, &vb);
+            let ord = compare_cells(&per_batch[ba].cell(ra), &per_batch[bb].cell(rb));
             if ord != Ordering::Equal {
                 return if *desc { ord.reverse() } else { ord };
             }
@@ -2001,6 +1754,58 @@ fn parallel_multi_col_sort(
     locs
 }
 
+fn concat_capped(parts: Vec<Vec<RowLoc>>, limit: Option<usize>) -> Vec<RowLoc> {
+    let total_len: usize = parts.iter().map(Vec::len).sum();
+    let cap = limit.map_or(total_len, |l| l.min(total_len));
+    let mut out = Vec::with_capacity(cap);
+    for part in parts {
+        if extend_capped(&mut out, &part, limit) {
+            break;
+        }
+    }
+    out
+}
+
+/// Appends `src` to `out` up to `limit`; returns `true` when `limit` has been reached.
+#[inline]
+fn extend_capped(out: &mut Vec<RowLoc>, src: &[RowLoc], limit: Option<usize>) -> bool {
+    match limit {
+        Some(lim) => {
+            let rem = lim.saturating_sub(out.len());
+            if rem == 0 {
+                return true;
+            }
+            out.extend_from_slice(&src[..src.len().min(rem)]);
+            out.len() >= lim
+        }
+        None => {
+            out.extend_from_slice(src);
+            false
+        }
+    }
+}
+
+#[inline(always)]
+fn numeric_val_for_row(vcol: Option<&TypedCol<'_>>, row: usize) -> f64 {
+    vcol.map_or(1.0, |vc| match vc.cell(row) {
+        CellValue::Int(v) => v as f64,
+        CellValue::Float(v) => v,
+        _ => 0.0,
+    })
+}
+
+#[inline(always)]
+fn group_key_for_row(gcol: &TypedCol<'_>, row: usize) -> String {
+    if let Some(s) = gcol.str_val(row) {
+        s.to_owned()
+    } else {
+        match gcol.cell(row) {
+            CellValue::Null => "(null)".to_owned(),
+            other => cell_to_display_string(&other),
+        }
+    }
+}
+
 #[inline(always)]
 fn add_row_to_agg(
     map: &mut HashMap<String, (i64, f64)>,
@@ -2008,11 +1813,7 @@ fn add_row_to_agg(
     vcol: Option<&TypedCol<'_>>,
     row: usize,
 ) {
-    let val = vcol.map_or(1.0, |vc| match vc.cell(row) {
-        CellValue::Int(v) => v as f64,
-        CellValue::Float(v) => v,
-        _ => 0.0,
-    });
+    let val = numeric_val_for_row(vcol, row);
     if let Some(s) = gcol.str_val(row) {
         if let Some(entry) = map.get_mut(s) {
             entry.0 += 1;
@@ -2022,10 +1823,7 @@ fn add_row_to_agg(
         map.insert(s.to_owned(), (1, val));
         return;
     }
-    let key = match gcol.cell(row) {
-        CellValue::Null => "(null)".to_owned(),
-        other => cell_to_display_string(&other),
-    };
+    let key = group_key_for_row(gcol, row);
     let entry = map.entry(key).or_insert((0, 0.0));
     entry.0 += 1;
     entry.1 += val;
@@ -2039,52 +1837,45 @@ fn aggregate_parallel(
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
 ) -> (HashMap<String, (i64, f64)>, usize) {
-    let n_workers = worker_count(batches.len());
-    let chunk_batches = batches.len().div_ceil(n_workers);
-
-    type PartialAgg = (HashMap<String, (i64, f64)>, usize);
-    let partials: Vec<PartialAgg> = std::thread::scope(|s| {
-        let handles: Vec<_> = batches
-            .chunks(chunk_batches)
-            .map(|slice| {
-                s.spawn(move || {
-                    let mut local: HashMap<String, (i64, f64)> = HashMap::new();
-                    let mut count = 0usize;
-                    for batch in slice {
-                        let gcol = TypedCol::from_array(batch.column(group_idx).as_ref());
-                        let vcol = val_idx.map(|vi| TypedCol::from_array(batch.column(vi).as_ref()));
-                        if unfiltered {
-                            let n = batch.num_rows();
-                            count += n;
-                            for r in 0..n {
-                                add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r);
-                            }
-                        } else {
-                            let rows = filter_batch_indices(batch, predicates, grid_filters);
-                            count += rows.len();
-                            for r in rows {
-                                add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r as usize);
-                            }
-                        }
-                    }
-                    (local, count)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut merged: HashMap<String, (i64, f64)> = HashMap::new();
-    let mut total = 0usize;
-    for (part, c) in partials {
-        total += c;
-        for (k, (cnt, sum)) in part {
-            let entry = merged.entry(k).or_insert((0, 0.0));
-            entry.0 += cnt;
-            entry.1 += sum;
-        }
+    if batches.is_empty() {
+        return (HashMap::new(), 0);
     }
-    (merged, total)
+    let chunk_batches = shard_batch_size(batches.len());
+    batches
+        .par_chunks(chunk_batches)
+        .map(|slice| {
+            let mut local: HashMap<String, (i64, f64)> = HashMap::new();
+            let mut count = 0usize;
+            for batch in slice {
+                let gcol = TypedCol::from_array(batch.column(group_idx).as_ref());
+                let vcol = val_idx.map(|vi| TypedCol::from_array(batch.column(vi).as_ref()));
+                if unfiltered {
+                    let n = batch.num_rows();
+                    count += n;
+                    for r in 0..n {
+                        add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r);
+                    }
+                } else {
+                    let rows = filter_batch_indices(batch, predicates, grid_filters);
+                    count += rows.len();
+                    for r in rows {
+                        add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r as usize);
+                    }
+                }
+            }
+            (local, count)
+        })
+        .reduce(
+            || (HashMap::new(), 0usize),
+            |(mut left, l_cnt), (right, r_cnt)| {
+                for (k, (cnt, sum)) in right {
+                    let entry = left.entry(k).or_insert((0, 0.0));
+                    entry.0 += cnt;
+                    entry.1 += sum;
+                }
+                (left, l_cnt + r_cnt)
+            },
+        )
 }
 
 fn aggregate_sequential_limit(
@@ -2138,18 +1929,12 @@ fn aggregate_paged(
             reverse,
         } => {
             if !*reverse {
-                let mut rem = total;
-                for batch in batches.iter() {
-                    if rem == 0 {
-                        break;
-                    }
-                    let take_n = rem.min(batch.num_rows());
+                for batch in capped_batches(batches, total) {
                     let gcol = TypedCol::from_array(batch.column(group_idx).as_ref());
                     let vcol = val_idx.map(|vi| TypedCol::from_array(batch.column(vi).as_ref()));
-                    for r in 0..take_n {
+                    for r in 0..batch.num_rows() {
                         add_row_to_agg(&mut map, &gcol, vcol.as_ref(), r);
                     }
-                    rem -= take_n;
                 }
             } else {
                 let gcols: Vec<TypedCol<'_>> = batches
@@ -2163,12 +1948,8 @@ fn aggregate_paged(
                         .collect()
                 });
                 for pos in 0..total {
-                    let global_idx = source_total_rows - 1 - pos;
-                    let b_idx = match batch_offsets.binary_search(&global_idx) {
-                        Ok(i) => i,
-                        Err(i) => i - 1,
-                    };
-                    let r_idx = global_idx - batch_offsets[b_idx];
+                    let (b_idx, r_idx) =
+                        locate_global_row(batch_offsets, source_total_rows - 1 - pos);
                     add_row_to_agg(
                         &mut map,
                         &gcols[b_idx],
@@ -2190,7 +1971,7 @@ fn aggregate_paged(
                     .collect()
             });
             for &loc in &locs[..total] {
-                let (b_idx, r_idx) = unpack_loc(loc);
+                let (b_idx, r_idx) = loc.unpack();
                 add_row_to_agg(
                     &mut map,
                     &gcols[b_idx],
@@ -2203,9 +1984,58 @@ fn aggregate_paged(
     (map, total)
 }
 
-fn validate_source_name(source: &str) -> Result<()> {
-    DatasetSource::parse(source)?;
-    Ok(())
+// ---------------------------------------------------------------------------
+// Predicate Compilation & Evaluation
+// ---------------------------------------------------------------------------
+
+fn canonical_alias(dataset: &str, stem: &str) -> String {
+    match dataset {
+        "equity-000.csv" => "equities".to_owned(),
+        "account-000.csv" => "accounts".to_owned(),
+        "trades-10m.csv" | "trades-10m.parquet" => "trades".to_owned(),
+        "venues-000.csv" => "venues".to_owned(),
+        _ => stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    }
+}
+
+fn cell_to_json(cell: CellValue<'_>) -> serde_json::Value {
+    match cell {
+        CellValue::Null => serde_json::Value::Null,
+        CellValue::Int(n) => serde_json::json!(n),
+        CellValue::Float(f) if f.is_finite() => serde_json::json!(f),
+        CellValue::Float(_) => serde_json::Value::Null,
+        CellValue::Bool(b) => serde_json::Value::Bool(b),
+        CellValue::Date32(d) => serde_json::Value::String(date32_to_iso(d)),
+        CellValue::Str(s) => serde_json::Value::String(s.to_owned()),
+    }
+}
+
+fn compile_filters(
+    schema: &Schema,
+    spec: &QuerySpec,
+) -> (Vec<CompiledPredicate>, Vec<(usize, serde_json::Value)>) {
+    let preds = spec
+        .predicates
+        .iter()
+        .filter_map(|p| compile_predicate(schema, p))
+        .collect();
+    let grid_filters = spec
+        .grid_query
+        .as_ref()
+        .into_iter()
+        .flat_map(|gq| gq.filter.iter())
+        .filter_map(|(col, val)| schema.index_of(col).ok().map(|idx| (idx, val.clone())))
+        .collect();
+    (preds, grid_filters)
 }
 
 fn parse_cmp_op(op: PredicateOp) -> Option<CmpOp> {
@@ -2249,12 +2079,20 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
             | DataType::UInt32
             | DataType::UInt64 => {
                 if let Ok(target) = pred.val.trim().parse::<i64>() {
-                    return Some(CompiledPredicate::IntCmp { col, op: cmp, target });
+                    return Some(CompiledPredicate::IntCmp {
+                        col,
+                        op: cmp,
+                        target,
+                    });
                 }
             }
             DataType::Float32 | DataType::Float64 => {
                 if let Ok(target) = pred.val.trim().parse::<f64>() {
-                    return Some(CompiledPredicate::FloatCmp { col, op: cmp, target });
+                    return Some(CompiledPredicate::FloatCmp {
+                        col,
+                        op: cmp,
+                        target,
+                    });
                 }
             }
             DataType::Boolean => {
@@ -2269,7 +2107,11 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
             }
             DataType::Date32 => {
                 if let Some(target) = parse_iso_to_date32(&pred.val) {
-                    return Some(CompiledPredicate::DateCmp { col, op: cmp, target });
+                    return Some(CompiledPredicate::DateCmp {
+                        col,
+                        op: cmp,
+                        target,
+                    });
                 }
             }
             DataType::Utf8 | DataType::LargeUtf8 => match cmp {
@@ -2310,24 +2152,18 @@ fn filter_batch_indices(
         .iter()
         .map(|c| TypedCol::from_array(c.as_ref()))
         .collect();
-    let num_rows = batch.num_rows();
-    let mut out = Vec::new();
 
-    'row: for row in 0..num_rows {
-        for pred in predicates {
-            if !eval_compiled_predicate(&cols, row, pred) {
-                continue 'row;
-            }
-        }
-        for (col_idx, spec) in grid_filters {
-            let val = cols[*col_idx].cell(row);
-            if !eval_grid_filter(&val, spec) {
-                continue 'row;
-            }
-        }
-        out.push(row as u32);
-    }
-    out
+    (0..batch.num_rows())
+        .filter(|&row| {
+            predicates
+                .iter()
+                .all(|pred| eval_compiled_predicate(&cols, row, pred))
+                && grid_filters
+                    .iter()
+                    .all(|(col_idx, spec)| eval_grid_filter(&cols[*col_idx].cell(row), spec))
+        })
+        .map(|row| row as u32)
+        .collect()
 }
 
 #[inline(always)]
@@ -2335,66 +2171,25 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
     match pred {
         CompiledPredicate::IsNull(c) => cols[*c].is_null(row),
         CompiledPredicate::IsNotNull(c) => !cols[*c].is_null(row),
-        CompiledPredicate::StrIn { col, values_lower } => match cols[*col] {
-            TypedCol::Utf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))
-            }
-            TypedCol::LargeUtf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))
-            }
-            _ => false,
-        },
-        CompiledPredicate::StrEq { col, needle_lower, raw } => match cols[*col] {
-            TypedCol::Utf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower)
-            }
-            TypedCol::LargeUtf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower)
-            }
-            _ => false,
-        },
-        CompiledPredicate::StrNe { col, needle_lower, raw } => match cols[*col] {
-            TypedCol::Utf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                !(s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower))
-            }
-            TypedCol::LargeUtf8(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let s = a.value(row);
-                !(s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower))
-            }
-            _ => false,
-        },
+        CompiledPredicate::StrIn { col, values_lower } => cols[*col]
+            .str_val(row)
+            .is_some_and(|s| values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))),
+        CompiledPredicate::StrEq {
+            col,
+            needle_lower,
+            raw,
+        } => cols[*col]
+            .str_val(row)
+            .is_some_and(|s| s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower)),
+        CompiledPredicate::StrNe {
+            col,
+            needle_lower,
+            raw,
+        } => cols[*col]
+            .str_val(row)
+            .is_some_and(|s| !(s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower))),
         CompiledPredicate::IntCmp { col, op, target } => match cols[*col].cell(row) {
-            CellValue::Int(v) => match op {
-                CmpOp::Eq => v == *target,
-                CmpOp::Ne => v != *target,
-                CmpOp::Lt => v < *target,
-                CmpOp::Lte => v <= *target,
-                CmpOp::Gt => v > *target,
-                CmpOp::Gte => v >= *target,
-            },
+            CellValue::Int(v) => op.eval_ord(v.cmp(target)),
             _ => false,
         },
         CompiledPredicate::FloatCmp { col, op, target } => match cols[*col].cell(row) {
@@ -2413,28 +2208,13 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
             _ => false,
         },
         CompiledPredicate::DateCmp { col, op, target } => match cols[*col] {
-            TypedCol::Date32(a) => {
-                if a.is_null(row) {
-                    return false;
-                }
-                let v = a.value(row);
-                match op {
-                    CmpOp::Eq => v == *target,
-                    CmpOp::Ne => v != *target,
-                    CmpOp::Lt => v < *target,
-                    CmpOp::Lte => v <= *target,
-                    CmpOp::Gt => v > *target,
-                    CmpOp::Gte => v >= *target,
-                }
-            }
+            TypedCol::Date32(a) => !a.is_null(row) && op.eval_ord(a.value(row).cmp(target)),
             _ => false,
         },
         CompiledPredicate::Generic { col, op, val } => {
             let cell = cols[*col].cell(row);
-            if matches!(cell, CellValue::Null) {
-                return false;
-            }
-            eval_text_op(&cell_to_display_string(&cell), *op, val)
+            !matches!(cell, CellValue::Null)
+                && eval_text_op(&cell_to_display_string(&cell), *op, val)
         }
     }
 }
@@ -2518,12 +2298,10 @@ fn eval_grid_filter(val: &CellValue<'_>, spec: &serde_json::Value) -> bool {
     if let Some(op) = spec.get("operator").and_then(|v| v.as_str()) {
         let c1 = spec
             .get("condition1")
-            .map(|c| eval_grid_condition(val, c))
-            .unwrap_or(true);
+            .is_none_or(|c| eval_grid_condition(val, c));
         let c2 = spec
             .get("condition2")
-            .map(|c| eval_grid_condition(val, c))
-            .unwrap_or(true);
+            .is_none_or(|c| eval_grid_condition(val, c));
         return if op.eq_ignore_ascii_case("OR") {
             c1 || c2
         } else {
@@ -2544,12 +2322,10 @@ fn eval_grid_condition(val: &CellValue<'_>, cond: &serde_json::Value) -> bool {
         .unwrap_or("contains");
 
     if op == "blank" {
-        return matches!(val, CellValue::Null)
-            || matches!(val, CellValue::Str(s) if s.is_empty());
+        return matches!(val, CellValue::Null) || matches!(val, CellValue::Str(s) if s.is_empty());
     }
     if op == "notBlank" {
-        return !matches!(val, CellValue::Null)
-            && !matches!(val, CellValue::Str(s) if s.is_empty());
+        return !matches!(val, CellValue::Null) && !matches!(val, CellValue::Str(s) if s.is_empty());
     }
 
     if filter_type == "number" {
@@ -2577,11 +2353,10 @@ fn eval_grid_condition(val: &CellValue<'_>, cond: &serde_json::Value) -> bool {
     let Some(needle) = cond.get("filter").and_then(|v| v.as_str()) else {
         return true;
     };
-    let hay = cell_to_display_string(val);
     let Some(mapped_op) = PredicateOp::parse_wire(op) else {
         return true;
     };
-    eval_text_op(&hay, mapped_op, needle)
+    eval_text_op(&cell_to_display_string(val), mapped_op, needle)
 }
 
 #[cfg(test)]
@@ -2731,17 +2506,18 @@ mod tests {
     fn cold_thundering_herd_parses_csv_only_once() {
         let catalog = workspace_catalog();
         let barrier = Arc::new(std::sync::Barrier::new(16));
-        let mut handles = Vec::new();
-        for _ in 0..16 {
-            let cat = catalog.clone();
-            let b = barrier.clone();
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                let (_, batches) = cat.query_batches("equity-000.csv", "", 64).unwrap();
-                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                assert_eq!(rows, 255);
-            }));
-        }
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let cat = catalog.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let (_, batches) = cat.query_batches("equity-000.csv", "", 64).unwrap();
+                    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                    assert_eq!(rows, 255);
+                })
+            })
+            .collect();
         for h in handles {
             h.join().unwrap();
         }
@@ -2750,24 +2526,47 @@ mod tests {
 
     #[test]
     fn f64_order_key_preserves_signed_ordering() {
-        let vals = [f64::NEG_INFINITY, -100.5, -0.01, -0.0, 0.0, 0.01, 1.0, 445.0, f64::INFINITY];
+        let vals = [
+            f64::NEG_INFINITY,
+            -100.5,
+            -0.01,
+            -0.0,
+            0.0,
+            0.01,
+            1.0,
+            445.0,
+            f64::INFINITY,
+        ];
         for w in vals.windows(2) {
-            assert!(f64_order_key(w[0]) <= f64_order_key(w[1]));
+            assert!(OrderKey::from_f64(w[0]) <= OrderKey::from_f64(w[1]));
         }
-        assert_eq!(f64_order_key(-0.0), f64_order_key(0.0));
+        assert_eq!(OrderKey::from_f64(-0.0), OrderKey::from_f64(0.0));
     }
 
     #[test]
     fn aggregates_groups_respecting_filters() {
         let catalog = workspace_catalog();
         let (_, batch_opt, total) = catalog
-            .aggregate_by("equity-000.csv", "", "share_class", Some("shares_outstanding"))
+            .aggregate_by(
+                "equity-000.csv",
+                "",
+                "share_class",
+                Some("shares_outstanding"),
+            )
             .unwrap();
         assert_eq!(total, 255);
         let batch = batch_opt.unwrap();
         assert_eq!(batch.num_rows(), 4);
-        let groups = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-        let counts = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         assert_eq!(groups.value(0), "COMMON");
         assert_eq!(counts.value(0), 240);
 
@@ -2803,10 +2602,23 @@ mod tests {
     fn list_datasets_discovers_and_deduplicates_parquet_and_csv() {
         let catalog = workspace_catalog();
         let list = catalog.list_datasets().unwrap();
-        assert!(list.iter().any(|d| d.alias == "equities" && d.dataset == "equity-000.csv"));
-        assert!(list.iter().any(|d| d.alias == "accounts" && d.dataset == "account-000.csv"));
-        assert!(list.iter().any(|d| d.alias == "venues" && d.dataset == "venues-000.csv"));
+        assert!(
+            list.iter()
+                .any(|d| d.alias == "equities" && d.dataset == "equity-000.csv")
+        );
+        assert!(
+            list.iter()
+                .any(|d| d.alias == "accounts" && d.dataset == "account-000.csv")
+        );
+        assert!(
+            list.iter()
+                .any(|d| d.alias == "venues" && d.dataset == "venues-000.csv")
+        );
         let trades: Vec<_> = list.iter().filter(|d| d.alias == "trades").collect();
-        assert_eq!(trades.len(), 1, "trades-10m.parquet and trades-10m.csv should deduplicate");
+        assert_eq!(
+            trades.len(),
+            1,
+            "trades-10m.parquet and trades-10m.csv should deduplicate"
+        );
     }
 }

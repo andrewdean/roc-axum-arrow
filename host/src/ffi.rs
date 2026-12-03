@@ -1,5 +1,4 @@
-use crate::wire::{WireReader, WireWriter};
-use anyhow::bail;
+use crate::wire::{WireError, WireReader, WireWriter};
 use std::{
     alloc::{Layout, alloc, dealloc, realloc},
     ffi::c_void,
@@ -7,6 +6,7 @@ use std::{
     ptr, slice,
     sync::atomic::{AtomicIsize, Ordering},
 };
+use thiserror::Error;
 
 const HEADER_SIZE: usize = size_of::<usize>();
 const REFCOUNT_STATIC_DATA: isize = 0;
@@ -22,6 +22,16 @@ const CMD_PATCH_ELEMENTS: u8 = 2;
 const CMD_REPLACE_URL: u8 = 3;
 
 const SUB_ISLAND: u8 = 1;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FfiWireError {
+    #[error(transparent)]
+    Wire(#[from] WireError),
+    #[error("unknown Wire HostCmd tag: {0}")]
+    UnknownCmdTag(u8),
+    #[error("unknown Wire HostSub tag: {0}")]
+    UnknownSubTag(u8),
+}
 
 // --- Roc 0.1.0 C-ABI runtime symbols (matches src/builtins/host_abi.zig ExternHostFns) ---
 
@@ -141,7 +151,7 @@ pub struct RocStepResult {
     pub wire_out: RocList,
 }
 
-// Compile-time ABI layout guards (inspired by Joy's `roc_platform_abi.rs`).
+// Compile-time ABI layout guards.
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<RocBox>() == 8);
@@ -228,6 +238,28 @@ impl RocList {
             if prev == 1 {
                 roc_dealloc(rc_ptr as *mut c_void, align_of::<usize>());
             }
+        }
+    }
+}
+
+/// Private RAII Drop guard over an owned `RocList` returned from FFI, keeping `#[repr(C)] RocList`
+/// trivial across the C-ABI while guaranteeing leak-free release on early `?` or unwind.
+struct OwnedRocList(Option<RocList>);
+
+impl OwnedRocList {
+    fn new(list: RocList) -> Self {
+        Self(Some(list))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_ref().map_or(&[], RocList::as_slice)
+    }
+}
+
+impl Drop for OwnedRocList {
+    fn drop(&mut self) {
+        if let Some(list) = self.0.take() {
+            list.free_owned();
         }
     }
 }
@@ -357,85 +389,73 @@ fn encode_event_wire(event: HostEvent<'_>) -> Vec<u8> {
     w.finish()
 }
 
-fn decode_step_wire(bytes: &[u8]) -> anyhow::Result<(Vec<HostCmd>, Vec<HostSub>)> {
+fn decode_cmd(r: &mut WireReader<'_>) -> Result<HostCmd, FfiWireError> {
+    match r.u8()? {
+        CMD_MINT_FLIGHT_TICKET => Ok(HostCmd::MintFlightTicket {
+            dataset: r.str()?,
+            filter: r.str()?,
+        }),
+        CMD_PATCH_ELEMENTS => Ok(HostCmd::PatchElements {
+            selector: r.str()?,
+            html: r.str()?,
+        }),
+        CMD_REPLACE_URL => Ok(HostCmd::ReplaceUrl { url: r.str()? }),
+        other => Err(FfiWireError::UnknownCmdTag(other)),
+    }
+}
+
+fn decode_sub(r: &mut WireReader<'_>) -> Result<HostSub, FfiWireError> {
+    match r.u8()? {
+        SUB_ISLAND => Ok(HostSub::Island {
+            id: r.str()?,
+            selector: r.str()?,
+            dataset: r.str()?,
+            filter: r.str()?,
+            render_key: r.str()?,
+            html_template: r.str()?,
+        }),
+        other => Err(FfiWireError::UnknownSubTag(other)),
+    }
+}
+
+fn decode_step_wire(bytes: &[u8]) -> Result<(Vec<HostCmd>, Vec<HostSub>), FfiWireError> {
     let mut r = WireReader::new(bytes);
 
     let cmd_count = r.u32()? as usize;
-    let mut cmds = Vec::with_capacity(cmd_count);
-    for _ in 0..cmd_count {
-        match r.u8()? {
-            CMD_MINT_FLIGHT_TICKET => {
-                let dataset = r.str()?;
-                let filter = r.str()?;
-                cmds.push(HostCmd::MintFlightTicket { dataset, filter });
-            }
-            CMD_PATCH_ELEMENTS => {
-                let selector = r.str()?;
-                let html = r.str()?;
-                cmds.push(HostCmd::PatchElements { selector, html });
-            }
-            CMD_REPLACE_URL => {
-                let url = r.str()?;
-                cmds.push(HostCmd::ReplaceUrl { url });
-            }
-            other => bail!("unknown Wire HostCmd tag: {other}"),
-        }
-    }
+    let cmds: Vec<HostCmd> = (0..cmd_count)
+        .map(|_| decode_cmd(&mut r))
+        .collect::<Result<_, _>>()?;
 
     let sub_count = r.u32()? as usize;
-    let mut subs = Vec::with_capacity(sub_count);
-    for _ in 0..sub_count {
-        match r.u8()? {
-            SUB_ISLAND => {
-                let id = r.str()?;
-                let selector = r.str()?;
-                let dataset = r.str()?;
-                let filter = r.str()?;
-                let render_key = r.str()?;
-                let html_template = r.str()?;
-                subs.push(HostSub::Island {
-                    id,
-                    selector,
-                    dataset,
-                    filter,
-                    render_key,
-                    html_template,
-                });
-            }
-            other => bail!("unknown Wire HostSub tag: {other}"),
-        }
-    }
+    let subs: Vec<HostSub> = (0..sub_count)
+        .map(|_| decode_sub(&mut r))
+        .collect::<Result<_, _>>()?;
 
     Ok((cmds, subs))
 }
 
-pub fn init_tea(flags_json: &str) -> anyhow::Result<TeaStepOutput> {
+fn finalize_step(out: RocStepResult) -> Result<TeaStepOutput, FfiWireError> {
+    let model = OwnedRocModel::from_raw(out.model);
+    let wire_out = OwnedRocList::new(out.wire_out);
+    let (cmds, subs) = decode_step_wire(wire_out.as_slice())?;
+    Ok(TeaStepOutput { model, cmds, subs })
+}
+
+pub fn init_tea(flags_json: &str) -> Result<TeaStepOutput, FfiWireError> {
     let mut w = WireWriter::new();
     w.str(flags_json);
     let flags_list = RocList::from_bytes(&w.finish());
     let out = unsafe { roc_init(flags_list) };
-    let model = OwnedRocModel::from_raw(out.model);
-    let decoded = decode_step_wire(out.wire_out.as_slice());
-    out.wire_out.free_owned();
-    let (cmds, subs) = decoded?;
-    Ok(TeaStepOutput { model, cmds, subs })
+    finalize_step(out)
 }
 
-pub fn update_tea(model: OwnedRocModel, event: HostEvent<'_>) -> anyhow::Result<TeaStepOutput> {
+pub fn update_tea(model: OwnedRocModel, event: HostEvent<'_>) -> Result<TeaStepOutput, FfiWireError> {
     let event_bytes = encode_event_wire(event);
     let event_list = RocList::from_bytes(&event_bytes);
     // Ownership of both `raw_model` and `event_list` transfers to Roc.
     let raw_model = model.into_raw();
     let out = unsafe { roc_update(raw_model, event_list) };
-    let next_model = OwnedRocModel::from_raw(out.model);
-    let decoded = decode_step_wire(out.wire_out.as_slice());
-    out.wire_out.free_owned();
-    let (cmds, subs) = decoded?;
-    Ok(TeaStepOutput {
-        model: next_model,
-        cmds,
-        subs,
-    })
+    finalize_step(out)
 }
 
 #[cfg(test)]
@@ -445,9 +465,8 @@ mod tests {
     #[test]
     fn roc_list_roundtrip_and_free() {
         let payload = b"hello roc 0.1.0";
-        let list = RocList::from_bytes(payload);
+        let list = OwnedRocList::new(RocList::from_bytes(payload));
         assert_eq!(list.as_slice(), payload);
-        list.free_owned();
     }
 
     #[test]
