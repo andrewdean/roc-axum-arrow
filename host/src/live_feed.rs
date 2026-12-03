@@ -114,7 +114,7 @@ impl LiveFeed {
                 };
 
                 // Every 3rd tick, cancel 1 older live row to exercise `0x03 Remove` CDC frames.
-                let remove = if tick_num % 3 == 0 {
+                let remove = if tick_num.is_multiple_of(3) {
                     recent.pop_front().map(|old| old.slice(0, 1))
                 } else {
                     None
@@ -127,10 +127,10 @@ impl LiveFeed {
                 let _ = tx.send(LiveDelta { upsert, remove });
             }
 
-            if let Ok(mut map) = channels_ref.lock() {
-                if map.get(&ds_owned).is_some_and(|cur| cur.receiver_count() == 0) {
-                    map.remove(&ds_owned);
-                }
+            if let Ok(mut map) = channels_ref.lock()
+                && map.get(&ds_owned).is_some_and(|cur| cur.receiver_count() == 0)
+            {
+                map.remove(&ds_owned);
             }
             sub_counter.fetch_sub(1, Ordering::Relaxed);
         });

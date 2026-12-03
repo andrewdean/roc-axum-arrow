@@ -33,7 +33,7 @@ use axum::{
         Html as AxumHtml, IntoResponse, Redirect,
         sse::{Event as SseEvent, KeepAlive, Sse},
     },
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use datastar::{
     axum::ReadSignals,
@@ -404,6 +404,8 @@ async fn serve() -> anyhow::Result<()> {
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/audit/recent", get(audit_recent))
         .route("/api/schema", get(api_schema))
+        .route("/api/query", post(api_query))
+        .route("/api/cedar/check", post(api_cedar_check))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
@@ -666,7 +668,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "1.6.0",
+            "version": "1.7.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -675,6 +677,8 @@ fn build_openapi_spec() -> serde_json::Value {
             "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
+            "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, or Parquet) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
             "/audit/recent": { "get": { "summary": "Recent Cedar authorization decisions from live ring buffer (Action::ViewAudit)", "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100, "maximum": 1000 } }], "responses": { "200": { "description": "Audit events JSON" }, "403": { "description": "Denied by Cedar" } } } },
             "/export": { "get": { "summary": "Ticket-authenticated + Cedar-authorized CSV or Zstd Parquet export", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "parquet"] } }], "responses": { "200": { "description": "Exported CSV/Parquet bytes" }, "401": { "description": "Invalid/expired HMAC ticket" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/ws/flight": { "get": { "summary": "Pre-upgrade HMAC + Cedar authenticated Binary Arrow IPC WebSocket (mode=paged|aggregate|summary|stream)", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "mode", "in": "query", "schema": { "type": "string", "enum": ["paged", "aggregate", "summary", "stream"] } }, { "name": "live", "in": "query", "schema": { "type": "boolean" } }], "responses": { "101": { "description": "WebSocket upgraded" }, "401": { "description": "Invalid/expired ticket" }, "403": { "description": "Origin or Cedar policy denied" } } } },
@@ -939,6 +943,292 @@ async fn api_schema(
         "principal": principal.subject,
         "role": principal.role,
         "tables": tables,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct ApiQueryParams {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiQueryBody {
+    sql: String,
+}
+
+/// Stateless authenticated Read-Only DataFusion / Arrow Flight SQL API (`POST /api/query`).
+/// Enforces Origin CSRF guard, rate limiting, JWT/Header AuthN, AWS Cedar `Action::"SqlQuery"`,
+/// per-table Cedar RLS+CLS `ViewTable` scoping, read-only SQL validation, and `QUERY_TIMEOUT_SECS`.
+/// Supports `format=json` (default), `ndjson`, `csv`, and `parquet`.
+async fn api_query(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    Query(q): Query<ApiQueryParams>,
+    Json(body): Json<ApiQueryBody>,
+) -> Result<axum::response::Response, StatusCode> {
+    if !is_allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let client_key = client_key_from_headers(&headers);
+    if let Err(retry_after) = app.security.export_limiter.check(&client_key) {
+        return Ok(too_many_requests_response(retry_after));
+    }
+
+    let query_str = raw_query.unwrap_or_default();
+    let principal = app.authn.authenticate(&headers, &query_str).await?;
+    let decision = app.authz.authorize_principal(
+        &principal.subject,
+        &principal.role,
+        AuthzAction::SqlQuery,
+        datafusion_engine::SQL_WORKBENCH_DATASET,
+        true,
+    );
+    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let cleaned_sql = match datafusion_engine::validate_readonly_sql(&body.sql) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("{err:#}") })),
+            )
+                .into_response());
+        }
+    };
+
+    let t0 = Instant::now();
+    let scopes = app
+        .authz
+        .sql_table_scopes(&principal.subject, &principal.role);
+    let sql_lower = cleaned_sql.to_ascii_lowercase();
+    let uses_host_virtual =
+        sql_lower.contains("audit_events") || sql_lower.contains("information_schema");
+    let max_rows = q.limit.unwrap_or(1_000).clamp(1, 50_000);
+
+    let (schema, batches) = if let Some(ch) = (!uses_host_virtual)
+        .then(|| app.flight_channel.clone())
+        .flatten()
+    {
+        let filter_json = serde_json::json!({ "sql": cleaned_sql }).to_string();
+        let ticket_payload = serde_json::json!({
+            "session_id": "api_query",
+            "principal": principal.subject,
+            "role": principal.role,
+            "dataset": datafusion_engine::SQL_WORKBENCH_DATASET,
+            "filter": filter_json,
+            "exp_unix": 0u64,
+            "sql_scopes": scopes,
+        });
+        let ticket_bytes =
+            serde_json::to_vec(&ticket_payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let res = tokio::time::timeout(app.query_timeout, async move {
+            let mut client = arrow_flight::FlightClient::new(ch);
+            let mut stream = client
+                .do_get(arrow_flight::Ticket::new(ticket_bytes))
+                .await?;
+            let mut schema_opt = None;
+            let mut batches = Vec::new();
+            while let Some(b) = futures_util::TryStreamExt::try_next(&mut stream).await? {
+                if schema_opt.is_none() {
+                    schema_opt = Some(b.schema());
+                }
+                if b.num_rows() > 0 {
+                    batches.push(b);
+                }
+            }
+            if schema_opt.is_none() {
+                schema_opt = stream.schema().cloned();
+            }
+            Ok::<_, anyhow::Error>((schema_opt, batches))
+        })
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+        match res {
+            Ok((Some(schema), batches)) => (schema, batches),
+            Ok((None, _)) => return Err(StatusCode::NO_CONTENT),
+            Err(err) => {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("{err:#}") })),
+                )
+                    .into_response());
+            }
+        }
+    } else {
+        let audit_tbl = if app.authz.can_view_audit(&principal.subject, &principal.role) {
+            app.authz.audit_record_batch().ok()
+        } else {
+            None
+        };
+        let res = tokio::time::timeout(
+            app.query_timeout,
+            app.df_engine
+                .execute_readonly_sql(&app.catalog, &cleaned_sql, &scopes, audit_tbl),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+        match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("{err:#}") })),
+                )
+                    .into_response());
+            }
+        }
+    };
+
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let format = q
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+
+    match format.as_str() {
+        "csv" => {
+            let data = DataCatalog::export_batches_to_csv(&batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+                data,
+            )
+                .into_response())
+        }
+        "parquet" => {
+            let data = DataCatalog::export_batches_to_parquet(schema, &batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                [(header::CONTENT_TYPE, "application/vnd.apache.parquet")],
+                data,
+            )
+                .into_response())
+        }
+        "ndjson" => {
+            let rows = DataCatalog::export_batches_to_json_rows(&schema, &batches, max_rows);
+            let mut out = String::new();
+            for row in rows {
+                if let Ok(line) = serde_json::to_string(&row) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            Ok((
+                [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+                out,
+            )
+                .into_response())
+        }
+        _ => {
+            let cols: Vec<serde_json::Value> = schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name(),
+                        "data_type": format!("{}", f.data_type()),
+                    })
+                })
+                .collect();
+            let rows = DataCatalog::export_batches_to_json_rows(&schema, &batches, max_rows);
+            let row_count = rows.len();
+            Ok(Json(serde_json::json!({
+                "principal": principal.subject,
+                "role": principal.role,
+                "row_count": row_count,
+                "elapsed_ms": elapsed_ms,
+                "columns": cols,
+                "rows": rows,
+            }))
+            .into_response())
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CedarCheckRequest {
+    #[serde(default)]
+    principal: String,
+    role: String,
+    action: String,
+    dataset: String,
+}
+
+/// Admin-only AWS Cedar policy dry-run simulator (`POST /api/cedar/check`).
+/// Gated by `Action::"ViewAudit"` (`403 Forbidden` for non-admin roles).
+async fn api_cedar_check(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    Json(req): Json<CedarCheckRequest>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let query_str = raw_query.unwrap_or_default();
+    let caller = app.authn.authenticate(&headers, &query_str).await?;
+    let gate = app.authz.authorize_principal(
+        &caller.subject,
+        &caller.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "query" => AuthzAction::Query,
+        "export" => AuthzAction::Export,
+        "livetape" | "live_tape" => AuthzAction::LiveTape,
+        "sqlquery" | "sql_query" => AuthzAction::SqlQuery,
+        "viewaudit" | "view_audit" => AuthzAction::ViewAudit,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let eff_principal = if req.principal.trim().is_empty() {
+        req.role.as_str()
+    } else {
+        req.principal.trim()
+    };
+    let decision = app
+        .authz
+        .authorize_principal(eff_principal, &req.role, action, &req.dataset, false);
+    let (decision_label, rls_predicates) = match decision {
+        crate::authz::AuthzDecision::AllowUnrestricted => ("allow", Vec::new()),
+        crate::authz::AuthzDecision::AllowWithRls(preds) => ("allow_rls", preds),
+        crate::authz::AuthzDecision::Deny => ("deny", Vec::new()),
+    };
+    let denied_columns = app
+        .authz
+        .denied_columns_partial(eff_principal, &req.role, &req.dataset)
+        .unwrap_or_default();
+    let caps = app
+        .authz
+        .capabilities_for_principal(eff_principal, &req.role, &req.dataset);
+
+    Ok(Json(serde_json::json!({
+        "principal": eff_principal,
+        "role": CedarAuthorizer::normalize_role(&req.role),
+        "action": req.action,
+        "dataset": req.dataset,
+        "decision": decision_label,
+        "rls_predicates": rls_predicates,
+        "denied_columns": denied_columns,
+        "capabilities": {
+            "can_query": caps.can_query,
+            "can_export": caps.can_export,
+            "can_live_tape": caps.can_live_tape,
+            "can_sql_query": caps.can_sql_query,
+        }
     })))
 }
 

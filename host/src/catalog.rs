@@ -734,6 +734,48 @@ impl DataCatalog {
         Ok(buf)
     }
 
+    /// Converts Arrow `RecordBatch`es into typed JSON row objects (capped at `max_rows`)
+    /// for stateless `POST /api/query?format=json|ndjson` responses.
+    pub fn export_batches_to_json_rows(
+        schema: &Schema,
+        batches: &[RecordBatch],
+        max_rows: usize,
+    ) -> Vec<serde_json::Value> {
+        let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let mut rows = Vec::new();
+        for batch in batches {
+            if rows.len() >= max_rows {
+                break;
+            }
+            let cols: Vec<TypedCol<'_>> = (0..batch.num_columns())
+                .map(|c| TypedCol::from_array(batch.column(c).as_ref()))
+                .collect();
+            let take = batch.num_rows().min(max_rows - rows.len());
+            for r in 0..take {
+                let mut obj = serde_json::Map::with_capacity(field_names.len());
+                for (c, &name) in field_names.iter().enumerate() {
+                    let val = match cols[c].cell(r) {
+                        CellValue::Null => serde_json::Value::Null,
+                        CellValue::Int(n) => serde_json::json!(n),
+                        CellValue::Float(f) => {
+                            if f.is_finite() {
+                                serde_json::json!(f)
+                            } else {
+                                serde_json::Value::Null
+                            }
+                        }
+                        CellValue::Bool(b) => serde_json::Value::Bool(b),
+                        CellValue::Date32(d) => serde_json::Value::String(date32_to_iso(d)),
+                        CellValue::Str(s) => serde_json::Value::String(s.to_owned()),
+                    };
+                    obj.insert(name.to_owned(), val);
+                }
+                rows.push(serde_json::Value::Object(obj));
+            }
+        }
+        rows
+    }
+
     /// Shared ticket-keyed `PagedQuery` cache (bounded 32 entries, 60s TTL) so multiple
     /// islands or tabs sharing `(dataset, filter)` reuse one filtered/sorted result.
     pub fn open_paged_cached(&self, source: &str, filter_json: &str) -> Result<Arc<PagedQuery>> {
@@ -1769,7 +1811,8 @@ fn parallel_string_sort(
     let chunk_batches = batches.len().div_ceil(n_workers);
 
     // Step 1: Parallel per-shard bucketing into `HashMap<String, Vec<u64>>` (aborts to None if high cardinality).
-    let shard_results: Vec<Option<(HashMap<String, Vec<u64>>, Vec<u64>)>> = std::thread::scope(|s| {
+    type BucketShard = (HashMap<String, Vec<u64>>, Vec<u64>);
+    let shard_results: Vec<Option<BucketShard>> = std::thread::scope(|s| {
         let handles: Vec<_> = batches
             .chunks(chunk_batches)
             .enumerate()
@@ -1826,11 +1869,9 @@ fn parallel_string_sort(
     // Step 2: Gather global sorted distinct keys, then concatenate matching buckets up to `limit`!
     let mut keys: Vec<String> = {
         let mut set = std::collections::BTreeSet::new();
-        for res in &shard_results {
-            if let Some((map, _)) = res {
-                for k in map.keys() {
-                    set.insert(k.clone());
-                }
+        for (map, _) in shard_results.iter().flatten() {
+            for k in map.keys() {
+                set.insert(k.clone());
             }
         }
         set.into_iter().collect()
@@ -1866,17 +1907,15 @@ fn parallel_string_sort(
     }
 
     // Nulls always sort last.
-    for res in &shard_results {
-        if let Some((_, nulls)) = res {
-            if let Some(lim) = limit {
-                let rem = lim.saturating_sub(out.len());
-                if rem == 0 {
-                    break;
-                }
-                out.extend_from_slice(&nulls[..nulls.len().min(rem)]);
-            } else {
-                out.extend_from_slice(nulls);
+    for (_, nulls) in shard_results.iter().flatten() {
+        if let Some(lim) = limit {
+            let rem = lim.saturating_sub(out.len());
+            if rem == 0 {
+                break;
             }
+            out.extend_from_slice(&nulls[..nulls.len().min(rem)]);
+        } else {
+            out.extend_from_slice(nulls);
         }
     }
 
@@ -1981,7 +2020,8 @@ fn aggregate_parallel(
     let n_workers = worker_count(batches.len());
     let chunk_batches = batches.len().div_ceil(n_workers);
 
-    let partials: Vec<(HashMap<String, (i64, f64)>, usize)> = std::thread::scope(|s| {
+    type PartialAgg = (HashMap<String, (i64, f64)>, usize);
+    let partials: Vec<PartialAgg> = std::thread::scope(|s| {
         let handles: Vec<_> = batches
             .chunks(chunk_batches)
             .map(|slice| {

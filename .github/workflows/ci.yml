@@ -15,6 +15,12 @@ jobs:
         with:
           install: true
 
+      - name: Lint Roc & Rust (roc check + cargo clippy -D warnings)
+        run: |
+          mise run roc-check
+          cargo clippy --manifest-path host/Cargo.toml -- -D warnings
+          cargo clippy --manifest-path flight-server/Cargo.toml -- -D warnings
+
       - name: Run Roc, Rust Host, and Arrow Flight unit tests
         run: mise run test
 

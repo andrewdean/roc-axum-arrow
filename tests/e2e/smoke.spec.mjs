@@ -223,6 +223,44 @@ async function run() {
   const schemaIex = await page.request.get(`${BASE_URL}/api/schema?role=iex_trader`);
   assert.equal(schemaIex.status(), 403, 'IEX Trader must receive 403 Forbidden on /api/schema');
 
+  // 7d. Stateless authenticated REST SQL API (`POST /api/query`) & Admin Cedar Simulator (`POST /api/cedar/check`)
+  const qEmea = await page.request.post(`${BASE_URL}/api/query?role=emea_desk&format=json`, {
+    data: { sql: 'SELECT * FROM accounts LIMIT 10' },
+  });
+  assert.equal(qEmea.status(), 200);
+  const qEmeaJson = await qEmea.json();
+  assert.ok(qEmeaJson.row_count > 0 && qEmeaJson.rows.every((r) => r.currency_code === 'EUR' || r.currency_code === 'GBP'), 'EMEA /api/query must enforce Cedar RLS');
+  assert.ok(qEmeaJson.columns.every((c) => c.name !== 'external_account_number'), 'EMEA /api/query must enforce Cedar CLS');
+
+  const qNdjson = await page.request.post(`${BASE_URL}/api/query?role=admin&format=ndjson`, {
+    data: { sql: 'SELECT venue, venue_name FROM venues ORDER BY venue' },
+  });
+  assert.equal(qNdjson.status(), 200);
+  const ndLines = (await qNdjson.text()).trim().split('\n');
+  assert.equal(ndLines.length, 4);
+
+  const qDrop = await page.request.post(`${BASE_URL}/api/query?role=admin`, {
+    data: { sql: 'DROP TABLE equities' },
+  });
+  assert.equal(qDrop.status(), 400, 'DROP TABLE must return 400 Bad Request on /api/query');
+
+  const qIex = await page.request.post(`${BASE_URL}/api/query?role=iex_trader`, {
+    data: { sql: 'SELECT 1' },
+  });
+  assert.equal(qIex.status(), 403, 'IEX Trader must receive 403 Forbidden on /api/query');
+
+  const simAdmin = await page.request.post(`${BASE_URL}/api/cedar/check?role=admin`, {
+    data: { principal: 'alice', role: 'emea_desk', action: 'Query', dataset: 'account-000.csv' },
+  });
+  assert.equal(simAdmin.status(), 200);
+  const simJson = await simAdmin.json();
+  assert.equal(simJson.decision, 'allow_rls');
+  assert.deepEqual(simJson.denied_columns, ['external_account_number']);
+  const simEmea = await page.request.post(`${BASE_URL}/api/cedar/check?role=emea_desk`, {
+    data: { role: 'admin', action: 'Query', dataset: 'account-000.csv' },
+  });
+  assert.equal(simEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/check');
+
   // 8. Pure-Roc Row Detail Inspector + Theme toggle (System -> Dark via CSS color-scheme + :has())
   await page.locator('#live-grid .ag-row').first().click();
   await page.waitForFunction(() => {

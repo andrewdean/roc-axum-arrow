@@ -137,10 +137,13 @@ struct JoinSpec {
     join_type: Option<String>,
 }
 
+type CachedCsvTable = (Arc<Schema>, Vec<RecordBatch>);
+type CsvCacheMap = Arc<RwLock<HashMap<PathBuf, CachedCsvTable>>>;
+
 #[derive(Clone)]
 struct DataFusionFlightService {
     data_dir: PathBuf,
-    csv_cache: Arc<RwLock<HashMap<PathBuf, (Arc<Schema>, Vec<RecordBatch>)>>>,
+    csv_cache: CsvCacheMap,
 }
 
 impl DataFusionFlightService {
@@ -1283,7 +1286,7 @@ impl FlightService for DataFusionFlightService {
                     {
                         break;
                     }
-                    if tick_num % 3 == 0
+                    if tick_num.is_multiple_of(3)
                         && let Some(old_raw) = recent.pop_front()
                     {
                         let rem_raw = old_raw.slice(0, 1);
