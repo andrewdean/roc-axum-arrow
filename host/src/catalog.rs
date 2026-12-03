@@ -687,6 +687,31 @@ impl DataCatalog {
         Ok(buf)
     }
 
+    /// Exports any Arrow `(Schema, Vec<RecordBatch>)` as a zero-copy Apache Arrow IPC Stream
+    /// (`application/vnd.apache.arrow.stream`, readable directly by PyArrow, Polars, DuckDB, and Arrow JS).
+    pub fn export_batches_to_arrow_ipc(
+        schema: Arc<Schema>,
+        batches: &[RecordBatch],
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &schema)?;
+            let mut written = 0usize;
+            for b in batches {
+                if written >= MAX_EXPORT_ROWS {
+                    break;
+                }
+                let take = (MAX_EXPORT_ROWS - written).min(b.num_rows());
+                if take > 0 {
+                    writer.write(&b.slice(0, take))?;
+                    written += take;
+                }
+            }
+            writer.finish()?;
+        }
+        Ok(buf)
+    }
+
     /// Exports the exact authorized filtered/sorted slice as CSV bytes (capped at `MAX_EXPORT_ROWS`).
     #[allow(dead_code)]
     pub fn export_filtered_csv(&self, source: &str, filter_json: &str) -> Result<Vec<u8>> {
@@ -2778,5 +2803,18 @@ mod tests {
             .unwrap();
         assert_eq!(empty_total, 0);
         assert!(empty_opt.is_none());
+    }
+
+    #[test]
+    fn export_batches_to_arrow_ipc_roundtrips_zero_copy() {
+        let catalog = workspace_catalog();
+        let (schema, batches) = catalog.cached_schema_and_batches("venues-000.csv").unwrap();
+        let bytes = DataCatalog::export_batches_to_arrow_ipc(schema.clone(), &batches).unwrap();
+        assert!(bytes.len() > 16);
+        let reader = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+            .expect("valid Arrow IPC stream");
+        assert_eq!(reader.schema().fields().len(), schema.fields().len());
+        let total_rows: usize = reader.map(|r| r.unwrap().num_rows()).sum();
+        assert_eq!(total_rows, 4);
     }
 }

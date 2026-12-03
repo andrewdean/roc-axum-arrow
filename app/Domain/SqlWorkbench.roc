@@ -168,6 +168,12 @@ SqlWorkbench :: {}.{
     encode_sql_filter : Str -> Str
     encode_sql_filter = |sql| "{\"sql\":\"${json_escape(sql)}\"}"
 
+    curl_command : Str, Str, Str -> Str
+    curl_command = |base_url, role_str, sql| {
+        payload = encode_sql_filter(sql).replace_each("'", "'\\''")
+        "curl -sS -X POST '${base_url}/api/query?format=json&role=${role_str}' -H 'Content-Type: application/json' -d '${payload}'"
+    }
+
     summary : State -> Str
     summary = |st|
         if st.explain {
@@ -183,6 +189,8 @@ expect SqlWorkbench.parse_preset("audit_summary") == Ok(AuditSummary)
 expect SqlWorkbench.parse_preset("top_symbols") == Ok(TopSymbols)
 expect SqlWorkbench.parse_preset("bad") == Err(UnknownFilter("bad"))
 expect SqlWorkbench.encode_sql_filter("SELECT \"a\"\nFROM equities") == "{\"sql\":\"SELECT \\\"a\\\"\\nFROM equities\"}"
+expect SqlWorkbench.curl_command("http://127.0.0.1:3000", "admin", "SELECT * FROM equities WHERE share_class = 'COMMON'").contains("/api/query?format=json&role=admin")
+expect SqlWorkbench.curl_command("http://127.0.0.1:3000", "admin", "SELECT 'x'").contains("'\\''x'\\''")
 expect SqlWorkbench.default_state.preset == VenueVwap
 expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "SELECT 1", explain: True }) == "EXPLAIN SELECT 1"
 expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "EXPLAIN SELECT 1", explain: True }) == "EXPLAIN SELECT 1"

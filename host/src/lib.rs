@@ -406,6 +406,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
         .route("/api/cedar/check", post(api_cedar_check))
+        .route("/api/cedar/validate", post(api_cedar_validate))
         .route("/export", get(export_filtered))
         .route("/session/{id}/stream", get(sse_stream))
         .route("/session/{id}/action/{*path}", any(handle_action))
@@ -668,19 +669,20 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "1.7.0",
+            "version": "1.8.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
             "/healthz": { "get": { "summary": "Kubernetes liveness probe", "responses": { "200": { "description": "Process alive" } } } },
             "/readyz": { "get": { "summary": "Kubernetes readiness probe (Cedar + Arrow Flight gRPC connectivity)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Upstream Arrow Flight unreachable" } } } },
-            "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
-            "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics", "responses": { "200": { "description": "Prometheus metrics text" } } } },
+            "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache/latency metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
+            "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
-            "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, or Parquet) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
+            "/api/cedar/validate": { "post": { "summary": "Admin-only AWS Cedar policy syntax validator & role permissions preview matrix (Action::ViewAudit)", "responses": { "200": { "description": "Candidate policy valid + preview matrix" }, "400": { "description": "Syntax error in candidate Cedar policy" }, "403": { "description": "Denied by Cedar" } } } },
             "/audit/recent": { "get": { "summary": "Recent Cedar authorization decisions from live ring buffer (Action::ViewAudit)", "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100, "maximum": 1000 } }], "responses": { "200": { "description": "Audit events JSON" }, "403": { "description": "Denied by Cedar" } } } },
-            "/export": { "get": { "summary": "Ticket-authenticated + Cedar-authorized CSV or Zstd Parquet export", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "parquet"] } }], "responses": { "200": { "description": "Exported CSV/Parquet bytes" }, "401": { "description": "Invalid/expired HMAC ticket" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
+            "/export": { "get": { "summary": "Ticket-authenticated + Cedar-authorized CSV, Zstd Parquet, or Arrow IPC stream export", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "parquet", "arrow"] } }], "responses": { "200": { "description": "Exported CSV/Parquet/Arrow IPC bytes" }, "401": { "description": "Invalid/expired HMAC ticket" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/ws/flight": { "get": { "summary": "Pre-upgrade HMAC + Cedar authenticated Binary Arrow IPC WebSocket (mode=paged|aggregate|summary|stream)", "parameters": [{ "name": "ticket", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "mode", "in": "query", "schema": { "type": "string", "enum": ["paged", "aggregate", "summary", "stream"] } }, { "name": "live", "in": "query", "schema": { "type": "boolean" } }], "responses": { "101": { "description": "WebSocket upgraded" }, "401": { "description": "Invalid/expired ticket" }, "403": { "description": "Origin or Cedar policy denied" } } } },
             "/login": { "get": { "summary": "Initiates OIDC Authorization Code + PKCE (S256) login redirect", "responses": { "307": { "description": "Redirect to IdP" }, "404": { "description": "OIDC not configured" } } } },
             "/auth/callback": { "get": { "summary": "Completes OIDC PKCE callback and sets HttpOnly auth_token cookie", "responses": { "307": { "description": "Signed in redirect" }, "401": { "description": "State/PKCE/JWT verification failed" } } } },
@@ -759,8 +761,9 @@ async fn render_prometheus_text(app: &AppState) -> String {
     let live_subscribers = app.live_feed.active_subscriber_count();
     let audit = app.authz.audit_stats();
     let flight_enabled = usize::from(app.flight_channel.is_some());
+    let lat = app.security.query_latency.snapshot();
 
-    format!(
+    let mut out = format!(
         concat!(
             "# HELP roc_arrow_active_sessions Active isolated TEA browser sessions.\n",
             "# TYPE roc_arrow_active_sessions gauge\n",
@@ -797,6 +800,8 @@ async fn render_prometheus_text(app: &AppState) -> String {
             "# HELP roc_arrow_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests.\n",
             "# TYPE roc_arrow_rate_limited_total counter\n",
             "roc_arrow_rate_limited_total {rate_limited}\n",
+            "# HELP roc_arrow_query_duration_ms End-to-end REST SQL and export execution latency in milliseconds.\n",
+            "# TYPE roc_arrow_query_duration_ms histogram\n",
         ),
         active_sessions = active_sessions,
         cached_datasets = cached_datasets,
@@ -811,7 +816,22 @@ async fn render_prometheus_text(app: &AppState) -> String {
         deny = audit.deny_total,
         flight_enabled = flight_enabled,
         rate_limited = app.security.total_rate_limited(),
-    )
+    );
+    use std::fmt::Write as _;
+    for (bound, c) in lat.bounds_ms.iter().zip(lat.cumulative_counts.iter()) {
+        let _ = writeln!(
+            &mut out,
+            "roc_arrow_query_duration_ms_bucket{{le=\"{bound}\"}} {c}"
+        );
+    }
+    let inf_count = lat.cumulative_counts.last().copied().unwrap_or(0);
+    let _ = writeln!(
+        &mut out,
+        "roc_arrow_query_duration_ms_bucket{{le=\"+Inf\"}} {inf_count}"
+    );
+    let _ = writeln!(&mut out, "roc_arrow_query_duration_ms_sum {:.3}", lat.sum_ms);
+    let _ = writeln!(&mut out, "roc_arrow_query_duration_ms_count {}", lat.count);
+    out
 }
 
 async fn metrics_prometheus(State(app): State<AppState>) -> impl IntoResponse {
@@ -870,6 +890,7 @@ async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> impl IntoRe
         "audit_log_file": app.authz.audit_log_path(),
         "rate_limited_total": app.security.total_rate_limited(),
         "query_timeout_secs": app.query_timeout.as_secs(),
+        "query_latency_ms": app.security.query_latency.snapshot(),
     }))
     .into_response()
 }
@@ -1085,7 +1106,9 @@ async fn api_query(
         }
     };
 
-    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let elapsed = t0.elapsed();
+    app.security.query_latency.observe(elapsed);
+    let elapsed_ms = (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let format = q
         .format
         .as_deref()
@@ -1107,6 +1130,15 @@ async fn api_query(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok((
                 [(header::CONTENT_TYPE, "application/vnd.apache.parquet")],
+                data,
+            )
+                .into_response())
+        }
+        "arrow" | "ipc" => {
+            let data = DataCatalog::export_batches_to_arrow_ipc(schema, &batches)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                [(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")],
                 data,
             )
                 .into_response())
@@ -1233,6 +1265,105 @@ async fn api_cedar_check(
 }
 
 #[derive(serde::Deserialize)]
+struct CedarValidateRequest {
+    policy: String,
+}
+
+/// Admin-only AWS Cedar policy syntax validator & permissions preview matrix (`POST /api/cedar/validate`).
+/// Compiles candidate `.cedar` text strictly in-memory without mutating the active PDP or audit logs.
+async fn api_cedar_validate(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    Json(req): Json<CedarValidateRequest>,
+) -> Result<axum::response::Response, StatusCode> {
+    if !is_allowed_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let query_str = raw_query.unwrap_or_default();
+    let caller = app.authn.authenticate(&headers, &query_str).await?;
+    let gate = app.authz.authorize_principal(
+        &caller.subject,
+        &caller.role,
+        AuthzAction::ViewAudit,
+        "__audit__",
+        true,
+    );
+    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    if req.policy.len() > 256 * 1024 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "valid": false,
+                "error": "candidate policy exceeds 256 KiB limit",
+            })),
+        )
+            .into_response());
+    }
+
+    let candidate = match CedarAuthorizer::from_policy_str(&req.policy) {
+        Ok(authz) => authz,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "valid": false,
+                    "error": format!("{err:#}"),
+                })),
+            )
+                .into_response());
+        }
+    };
+
+    let roles = ["admin", "emea_desk", "iex_trader"];
+    let datasets = [
+        "equity-000.csv",
+        "account-000.csv",
+        "trades-10m.csv",
+        "venues-000.csv",
+    ];
+    let mut preview = Vec::with_capacity(roles.len() * datasets.len());
+    for role in roles {
+        for ds in datasets {
+            let caps = candidate.capabilities_for_principal(role, role, ds);
+            let denied_cols = candidate
+                .denied_columns_partial(role, role, ds)
+                .unwrap_or_default();
+            let rls_count = match candidate.authorize_principal(
+                role,
+                role,
+                AuthzAction::Query,
+                ds,
+                false,
+            ) {
+                crate::authz::AuthzDecision::AllowWithRls(preds) => preds.len(),
+                _ => 0,
+            };
+            preview.push(serde_json::json!({
+                "role": role,
+                "dataset": ds,
+                "can_query": caps.can_query,
+                "can_export": caps.can_export,
+                "can_live_tape": caps.can_live_tape,
+                "can_sql_query": caps.can_sql_query,
+                "rls_predicate_count": rls_count,
+                "denied_columns": denied_cols,
+            }));
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "valid": true,
+        "policy_count": candidate.policy_count(),
+        "preview": preview,
+    }))
+    .into_response())
+}
+
+#[derive(serde::Deserialize)]
 struct ExportQuery {
     ticket: String,
     #[serde(default)]
@@ -1247,6 +1378,7 @@ async fn export_filtered(
     headers: HeaderMap,
     Query(q): Query<ExportQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
+    let t0 = Instant::now();
     let client_key = client_key_from_headers(&headers);
     if let Err(retry_after) = app.security.export_limiter.check(&client_key) {
         return Ok(too_many_requests_response(retry_after));
@@ -1390,6 +1522,14 @@ async fn export_filtered(
             "application/vnd.apache.parquet",
             format!("{stem}-filtered.parquet"),
         )
+    } else if format == "arrow" || format == "ipc" {
+        let data = DataCatalog::export_batches_to_arrow_ipc(schema, &batches)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (
+            data,
+            "application/vnd.apache.arrow.stream",
+            format!("{stem}-filtered.arrow"),
+        )
     } else {
         let data = DataCatalog::export_batches_to_csv(&batches)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1399,6 +1539,8 @@ async fn export_filtered(
             format!("{stem}-filtered.csv"),
         )
     };
+
+    app.security.query_latency.observe(t0.elapsed());
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
@@ -2041,11 +2183,16 @@ mod tests {
         assert!(text.contains("roc_arrow_audit_decisions_total{decision=\"deny\"}"));
         assert!(text.contains("roc_arrow_flight_enabled 0"));
         assert!(text.contains("roc_arrow_rate_limited_total 0"));
+        assert!(text.contains("# TYPE roc_arrow_query_duration_ms histogram"));
+        assert!(text.contains("roc_arrow_query_duration_ms_bucket{le=\"+Inf\"} 0"));
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
+        assert_eq!(spec["info"]["version"], "1.8.0");
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/schema"].is_object());
+        assert!(spec["paths"]["/api/query"].is_object());
+        assert!(spec["paths"]["/api/cedar/validate"].is_object());
         assert!(spec["paths"]["/audit/recent"].is_object());
         assert!(spec["paths"]["/ws/flight"].is_object());
     }

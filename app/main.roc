@@ -1424,6 +1424,16 @@ view_toolbar_node = |model| {
                                                 ],
                                                 [Html.text("Explain Plan")],
                                             ),
+                                            Html.button(
+                                                [
+                                                    Html.type_button,
+                                                    Html.id("copy-sql-curl-btn"),
+                                                    Html.class("sql-explain-btn"),
+                                                    Html.attr("title", "Copy authenticated POST /api/query cURL command"),
+                                                    Html.ds_on("click", "const sql = (document.getElementById('sql-editor')?.value ?? '').trim(); const body = JSON.stringify({ sql }).replaceAll(\"'\", \"'\\\\''\"); const cmd = \"curl -sS -X POST '\" + window.location.origin + \"/api/query?format=json&role=${Auth.role_to_str(model.role)}' -H 'Content-Type: application/json' -d '\" + body + \"'\"; navigator.clipboard && navigator.clipboard.writeText(cmd); evt.target.textContent = 'Copied!'; setTimeout(() => evt.target.textContent = 'Copy cURL', 1500)"),
+                                                ],
+                                                [Html.text("Copy cURL")],
+                                            ),
                                         ],
                                     ),
                                 ],
@@ -1963,6 +1973,7 @@ expect {
         and subscriptions(m2).is_empty()
         and view_toolbar(m1).contains("Run SQL")
         and view_toolbar(m1).contains("Explain Plan")
+        and view_toolbar(m1).contains("Copy cURL")
         and view_toolbar(m1).contains("Recent")
         and exp_spec.filter.contains("EXPLAIN SELECT * FROM accounts")
         and hist_spec.filter.contains("SELECT COUNT(*) AS n FROM equities")

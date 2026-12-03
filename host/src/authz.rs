@@ -174,6 +174,26 @@ impl CedarAuthorizer {
         })
     }
 
+    /// Compiles a candidate `.cedar` policy string in-memory without touching disk or audit logs
+    /// (used by Admin-only `POST /api/cedar/validate` dry-run linter).
+    pub fn from_policy_str(src: &str) -> Result<Self> {
+        let policy_set =
+            PolicySet::from_str(src).context("failed to parse candidate Cedar policy set")?;
+        let policy_count = policy_set.policies().count();
+        Ok(Self {
+            inner: Arc::new(RwLock::new(LoadedPolicies {
+                policy_set: Arc::new(policy_set),
+                policy_count,
+                source_label: "candidate:inline".to_owned(),
+                file_path: None,
+                last_stat: None,
+                last_src: src.to_owned(),
+                reload_count: 0,
+            })),
+            audit: AuditLogger::disabled(),
+        })
+    }
+
     pub fn audit_stats(&self) -> AuditStats {
         self.audit.stats()
     }
@@ -1266,5 +1286,28 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
             iex_scopes.get("venues").unwrap().denied_columns,
             vec!["fee_bps".to_owned(), "lit_market".to_owned()]
         );
+    }
+
+    #[test]
+    fn from_policy_str_validates_valid_and_rejects_invalid_cedar() {
+        let valid = r#"
+            permit (
+                principal in Role::"admin",
+                action in [Action::"Query", Action::"Export"],
+                resource is Row
+            );
+        "#;
+        let authz = CedarAuthorizer::from_policy_str(valid).expect("valid policy parses");
+        assert_eq!(authz.policy_count(), 1);
+        assert_eq!(
+            authz.authorize_principal("alice", "admin", AuthzAction::Query, "equity-000.csv", false),
+            AuthzDecision::AllowUnrestricted
+        );
+        assert_eq!(
+            authz.authorize_principal("bob", "iex_trader", AuthzAction::Query, "equity-000.csv", false),
+            AuthzDecision::Deny
+        );
+
+        assert!(CedarAuthorizer::from_policy_str("permit ( broken syntax").is_err());
     }
 }

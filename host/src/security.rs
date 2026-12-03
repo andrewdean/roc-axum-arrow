@@ -104,11 +104,83 @@ impl TokenBucketLimiter {
     }
 }
 
+pub const QUERY_LATENCY_BOUNDS_MS: [u64; 5] = [5, 25, 100, 500, 2000];
+
+/// Lock-free Prometheus-compatible latency histogram in milliseconds (`le` buckets + `_sum` + `_count`).
+#[derive(Clone)]
+pub struct LatencyHistogram {
+    // 5 finite upper bounds + 1 `+Inf` bucket (stored as non-cumulative per-bucket counts,
+    // summed monotonically on Prometheus snapshot).
+    buckets: Arc<[AtomicU64; 6]>,
+    sum_us: Arc<AtomicU64>,
+    count: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LatencySnapshot {
+    pub bounds_ms: Vec<u64>,
+    pub cumulative_counts: Vec<u64>,
+    pub count: u64,
+    pub sum_ms: f64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyHistogram {
+    pub fn new() -> Self {
+        Self {
+            buckets: Arc::new([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+            sum_us: Arc::new(AtomicU64::new(0)),
+            count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn observe(&self, dur: Duration) {
+        let us = dur.as_micros().min(u128::from(u64::MAX)) as u64;
+        let ms = dur.as_secs_f64() * 1_000.0;
+        let idx = QUERY_LATENCY_BOUNDS_MS
+            .iter()
+            .position(|&bound| ms <= bound as f64)
+            .unwrap_or(QUERY_LATENCY_BOUNDS_MS.len());
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> LatencySnapshot {
+        let mut cumulative = Vec::with_capacity(6);
+        let mut running = 0u64;
+        for b in self.buckets.iter() {
+            running += b.load(Ordering::Relaxed);
+            cumulative.push(running);
+        }
+        LatencySnapshot {
+            bounds_ms: QUERY_LATENCY_BOUNDS_MS.to_vec(),
+            cumulative_counts: cumulative,
+            count: self.count.load(Ordering::Relaxed),
+            sum_ms: (self.sum_us.load(Ordering::Relaxed) as f64) / 1_000.0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SecurityConfig {
     pub is_prod: bool,
+    pub access_log_json: bool,
     pub global_limiter: TokenBucketLimiter,
     pub export_limiter: TokenBucketLimiter,
+    pub query_latency: LatencyHistogram,
 }
 
 impl SecurityConfig {
@@ -133,10 +205,16 @@ impl SecurityConfig {
             TokenBucketLimiter::disabled()
         };
 
+        let access_log_json = std::env::var("ACCESS_LOG_JSON")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Self {
             is_prod,
+            access_log_json,
             global_limiter,
             export_limiter,
+            query_latency: LatencyHistogram::new(),
         }
     }
 
@@ -144,8 +222,10 @@ impl SecurityConfig {
     pub fn test_default() -> Self {
         Self {
             is_prod: false,
+            access_log_json: false,
             global_limiter: TokenBucketLimiter::disabled(),
             export_limiter: TokenBucketLimiter::new(1.0, 20.0),
+            query_latency: LatencyHistogram::new(),
         }
     }
 
@@ -211,8 +291,10 @@ pub async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let t0 = Instant::now();
     let req_id = sanitize_or_mint_request_id(req.headers());
-    let path = req.uri().path();
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path().to_owned();
     let skip_rate_limit =
         path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/metrics/prometheus";
 
@@ -256,6 +338,22 @@ pub async fn security_headers_middleware(
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
     }
+    if sec.access_log_json {
+        let ts_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let latency_ms = (t0.elapsed().as_secs_f64() * 1_000.0 * 100.0).round() / 100.0;
+        let line = serde_json::json!({
+            "ts_unix_ms": ts_unix_ms,
+            "request_id": req_id,
+            "method": method,
+            "path": path,
+            "status": resp.status().as_u16(),
+            "latency_ms": latency_ms,
+        });
+        eprintln!("{line}");
+    }
     resp
 }
 
@@ -294,5 +392,17 @@ mod tests {
             HeaderValue::from_static("bad<script>inject"),
         );
         assert_eq!(sanitize_or_mint_request_id(&h), "badscriptinject");
+    }
+
+    #[test]
+    fn latency_histogram_accumulates_monotonic_buckets() {
+        let hist = LatencyHistogram::new();
+        hist.observe(Duration::from_millis(2));
+        hist.observe(Duration::from_millis(40));
+        hist.observe(Duration::from_millis(3000));
+        let snap = hist.snapshot();
+        assert_eq!(snap.count, 3);
+        assert_eq!(snap.cumulative_counts, vec![1, 1, 2, 2, 2, 3]);
+        assert!(snap.sum_ms >= 3042.0);
     }
 }

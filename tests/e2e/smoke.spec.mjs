@@ -239,6 +239,18 @@ async function run() {
   const ndLines = (await qNdjson.text()).trim().split('\n');
   assert.equal(ndLines.length, 4);
 
+  // Zero-copy Apache Arrow IPC stream format on POST /api/query?format=arrow
+  const qArrow = await page.request.post(`${BASE_URL}/api/query?role=admin&format=arrow`, {
+    data: { sql: 'SELECT venue, venue_name FROM venues ORDER BY venue' },
+  });
+  assert.equal(qArrow.status(), 200);
+  assert.ok(
+    (qArrow.headers()['content-type'] || '').includes('application/vnd.apache.arrow.stream'),
+    'expected Arrow IPC stream content-type',
+  );
+  const arrowBuf = await qArrow.body();
+  assert.ok(arrowBuf.length > 32 && arrowBuf[0] === 0xff && arrowBuf[1] === 0xff && arrowBuf[2] === 0xff && arrowBuf[3] === 0xff, 'expected Arrow IPC continuation marker');
+
   const qDrop = await page.request.post(`${BASE_URL}/api/query?role=admin`, {
     data: { sql: 'DROP TABLE equities' },
   });
@@ -260,6 +272,36 @@ async function run() {
     data: { role: 'admin', action: 'Query', dataset: 'account-000.csv' },
   });
   assert.equal(simEmea.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/check');
+
+  // Admin-only Cedar Policy Syntax Validator (`POST /api/cedar/validate`)
+  const valOk = await page.request.post(`${BASE_URL}/api/cedar/validate?role=admin`, {
+    data: { policy: 'permit (principal in Role::"admin", action == Action::"Query", resource is Row);' },
+  });
+  assert.equal(valOk.status(), 200);
+  const valOkJson = await valOk.json();
+  assert.equal(valOkJson.valid, true);
+  assert.equal(valOkJson.policy_count, 1);
+  assert.ok(Array.isArray(valOkJson.preview) && valOkJson.preview.length === 12);
+  assert.ok(valOkJson.preview.some((p) => p.role === 'admin' && p.dataset === 'equity-000.csv' && p.can_query === true));
+
+  const valBad = await page.request.post(`${BASE_URL}/api/cedar/validate?role=admin`, {
+    data: { policy: 'permit ( invalid cedar' },
+  });
+  assert.equal(valBad.status(), 400);
+  const valBadJson = await valBad.json();
+  assert.equal(valBadJson.valid, false);
+
+  const valDenied = await page.request.post(`${BASE_URL}/api/cedar/validate?role=emea_desk`, {
+    data: { policy: 'permit (principal, action, resource);' },
+  });
+  assert.equal(valDenied.status(), 403, 'EMEA Desk must receive 403 Forbidden on /api/cedar/validate');
+
+  // Verify SQL Workbench Copy cURL button and KPI Export Arrow link render cleanly
+  assert.ok(await page.locator('#copy-sql-curl-btn').isVisible(), 'expected Copy cURL button in SQL Workbench');
+  assert.ok(
+    await page.locator('#live-kpi a.export-link', { hasText: 'Export Arrow' }).isVisible(),
+    'expected Export Arrow link in KPI strip',
+  );
 
   // 8. Pure-Roc Row Detail Inspector + Theme toggle (System -> Dark via CSS color-scheme + :has())
   await page.locator('#live-grid .ag-row').first().click();
@@ -311,6 +353,8 @@ async function run() {
   assert.ok(promText.includes('# TYPE roc_arrow_cedar_policies gauge'), 'expected Prometheus gauge header');
   assert.ok(promText.includes('roc_arrow_audit_decisions_total{decision="allow_rls"}'), 'expected Prometheus audit decision counter');
   assert.ok(promText.includes('roc_arrow_rate_limited_total'), 'expected Prometheus rate-limit counter');
+  assert.ok(promText.includes('# TYPE roc_arrow_query_duration_ms histogram'), 'expected Prometheus query latency histogram');
+  assert.ok(/roc_arrow_query_duration_ms_count [1-9]/.test(promText), 'expected recorded query latency histogram samples');
 
   // 9. Verify zero console errors & zero external CDN requests
   assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(', ')}`);

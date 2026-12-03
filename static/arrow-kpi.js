@@ -212,6 +212,7 @@ class ArrowKpi extends HTMLElement {
 
     const csvHref = ticket ? `/export?ticket=${encodeURIComponent(ticket)}&format=csv` : '#';
     const pqHref = ticket ? `/export?ticket=${encodeURIComponent(ticket)}&format=parquet` : '#';
+    const arrowHref = ticket ? `/export?ticket=${encodeURIComponent(ticket)}&format=arrow` : '#';
 
     this.#mountEl.replaceChildren();
 
@@ -264,7 +265,13 @@ class ArrowKpi extends HTMLElement {
       pqA.download = '';
       pqA.textContent = 'Export Parquet';
 
-      meta.append(csvA, pqA);
+      const arrowA = document.createElement('a');
+      arrowA.className = 'export-link';
+      arrowA.href = arrowHref;
+      arrowA.download = '';
+      arrowA.textContent = 'Export Arrow';
+
+      meta.append(csvA, pqA, arrowA);
     } else if (ticket && !canExport) {
       const denied = document.createElement('span');
       denied.className = 'export-denied-badge';

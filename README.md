@@ -1,4 +1,4 @@
-# roc-axum-arrow (`v1.7.0`)
+# roc-axum-arrow (`v1.8.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
@@ -21,7 +21,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
 3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
 4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
-5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Schema Catalog` / `information_schema` + `GET /api/schema` + stateless `POST /api/query` JSON/NDJSON/CSV/Parquet + Admin-only `audit_events` / `POST /api/cedar/check` simulator + `Explain Plan` + `Recent` history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Schema Catalog` / `information_schema` + `GET /api/schema` + stateless `POST /api/query` JSON/NDJSON/CSV/Parquet/Arrow IPC + Admin-only `audit_events` / `POST /api/cedar/check` / `POST /api/cedar/validate` + `Explain Plan` + `Copy cURL` + `Recent` history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
 
 ---
 
@@ -31,7 +31,7 @@ Policies live in [policies/authz.cedar](policies/authz.cedar) (override via `CED
 
 | Role | Datasets & Row-Level Security (RLS) | Column-Level Security (CLS) | Actions |
 | :--- | :--- | :--- | :--- |
-| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/check`) |
+| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/check`, `/api/cedar/validate`) |
 | **`emea_desk`** | Equities (`voting_rights == true`), Accounts (`EUR`/`GBP`), Trades (`NYSE`/`BATS`), Venues | Hides `external_account_number` on `accounts` (grid, export, and SQL Workbench views) | `Query`, `Export`, `SqlQuery` (scoped RLS+CLS views); **`LiveTape` denied (`403`)** |
 | **`iex_trader`** | Equities (all), Accounts (`USD`), Trades (`IEX`), Venues | Hides `fee_bps`, `lit_market` on `trades` & `venues` | `Query`, `LiveTape`; **`Export` on trades & `SqlQuery` denied (`403`)** |
 
@@ -89,7 +89,7 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 116 unit & integration tests (80 Roc + 35 Rust host + 1 Arrow Flight gRPC)
+# Run all 121 unit & integration tests (82 Roc + 38 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -124,7 +124,8 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | `SESSION_IDLE_TTL_SECS` | `300` | Idle disconnected TEA session eviction timeout |
 | `QUERY_TIMEOUT_SECS` | `30` | Timeout for SQL Workbench queries & `/export` (`408 Request Timeout` / clean WS error) |
 | `RATE_LIMIT_RPS` | `0` *(off)* | Optional global per-client token-bucket rate limit (`429 Too Many Requests` + `Retry-After`) |
-| `EXPORT_RATE_LIMIT_RPM` | `60` | Per-client `/export` CSV/Parquet rate limit (requests/min, burst `20`) |
+| `EXPORT_RATE_LIMIT_RPM` | `60` | Per-client `/export` & `/api/query` rate limit (requests/min, burst `20`) |
+| `ACCESS_LOG_JSON` | `0` *(off)* | Set to `1` to emit structured JSON HTTP access logs (`request_id`, `method`, `path`, `status`, `latency_ms`) |
 | `DEV_REPLAY_FILE` | *(unset)* | Optional dev SSE action replay log (set automatically by `mise run dev`) |
 
 ---
@@ -134,7 +135,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 116 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 121 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |
