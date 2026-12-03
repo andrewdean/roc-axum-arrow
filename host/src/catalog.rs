@@ -186,6 +186,23 @@ enum CompiledPredicate {
     },
 }
 
+impl CompiledPredicate {
+    const fn col_idx(&self) -> usize {
+        match self {
+            Self::IsNull(c)
+            | Self::IsNotNull(c)
+            | Self::StrEq { col: c, .. }
+            | Self::StrNe { col: c, .. }
+            | Self::StrIn { col: c, .. }
+            | Self::IntCmp { col: c, .. }
+            | Self::FloatCmp { col: c, .. }
+            | Self::BoolEq { col: c, .. }
+            | Self::DateCmp { col: c, .. }
+            | Self::Generic { col: c, .. } => *c,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 enum CmpOp {
     Eq,
@@ -284,59 +301,54 @@ impl<'a> TypedCol<'a> {
 
     #[inline(always)]
     fn cell(&self, row: usize) -> CellValue<'a> {
-        if self.is_null(row) {
-            return CellValue::Null;
-        }
         match self {
-            Self::Int8(a) => CellValue::Int(a.value(row) as i64),
-            Self::Int16(a) => CellValue::Int(a.value(row) as i64),
-            Self::Int32(a) => CellValue::Int(a.value(row) as i64),
-            Self::Int64(a) => CellValue::Int(a.value(row)),
-            Self::UInt8(a) => CellValue::Int(a.value(row) as i64),
-            Self::UInt16(a) => CellValue::Int(a.value(row) as i64),
-            Self::UInt32(a) => CellValue::Int(a.value(row) as i64),
-            Self::UInt64(a) => CellValue::Int(a.value(row) as i64),
-            Self::Float32(a) => CellValue::Float(a.value(row) as f64),
-            Self::Float64(a) => CellValue::Float(a.value(row)),
-            Self::Bool(a) => CellValue::Bool(a.value(row)),
-            Self::Date32(a) => CellValue::Date32(a.value(row)),
-            Self::Utf8(a) => CellValue::Str(a.value(row)),
-            Self::LargeUtf8(a) => CellValue::Str(a.value(row)),
-            Self::Other => CellValue::Null,
+            Self::Int8(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::Int16(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::Int32(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::Int64(a) if !a.is_null(row) => CellValue::Int(a.value(row)),
+            Self::UInt8(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::UInt16(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::UInt32(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::UInt64(a) if !a.is_null(row) => CellValue::Int(a.value(row) as i64),
+            Self::Float32(a) if !a.is_null(row) => CellValue::Float(a.value(row) as f64),
+            Self::Float64(a) if !a.is_null(row) => CellValue::Float(a.value(row)),
+            Self::Bool(a) if !a.is_null(row) => CellValue::Bool(a.value(row)),
+            Self::Date32(a) if !a.is_null(row) => CellValue::Date32(a.value(row)),
+            Self::Utf8(a) if !a.is_null(row) => CellValue::Str(a.value(row)),
+            Self::LargeUtf8(a) if !a.is_null(row) => CellValue::Str(a.value(row)),
+            _ => CellValue::Null,
         }
     }
 
     /// Maps fixed-width scalar values to an order-preserving [`OrderKey`] (`None` if null).
     #[inline(always)]
     fn scalar_sort_key(&self, row: usize) -> Option<OrderKey> {
-        if self.is_null(row) {
-            return None;
+        match self {
+            Self::Int8(a) if !a.is_null(row) => Some(OrderKey::from_signed(a.value(row) as i64)),
+            Self::Int16(a) if !a.is_null(row) => Some(OrderKey::from_signed(a.value(row) as i64)),
+            Self::Int32(a) if !a.is_null(row) => Some(OrderKey::from_signed(a.value(row) as i64)),
+            Self::Int64(a) if !a.is_null(row) => Some(OrderKey::from_signed(a.value(row))),
+            Self::UInt8(a) if !a.is_null(row) => Some(OrderKey::from_unsigned(a.value(row) as u64)),
+            Self::UInt16(a) if !a.is_null(row) => {
+                Some(OrderKey::from_unsigned(a.value(row) as u64))
+            }
+            Self::UInt32(a) if !a.is_null(row) => {
+                Some(OrderKey::from_unsigned(a.value(row) as u64))
+            }
+            Self::UInt64(a) if !a.is_null(row) => Some(OrderKey::from_unsigned(a.value(row))),
+            Self::Float32(a) if !a.is_null(row) => Some(OrderKey::from_f64(a.value(row) as f64)),
+            Self::Float64(a) if !a.is_null(row) => Some(OrderKey::from_f64(a.value(row))),
+            Self::Bool(a) if !a.is_null(row) => Some(OrderKey::from_unsigned(a.value(row) as u64)),
+            Self::Date32(a) if !a.is_null(row) => Some(OrderKey::from_signed(a.value(row) as i64)),
+            _ => None,
         }
-        Some(match self {
-            Self::Int8(a) => OrderKey::from_signed(a.value(row) as i64),
-            Self::Int16(a) => OrderKey::from_signed(a.value(row) as i64),
-            Self::Int32(a) => OrderKey::from_signed(a.value(row) as i64),
-            Self::Int64(a) => OrderKey::from_signed(a.value(row)),
-            Self::UInt8(a) => OrderKey::from_unsigned(a.value(row) as u64),
-            Self::UInt16(a) => OrderKey::from_unsigned(a.value(row) as u64),
-            Self::UInt32(a) => OrderKey::from_unsigned(a.value(row) as u64),
-            Self::UInt64(a) => OrderKey::from_unsigned(a.value(row)),
-            Self::Float32(a) => OrderKey::from_f64(a.value(row) as f64),
-            Self::Float64(a) => OrderKey::from_f64(a.value(row)),
-            Self::Bool(a) => OrderKey::from_unsigned(a.value(row) as u64),
-            Self::Date32(a) => OrderKey::from_signed(a.value(row) as i64),
-            Self::Utf8(_) | Self::LargeUtf8(_) | Self::Other => return None,
-        })
     }
 
     #[inline(always)]
     fn str_val(&self, row: usize) -> Option<&'a str> {
-        if self.is_null(row) {
-            return None;
-        }
         match self {
-            Self::Utf8(a) => Some(a.value(row)),
-            Self::LargeUtf8(a) => Some(a.value(row)),
+            Self::Utf8(a) if !a.is_null(row) => Some(a.value(row)),
+            Self::LargeUtf8(a) if !a.is_null(row) => Some(a.value(row)),
             _ => None,
         }
     }
@@ -1416,9 +1428,8 @@ fn parallel_filter_locs(
     if batches.len() <= 1 {
         let mut out = Vec::new();
         for (b_idx, batch) in batches.iter().enumerate() {
-            let rows = filter_batch_indices(batch, predicates, grid_filters);
-            for r in rows {
-                out.push(RowLoc::pack(b_idx, r as usize));
+            for r in filtered_row_indices(batch, predicates, grid_filters) {
+                out.push(RowLoc::pack(b_idx, r));
                 if limit.is_some_and(|lim| out.len() >= lim) {
                     return out;
                 }
@@ -1427,27 +1438,45 @@ fn parallel_filter_locs(
         return out;
     }
 
-    let chunk_batches = shard_batch_size(batches.len());
-    let parts: Vec<Vec<RowLoc>> = batches
-        .par_chunks(chunk_batches)
-        .enumerate()
-        .map(|(w_idx, slice)| {
-            let start_b = w_idx * chunk_batches;
-            let mut local = Vec::new();
-            for (rel_b, batch) in slice.iter().enumerate() {
-                let b_idx = start_b + rel_b;
-                let rows = filter_batch_indices(batch, predicates, grid_filters);
-                local.extend(rows.into_iter().map(|r| RowLoc::pack(b_idx, r as usize)));
-                if let Some(lim) = limit
-                    && local.len() >= lim
-                {
-                    local.truncate(lim);
-                    break;
+    let parts: Vec<Vec<RowLoc>> = if limit.is_none() {
+        // Fine-grained per-batch work stealing balances Apple Silicon P-cores and E-cores.
+        batches
+            .par_iter()
+            .enumerate()
+            .map(|(b_idx, batch)| {
+                let mut local = Vec::with_capacity(batch.num_rows() / 16);
+                local.extend(
+                    filtered_row_indices(batch, predicates, grid_filters)
+                        .map(|r| RowLoc::pack(b_idx, r)),
+                );
+                local
+            })
+            .collect()
+    } else {
+        let chunk_batches = shard_batch_size(batches.len());
+        batches
+            .par_chunks(chunk_batches)
+            .enumerate()
+            .map(|(w_idx, slice)| {
+                let start_b = w_idx * chunk_batches;
+                let mut local = Vec::with_capacity(4_096);
+                for (rel_b, batch) in slice.iter().enumerate() {
+                    let b_idx = start_b + rel_b;
+                    local.extend(
+                        filtered_row_indices(batch, predicates, grid_filters)
+                            .map(|r| RowLoc::pack(b_idx, r)),
+                    );
+                    if let Some(lim) = limit
+                        && local.len() >= lim
+                    {
+                        local.truncate(lim);
+                        break;
+                    }
                 }
-            }
-            local
-        })
-        .collect();
+                local
+            })
+            .collect()
+    };
 
     concat_capped(parts, limit)
 }
@@ -1507,10 +1536,9 @@ fn parallel_scalar_sort(
                 if unfiltered {
                     local.extend((0..batch.num_rows()).map(|r| make_key_loc(&col, b_idx, r, desc)));
                 } else {
-                    let rows = filter_batch_indices(batch, predicates, grid_filters);
                     local.extend(
-                        rows.into_iter()
-                            .map(|r| make_key_loc(&col, b_idx, r as usize, desc)),
+                        filtered_row_indices(batch, predicates, grid_filters)
+                            .map(|r| make_key_loc(&col, b_idx, r, desc)),
                     );
                 }
             }
@@ -1619,7 +1647,7 @@ fn parallel_string_sort(
     let chunk_batches = shard_batch_size(batches.len());
 
     type BucketShard = (HashMap<String, Vec<RowLoc>>, Vec<RowLoc>);
-    let shard_results: Option<Vec<BucketShard>> = batches
+    let raw_shards: Vec<Option<BucketShard>> = batches
         .par_chunks(chunk_batches)
         .enumerate()
         .map(|(w_idx, slice)| {
@@ -1629,33 +1657,49 @@ fn parallel_string_sort(
             for (rel_b, batch) in slice.iter().enumerate() {
                 let b_idx = start_b + rel_b;
                 let col = TypedCol::from_array(batch.column(col_idx).as_ref());
-                let mut push_row = |r: usize| -> bool {
+                let mut push_str = |r: usize, sv: &str| -> bool {
                     let loc = RowLoc::pack(b_idx, r);
-                    match col.str_val(r) {
-                        Some(sv) => {
-                            if let Some(vec) = buckets.get_mut(sv) {
-                                vec.push(loc);
-                            } else {
-                                if buckets.len() >= MAX_BUCKET_CARDINALITY {
-                                    return false;
-                                }
-                                buckets.insert(sv.to_owned(), vec![loc]);
-                            }
+                    if let Some(vec) = buckets.get_mut(sv) {
+                        vec.push(loc);
+                    } else {
+                        if buckets.len() >= MAX_BUCKET_CARDINALITY {
+                            return false;
                         }
-                        None => nulls.push(loc),
+                        buckets.insert(sv.to_owned(), vec![loc]);
                     }
                     true
                 };
                 if unfiltered {
-                    for r in 0..batch.num_rows() {
-                        if !push_row(r) {
-                            return None;
+                    match col {
+                        TypedCol::Utf8(arr) if arr.nulls().is_none() => {
+                            for r in 0..arr.len() {
+                                if !push_str(r, arr.value(r)) {
+                                    return None;
+                                }
+                            }
+                        }
+                        _ => {
+                            for r in 0..batch.num_rows() {
+                                match col.str_val(r) {
+                                    Some(sv) => {
+                                        if !push_str(r, sv) {
+                                            return None;
+                                        }
+                                    }
+                                    None => nulls.push(RowLoc::pack(b_idx, r)),
+                                }
+                            }
                         }
                     }
                 } else {
-                    for r in filter_batch_indices(batch, predicates, grid_filters) {
-                        if !push_row(r as usize) {
-                            return None;
+                    for r in filtered_row_indices(batch, predicates, grid_filters) {
+                        match col.str_val(r) {
+                            Some(sv) => {
+                                if !push_str(r, sv) {
+                                    return None;
+                                }
+                            }
+                            None => nulls.push(RowLoc::pack(b_idx, r)),
                         }
                     }
                 }
@@ -1664,7 +1708,7 @@ fn parallel_string_sort(
         })
         .collect();
 
-    let Some(shards) = shard_results else {
+    let Some(shards) = raw_shards.into_iter().collect::<Option<Vec<_>>>() else {
         return parallel_multi_col_sort(batches, &[(col_idx, desc)], predicates, grid_filters, limit);
     };
 
@@ -1856,10 +1900,9 @@ fn aggregate_parallel(
                         add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r);
                     }
                 } else {
-                    let rows = filter_batch_indices(batch, predicates, grid_filters);
-                    count += rows.len();
-                    for r in rows {
-                        add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r as usize);
+                    for r in filtered_row_indices(batch, predicates, grid_filters) {
+                        count += 1;
+                        add_row_to_agg(&mut local, &gcol, vcol.as_ref(), r);
                     }
                 }
             }
@@ -1903,12 +1946,10 @@ fn aggregate_sequential_limit(
             }
             total += take_n;
         } else {
-            let rows = filter_batch_indices(batch, predicates, grid_filters);
-            let take_n = (limit - total).min(rows.len());
-            for &r in &rows[..take_n] {
-                add_row_to_agg(&mut map, &gcol, vcol.as_ref(), r as usize);
+            for r in filtered_row_indices(batch, predicates, grid_filters).take(limit - total) {
+                add_row_to_agg(&mut map, &gcol, vcol.as_ref(), r);
+                total += 1;
             }
-            total += take_n;
         }
     }
     (map, total)
@@ -2142,57 +2183,221 @@ fn compile_predicate(schema: &Schema, pred: &Predicate) -> Option<CompiledPredic
     })
 }
 
+/// Self-contained per-batch bound predicate with column reference & nullability hoisted ONCE
+/// per batch, eliminating `Vec<TypedCol>` allocation, slice bounds checks, `TypedCol` enum
+/// dispatch, and null bitmap probes on non-null Arrow columns inside the inner row loop.
+enum BoundPredicate<'a> {
+    IsNull(TypedCol<'a>),
+    IsNotNull(TypedCol<'a>),
+    StrEqAsciiNonNull {
+        col: &'a StringArray,
+        needle: &'a str,
+    },
+    StrEqAsciiNullable {
+        col: &'a StringArray,
+        needle: &'a str,
+    },
+    StrNeAsciiNonNull {
+        col: &'a StringArray,
+        needle: &'a str,
+    },
+    StrNeAsciiNullable {
+        col: &'a StringArray,
+        needle: &'a str,
+    },
+    StrInNonNull {
+        col: &'a StringArray,
+        values_lower: &'a [String],
+    },
+    Int64CmpNonNull {
+        col: &'a Int64Array,
+        op: CmpOp,
+        target: i64,
+    },
+    Float64CmpNonNull {
+        col: &'a Float64Array,
+        op: CmpOp,
+        target: f64,
+    },
+    BoolEqNonNull {
+        col: &'a BooleanArray,
+        expected: bool,
+    },
+    DateCmpNonNull {
+        col: &'a Date32Array,
+        op: CmpOp,
+        target: i32,
+    },
+    Fallback {
+        col: TypedCol<'a>,
+        pred: &'a CompiledPredicate,
+    },
+}
+
+impl<'a> BoundPredicate<'a> {
+    fn bind(batch: &'a RecordBatch, pred: &'a CompiledPredicate) -> Self {
+        let col_idx = pred.col_idx();
+        let typed = TypedCol::from_array(batch.column(col_idx).as_ref());
+        match pred {
+            CompiledPredicate::IsNull(_) => Self::IsNull(typed),
+            CompiledPredicate::IsNotNull(_) => Self::IsNotNull(typed),
+            CompiledPredicate::StrEq { raw, .. } if raw.is_ascii() => match typed {
+                TypedCol::Utf8(a) if a.nulls().is_none() => Self::StrEqAsciiNonNull {
+                    col: a,
+                    needle: raw.as_str(),
+                },
+                TypedCol::Utf8(a) => Self::StrEqAsciiNullable {
+                    col: a,
+                    needle: raw.as_str(),
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::StrNe { raw, .. } if raw.is_ascii() => match typed {
+                TypedCol::Utf8(a) if a.nulls().is_none() => Self::StrNeAsciiNonNull {
+                    col: a,
+                    needle: raw.as_str(),
+                },
+                TypedCol::Utf8(a) => Self::StrNeAsciiNullable {
+                    col: a,
+                    needle: raw.as_str(),
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::StrIn { values_lower, .. } => match typed {
+                TypedCol::Utf8(a) if a.nulls().is_none() => Self::StrInNonNull {
+                    col: a,
+                    values_lower: values_lower.as_slice(),
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::IntCmp { op, target, .. } => match typed {
+                TypedCol::Int64(a) if a.nulls().is_none() => Self::Int64CmpNonNull {
+                    col: a,
+                    op: *op,
+                    target: *target,
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::FloatCmp { op, target, .. } => match typed {
+                TypedCol::Float64(a) if a.nulls().is_none() => Self::Float64CmpNonNull {
+                    col: a,
+                    op: *op,
+                    target: *target,
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::BoolEq { expected, .. } => match typed {
+                TypedCol::Bool(a) if a.nulls().is_none() => Self::BoolEqNonNull {
+                    col: a,
+                    expected: *expected,
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            CompiledPredicate::DateCmp { op, target, .. } => match typed {
+                TypedCol::Date32(a) if a.nulls().is_none() => Self::DateCmpNonNull {
+                    col: a,
+                    op: *op,
+                    target: *target,
+                },
+                _ => Self::Fallback { col: typed, pred },
+            },
+            _ => Self::Fallback { col: typed, pred },
+        }
+    }
+
+    #[inline(always)]
+    fn matches(&self, row: usize) -> bool {
+        match self {
+            Self::IsNull(c) => c.is_null(row),
+            Self::IsNotNull(c) => !c.is_null(row),
+            Self::StrEqAsciiNonNull { col, needle } => col.value(row).eq_ignore_ascii_case(needle),
+            Self::StrEqAsciiNullable { col, needle } => {
+                !col.is_null(row) && col.value(row).eq_ignore_ascii_case(needle)
+            }
+            Self::StrNeAsciiNonNull { col, needle } => !col.value(row).eq_ignore_ascii_case(needle),
+            Self::StrNeAsciiNullable { col, needle } => {
+                !col.is_null(row) && !col.value(row).eq_ignore_ascii_case(needle)
+            }
+            Self::StrInNonNull { col, values_lower } => {
+                let s = col.value(row);
+                values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))
+            }
+            Self::Int64CmpNonNull { col, op, target } => op.eval_ord(col.value(row).cmp(target)),
+            Self::Float64CmpNonNull { col, op, target } => {
+                let v = col.value(row);
+                match op {
+                    CmpOp::Eq => (v - *target).abs() < 1e-9,
+                    CmpOp::Ne => (v - *target).abs() >= 1e-9,
+                    CmpOp::Lt => v < *target,
+                    CmpOp::Lte => v <= *target,
+                    CmpOp::Gt => v > *target,
+                    CmpOp::Gte => v >= *target,
+                }
+            }
+            Self::BoolEqNonNull { col, expected } => col.value(row) == *expected,
+            Self::DateCmpNonNull { col, op, target } => op.eval_ord(col.value(row).cmp(target)),
+            Self::Fallback { col, pred } => eval_compiled_predicate(*col, row, pred),
+        }
+    }
+}
+
+/// Lazy row-index filter pipeline hoisting self-contained per-batch column bindings
+/// (`BoundPredicate`) and avoiding intermediate `Vec<u32>` heap allocations.
+fn filtered_row_indices<'a>(
+    batch: &'a RecordBatch,
+    predicates: &'a [CompiledPredicate],
+    grid_filters: &'a [(usize, serde_json::Value)],
+) -> impl Iterator<Item = usize> + 'a {
+    let bound: Vec<BoundPredicate<'a>> = predicates
+        .iter()
+        .map(|pred| BoundPredicate::bind(batch, pred))
+        .collect();
+    let bound_grid: Vec<(TypedCol<'a>, &'a serde_json::Value)> = grid_filters
+        .iter()
+        .map(|(col_idx, spec)| (TypedCol::from_array(batch.column(*col_idx).as_ref()), spec))
+        .collect();
+
+    (0..batch.num_rows()).filter(move |&row| {
+        bound.iter().all(|pred| pred.matches(row))
+            && bound_grid
+                .iter()
+                .all(|(col, spec)| eval_grid_filter(&col.cell(row), spec))
+    })
+}
+
 fn filter_batch_indices(
     batch: &RecordBatch,
     predicates: &[CompiledPredicate],
     grid_filters: &[(usize, serde_json::Value)],
 ) -> Vec<u32> {
-    let cols: Vec<TypedCol<'_>> = batch
-        .columns()
-        .iter()
-        .map(|c| TypedCol::from_array(c.as_ref()))
-        .collect();
-
-    (0..batch.num_rows())
-        .filter(|&row| {
-            predicates
-                .iter()
-                .all(|pred| eval_compiled_predicate(&cols, row, pred))
-                && grid_filters
-                    .iter()
-                    .all(|(col_idx, spec)| eval_grid_filter(&cols[*col_idx].cell(row), spec))
-        })
+    filtered_row_indices(batch, predicates, grid_filters)
         .map(|row| row as u32)
         .collect()
 }
 
 #[inline(always)]
-fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPredicate) -> bool {
+fn eval_compiled_predicate(col: TypedCol<'_>, row: usize, pred: &CompiledPredicate) -> bool {
     match pred {
-        CompiledPredicate::IsNull(c) => cols[*c].is_null(row),
-        CompiledPredicate::IsNotNull(c) => !cols[*c].is_null(row),
-        CompiledPredicate::StrIn { col, values_lower } => cols[*col]
+        CompiledPredicate::IsNull(_) => col.is_null(row),
+        CompiledPredicate::IsNotNull(_) => !col.is_null(row),
+        CompiledPredicate::StrIn { values_lower, .. } => col
             .str_val(row)
             .is_some_and(|s| values_lower.iter().any(|v| s.eq_ignore_ascii_case(v))),
         CompiledPredicate::StrEq {
-            col,
-            needle_lower,
-            raw,
-        } => cols[*col]
+            needle_lower, raw, ..
+        } => col
             .str_val(row)
             .is_some_and(|s| s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower)),
         CompiledPredicate::StrNe {
-            col,
-            needle_lower,
-            raw,
-        } => cols[*col]
+            needle_lower, raw, ..
+        } => col
             .str_val(row)
             .is_some_and(|s| !(s == raw.as_str() || s.eq_ignore_ascii_case(needle_lower))),
-        CompiledPredicate::IntCmp { col, op, target } => match cols[*col].cell(row) {
+        CompiledPredicate::IntCmp { op, target, .. } => match col.cell(row) {
             CellValue::Int(v) => op.eval_ord(v.cmp(target)),
             _ => false,
         },
-        CompiledPredicate::FloatCmp { col, op, target } => match cols[*col].cell(row) {
+        CompiledPredicate::FloatCmp { op, target, .. } => match col.cell(row) {
             CellValue::Float(v) => match op {
                 CmpOp::Eq => (v - *target).abs() < 1e-9,
                 CmpOp::Ne => (v - *target).abs() >= 1e-9,
@@ -2203,16 +2408,16 @@ fn eval_compiled_predicate(cols: &[TypedCol<'_>], row: usize, pred: &CompiledPre
             },
             _ => false,
         },
-        CompiledPredicate::BoolEq { col, expected } => match cols[*col] {
+        CompiledPredicate::BoolEq { expected, .. } => match col {
             TypedCol::Bool(a) => !a.is_null(row) && a.value(row) == *expected,
             _ => false,
         },
-        CompiledPredicate::DateCmp { col, op, target } => match cols[*col] {
+        CompiledPredicate::DateCmp { op, target, .. } => match col {
             TypedCol::Date32(a) => !a.is_null(row) && op.eval_ord(a.value(row).cmp(target)),
             _ => false,
         },
-        CompiledPredicate::Generic { col, op, val } => {
-            let cell = cols[*col].cell(row);
+        CompiledPredicate::Generic { op, val, .. } => {
+            let cell = col.cell(row);
             !matches!(cell, CellValue::Null)
                 && eval_text_op(&cell_to_display_string(&cell), *op, val)
         }
