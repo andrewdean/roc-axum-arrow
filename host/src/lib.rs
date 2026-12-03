@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(dead_code))]
 
+mod audit;
+mod authn;
 mod authz;
 mod catalog;
 mod datafusion_engine;
@@ -11,6 +13,8 @@ mod tickets;
 mod wire;
 
 use crate::{
+    audit::AuditLogger,
+    authn::{AuthenticatedPrincipal, JwtAuthenticator},
     authz::{AuthzAction, CedarAuthorizer},
     catalog::DataCatalog,
     datafusion_engine::DataFusionEngine,
@@ -67,7 +71,9 @@ pub(crate) struct ActiveIslandSub {
 
 pub(crate) struct SessionTeaState {
     model: Option<OwnedRocModel>,
+    principal: String,
     role: String,
+    role_locked: bool,
     active_subs: HashMap<String, ActiveIslandSub>,
     last_active: Instant,
 }
@@ -84,7 +90,9 @@ impl SessionHandle {
             sse_tx,
             tea: Mutex::new(SessionTeaState {
                 model: None,
+                principal: "admin".to_owned(),
                 role: "admin".to_owned(),
+                role_locked: false,
                 active_subs: HashMap::new(),
                 last_active: Instant::now(),
             }),
@@ -96,6 +104,7 @@ impl SessionHandle {
 pub(crate) struct AppState {
     pub(crate) sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
     pub(crate) signer: TicketSigner,
+    pub(crate) authn: JwtAuthenticator,
     pub(crate) authz: CedarAuthorizer,
     pub(crate) session_secret: Arc<Vec<u8>>,
     pub(crate) flight_channel: Option<Channel>,
@@ -275,17 +284,27 @@ async fn serve() -> anyhow::Result<()> {
             Arc::new(ReplayLog::open(path))
         });
 
+    let audit_path = std::env::var("AUDIT_LOG_FILE").ok();
+    let audit = AuditLogger::open(audit_path.as_deref())?;
+    if let Some(p) = audit.path_label() {
+        println!("[audit] writing structured Cedar JSONL audit trail to {p}");
+    }
+
     let cedar_path = std::env::var("CEDAR_POLICY_FILE").ok();
-    let authz = CedarAuthorizer::load(cedar_path.as_deref())?;
+    let authz = CedarAuthorizer::load_with_audit(cedar_path.as_deref(), audit)?;
     println!(
         "[cedar] loaded {} policies from {} (partial-eval RLS enabled)",
         authz.policy_count(),
         authz.source_label()
     );
 
+    let authn = JwtAuthenticator::from_env()?;
+    println!("[authn] mode={}", authn.mode_label());
+
     let state = AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
         signer: TicketSigner::new(secret.clone()),
+        authn,
         authz,
         session_secret: Arc::new(secret.into_bytes()),
         flight_channel,
@@ -332,7 +351,7 @@ async fn serve() -> anyhow::Result<()> {
                         "/sync-caps",
                         "{}",
                         "",
-                        "",
+                        None,
                     )
                     .await;
                 }
@@ -382,17 +401,14 @@ async fn sse_stream(
     if !is_valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let query_clone = raw_query.unwrap_or_default();
+    let principal = app.authn.authenticate(&headers, &query_clone).await?;
+
     let session = app.get_or_create_session(&session_id).await;
     let rx = session.sse_tx.subscribe();
 
     let app_clone = app.clone();
     let sid_clone = session_id.clone();
-    let query_clone = raw_query.unwrap_or_default();
-    let header_role = headers
-        .get("x-auth-role")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
     tokio::spawn(async move {
         let _ = run_http_action_with_boot(
             &app_clone,
@@ -400,7 +416,7 @@ async fn sse_stream(
             "/init",
             "{}",
             &query_clone,
-            &header_role,
+            Some(principal),
         )
         .await;
     });
@@ -420,6 +436,7 @@ async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
     let (query_cache_entries, query_cache_hits, query_cache_misses) =
         app.catalog.query_cache_stats();
     let live_subscribers = app.live_feed.active_subscriber_count();
+    let audit_stats = app.authz.audit_stats();
 
     Json(serde_json::json!({
         "active_sessions": active_sessions,
@@ -429,10 +446,15 @@ async fn metrics(State(app): State<AppState>) -> impl IntoResponse {
         "query_cache_misses": query_cache_misses,
         "live_subscribers": live_subscribers,
         "query_engine": if app.use_datafusion_paged { "datafusion" } else { "hybrid_datafusion_fast" },
+        "authn_mode": app.authn.mode_label(),
         "authz_engine": "cedar-4.15",
         "cedar_policies": app.authz.policy_count(),
         "cedar_source": app.authz.source_label(),
         "cedar_reloads": app.authz.reload_count(),
+        "audit_allow_total": audit_stats.allow_total,
+        "audit_allow_rls_total": audit_stats.allow_rls_total,
+        "audit_deny_total": audit_stats.deny_total,
+        "audit_log_file": app.authz.audit_log_path(),
     }))
 }
 
@@ -458,7 +480,8 @@ async fn export_filtered(
     // Authoritative AWS Cedar Export RBAC + RLS check (e.g. denies IEX Trader exporting 10M tape).
     let hardened_filter = app
         .authz
-        .enforce_filter_json(
+        .enforce_filter_json_for_principal(
+            &claims.principal,
             &claims.role,
             AuthzAction::Export,
             &claims.dataset,
@@ -591,19 +614,38 @@ async fn handle_action(
     if !is_valid_session_id(&session_id) {
         return StatusCode::BAD_REQUEST;
     }
-    let signals_json = signals.to_string();
     let path_owned = format!("/{path}");
-    let header_role = headers
-        .get("x-auth-role")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let auth_principal = if app.authn.is_jwt_enabled() {
+        match app.authn.authenticate(&headers, "").await {
+            Ok(p) => Some(p),
+            Err(status) => return status,
+        }
+    } else if headers.get("x-auth-role").is_some() {
+        app.authn.authenticate(&headers, "").await.ok()
+    } else {
+        None
+    };
+
+    // Block client-side role spoofing when authenticated via JWT or locked header role.
+    if path_owned == "/set-role" {
+        if auth_principal.as_ref().is_some_and(|p| p.role_locked) {
+            return StatusCode::FORBIDDEN;
+        }
+        if let Some(existing) = app.sessions.read().await.get(&session_id).cloned()
+            && existing.tea.lock().await.role_locked
+        {
+            return StatusCode::FORBIDDEN;
+        }
+    }
+
+    let signals_json = signals.to_string();
     match run_http_action_with_boot(
         &app,
         &session_id,
         &path_owned,
         &signals_json,
         "",
-        header_role,
+        auth_principal,
     )
     .await
     {
@@ -626,28 +668,41 @@ async fn run_http_action_with_boot(
     path: &str,
     signals_json: &str,
     boot_query: &str,
-    header_role: &str,
+    auth_principal: Option<AuthenticatedPrincipal>,
 ) -> anyhow::Result<()> {
     let session = app.get_or_create_session(session_id).await;
     let mut tea = session.tea.lock().await;
     tea.last_active = Instant::now();
 
-    // Keep host-tracked Cedar principal role synchronized with boot header/query & `/set-role`.
-    if tea.model.is_none() {
-        let boot_role = resolve_boot_role(header_role, boot_query);
-        tea.role = CedarAuthorizer::normalize_role(&boot_role);
+    // Keep host-tracked Cedar principal + role synchronized with JWT/header auth & `/set-role`.
+    if let Some(p) = auth_principal
+        && (tea.model.is_none() || p.role_locked)
+    {
+        tea.principal = p.subject;
+        tea.role = p.role;
+        tea.role_locked = p.role_locked;
+    } else if tea.model.is_none() {
+        let boot_role = resolve_boot_role("", boot_query);
+        let norm = CedarAuthorizer::normalize_role(&boot_role);
+        tea.principal = norm.clone();
+        tea.role = norm;
+        tea.role_locked = false;
     }
+
     if path == "/set-role"
+        && !tea.role_locked
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(signals_json)
         && let Some(r) = v.get("role").and_then(|x| x.as_str())
     {
-        tea.role = CedarAuthorizer::normalize_role(r);
+        let norm = CedarAuthorizer::normalize_role(r);
+        tea.role = norm.clone();
+        tea.principal = norm;
     }
 
     let force_resync = path == "/init" || path == "/refresh-tickets" || path == "/sync-caps";
     let can_live_tape = app
         .authz
-        .capabilities_for(&tea.role, LIVE_TAPE_DATASET)
+        .capabilities_for_principal(&tea.principal, &tea.role, LIVE_TAPE_DATASET)
         .can_live_tape;
     let can_live_tape_str = if can_live_tape { "true" } else { "false" };
 
@@ -724,7 +779,9 @@ async fn run_http_action_with_boot(
             let flags_owned = serde_json::json!({
                 "session_id": session_id,
                 "query": boot_query,
-                "role": header_role,
+                "role": tea.role,
+                "principal": tea.principal,
+                "role_locked": if tea.role_locked { "true" } else { "false" },
                 "can_live_tape": can_live_tape_str,
             })
             .to_string();
@@ -797,7 +854,8 @@ fn reconcile_subscriptions(
             html_template,
         } = sub;
 
-        let Ok(hardened_filter) = app.authz.enforce_filter_json(
+        let Ok(hardened_filter) = app.authz.enforce_filter_json_for_principal(
+            &tea.principal,
             &tea.role,
             AuthzAction::Query,
             &dataset,
@@ -807,13 +865,15 @@ fn reconcile_subscriptions(
             continue;
         };
 
-        let caps = app.authz.capabilities_for(&tea.role, &dataset);
+        let caps = app
+            .authz
+            .capabilities_for_principal(&tea.principal, &tea.role, &dataset);
         let can_export_str = if caps.can_export { "true" } else { "false" };
 
         seen_ids.insert(id.clone());
         let fingerprint = format!(
-            "{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}",
-            tea.role, caps.can_export, caps.can_live_tape
+            "{}\0{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}",
+            tea.principal, tea.role, caps.can_export, caps.can_live_tape
         );
 
         let unchanged = tea
@@ -829,8 +889,9 @@ fn reconcile_subscriptions(
         let ticket = if let Some(cached) = step_tickets.get(&ticket_key) {
             cached.clone()
         } else {
-            let Ok(minted) = app.signer.mint_for_role(
+            let Ok(minted) = app.signer.mint_for_principal(
                 session_id.to_owned(),
+                tea.principal.clone(),
                 tea.role.clone(),
                 dataset,
                 hardened_filter,
@@ -973,6 +1034,7 @@ mod tests {
         AppState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             signer: TicketSigner::new("test-secret"),
+            authn: JwtAuthenticator::disabled(),
             authz: CedarAuthorizer::load(None).expect("embedded cedar policies"),
             session_secret: Arc::new(b"test-secret".to_vec()),
             flight_channel: None,

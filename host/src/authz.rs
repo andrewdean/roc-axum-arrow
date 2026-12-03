@@ -6,6 +6,7 @@
 //! residual `.cedar` policies **once per ticket/query** into Arrow/DataFusion
 //! predicates pushed straight down into Parquet row-group pruning and vectorized scans.
 
+use crate::audit::{AuditLogger, AuditPredicate, AuditStats};
 use anyhow::{Context, Result};
 use cedar_policy::{
     Authorizer, Context as CedarContext, Decision, Effect, Entities, Entity, EntityId,
@@ -17,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, RwLock},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 const EMBEDDED_POLICIES: &str = include_str!("../../policies/authz.cedar");
@@ -93,12 +94,18 @@ fn file_stat_sig(path: &Path) -> Option<(SystemTime, u64)> {
 #[derive(Clone)]
 pub struct CedarAuthorizer {
     inner: Arc<RwLock<LoadedPolicies>>,
+    audit: AuditLogger,
 }
 
 impl CedarAuthorizer {
     /// Loads Cedar policies from `CEDAR_POLICY_FILE`, or `policies/authz.cedar` if present,
     /// falling back to the embedded `policies/authz.cedar` compiled into the binary.
+    #[allow(dead_code)]
     pub fn load(override_path: Option<&str>) -> Result<Self> {
+        Self::load_with_audit(override_path, AuditLogger::disabled())
+    }
+
+    pub fn load_with_audit(override_path: Option<&str>, audit: AuditLogger) -> Result<Self> {
         let (src, label, file_path) = if let Some(p) = override_path.filter(|s| !s.trim().is_empty())
         {
             let pb = PathBuf::from(p);
@@ -134,7 +141,16 @@ impl CedarAuthorizer {
                 last_src: src,
                 reload_count: 0,
             })),
+            audit,
         })
+    }
+
+    pub fn audit_stats(&self) -> AuditStats {
+        self.audit.stats()
+    }
+
+    pub fn audit_log_path(&self) -> Option<&str> {
+        self.audit.path_label()
     }
 
     pub fn policy_count(&self) -> usize {
@@ -220,22 +236,101 @@ impl CedarAuthorizer {
     }
 
     /// Evaluates Cedar policies for `(role, action, dataset)` using partial evaluation.
-    /// Known: principal (`User::<role>` in `Role::<role>`), `action`, and `resource.dataset`.
-    /// Unknown: row-level columns (`voting_rights`, `currency_code`, `venue`, ...).
+    #[allow(dead_code)]
     pub fn authorize_dataset(
         &self,
         role: &str,
         action: AuthzAction,
         dataset: &str,
     ) -> AuthzDecision {
+        self.authorize_principal(role, role, action, dataset, false)
+    }
+
+    /// Evaluates Cedar policies for `(User::<principal> in Role::<role>, action, dataset)`
+    /// using partial evaluation, optionally emitting a structured JSONL audit log entry.
+    pub fn authorize_principal(
+        &self,
+        principal: &str,
+        role: &str,
+        action: AuthzAction,
+        dataset: &str,
+        record_audit: bool,
+    ) -> AuthzDecision {
+        let t0 = Instant::now();
         let _ = self.reload_if_changed();
+        let norm_role = Self::normalize_role(role);
+        let eff_principal = if principal.trim().is_empty() {
+            norm_role.as_str()
+        } else {
+            principal.trim()
+        };
+
+        let decision = self.eval_partial(eff_principal, &norm_role, action, dataset);
+
+        if record_audit {
+            let latency_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            match &decision {
+                AuthzDecision::AllowUnrestricted => {
+                    self.audit.record(
+                        eff_principal,
+                        &norm_role,
+                        action.cedar_id(),
+                        dataset,
+                        "allow",
+                        &[],
+                        latency_us,
+                    );
+                }
+                AuthzDecision::AllowWithRls(preds) => {
+                    let audit_preds: Vec<AuditPredicate<'_>> = preds
+                        .iter()
+                        .map(|p| AuditPredicate {
+                            col: &p.col,
+                            op: &p.op,
+                            val: &p.val,
+                        })
+                        .collect();
+                    self.audit.record(
+                        eff_principal,
+                        &norm_role,
+                        action.cedar_id(),
+                        dataset,
+                        "allow_rls",
+                        &audit_preds,
+                        latency_us,
+                    );
+                }
+                AuthzDecision::Deny => {
+                    self.audit.record(
+                        eff_principal,
+                        &norm_role,
+                        action.cedar_id(),
+                        dataset,
+                        "deny",
+                        &[],
+                        latency_us,
+                    );
+                }
+            }
+        }
+
+        decision
+    }
+
+    fn eval_partial(
+        &self,
+        principal: &str,
+        norm_role: &str,
+        action: AuthzAction,
+        dataset: &str,
+    ) -> AuthzDecision {
         let policy_set = match self.inner.read() {
             Ok(g) => g.policy_set.clone(),
             Err(_) => return AuthzDecision::Deny,
         };
 
-        let norm_role = Self::normalize_role(role);
-        let Ok((request, entities)) = build_partial_request(&norm_role, action, dataset) else {
+        let Ok((request, entities)) = build_partial_request(principal, norm_role, action, dataset)
+        else {
             return AuthzDecision::Deny;
         };
 
@@ -274,19 +369,29 @@ impl CedarAuthorizer {
     }
 
     /// Computes live action-level UI capabilities (`Query`, `Export`, `LiveTape`) for
-    /// `(role, dataset)` directly from the active Cedar policy set.
+    /// `(role, dataset)` directly from the active Cedar policy set (without polluting audit logs).
+    #[allow(dead_code)]
     pub fn capabilities_for(&self, role: &str, dataset: &str) -> ActionCapabilities {
+        self.capabilities_for_principal(role, role, dataset)
+    }
+
+    pub fn capabilities_for_principal(
+        &self,
+        principal: &str,
+        role: &str,
+        dataset: &str,
+    ) -> ActionCapabilities {
         ActionCapabilities {
             can_query: !matches!(
-                self.authorize_dataset(role, AuthzAction::Query, dataset),
+                self.authorize_principal(principal, role, AuthzAction::Query, dataset, false),
                 AuthzDecision::Deny
             ),
             can_export: !matches!(
-                self.authorize_dataset(role, AuthzAction::Export, dataset),
+                self.authorize_principal(principal, role, AuthzAction::Export, dataset, false),
                 AuthzDecision::Deny
             ),
             can_live_tape: !matches!(
-                self.authorize_dataset(role, AuthzAction::LiveTape, dataset),
+                self.authorize_principal(principal, role, AuthzAction::LiveTape, dataset, false),
                 AuthzDecision::Deny
             ),
         }
@@ -294,6 +399,7 @@ impl CedarAuthorizer {
 
     /// Authorizes `(role, action, dataset)` via Cedar and injects any required RLS
     /// predicates into `filter_json` before HMAC ticket signing (fail-closed on `Deny`).
+    #[allow(dead_code)]
     pub fn enforce_filter_json(
         &self,
         role: &str,
@@ -301,7 +407,20 @@ impl CedarAuthorizer {
         dataset: &str,
         filter_json: &str,
     ) -> std::result::Result<String, ()> {
-        match self.authorize_dataset(role, action, dataset) {
+        self.enforce_filter_json_for_principal(role, role, action, dataset, filter_json)
+    }
+
+    /// Authorizes `(User::<principal> in Role::<role>, action, dataset)` via Cedar, emits a
+    /// structured audit record, and injects any required RLS predicates into `filter_json`.
+    pub fn enforce_filter_json_for_principal(
+        &self,
+        principal: &str,
+        role: &str,
+        action: AuthzAction,
+        dataset: &str,
+        filter_json: &str,
+    ) -> std::result::Result<String, ()> {
+        match self.authorize_principal(principal, role, action, dataset, true) {
             AuthzDecision::Deny => Err(()),
             AuthzDecision::AllowUnrestricted => Ok(filter_json.to_owned()),
             AuthzDecision::AllowWithRls(rls_preds) => Ok(merge_rls_into_filter_json(
@@ -313,6 +432,7 @@ impl CedarAuthorizer {
 }
 
 fn build_partial_request(
+    principal: &str,
     role: &str,
     action: AuthzAction,
     dataset: &str,
@@ -323,7 +443,7 @@ fn build_partial_request(
     );
     let user_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("User")?,
-        EntityId::from_str(role)?,
+        EntityId::from_str(principal)?,
     );
     let action_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("Action")?,

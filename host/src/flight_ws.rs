@@ -6,7 +6,7 @@ use crate::{
     live_feed::LiveFeed,
     tickets::FlightTicketClaims,
 };
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_flight::{FlightClient, Ticket};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema;
@@ -98,10 +98,16 @@ pub async fn ws_flight_handler(
         AuthzAction::Query
     };
 
-    // Authoritative AWS Cedar RBAC + partial-eval RLS enforcement pre-upgrade.
+    // Authoritative AWS Cedar RBAC + partial-eval RLS enforcement pre-upgrade (with JSONL audit).
     let hardened_filter = app
         .authz
-        .enforce_filter_json(&claims.role, cedar_action, &claims.dataset, &claims.filter)
+        .enforce_filter_json_for_principal(
+            &claims.principal,
+            &claims.role,
+            cedar_action,
+            &claims.dataset,
+            &claims.filter,
+        )
         .map_err(|_| StatusCode::FORBIDDEN)?;
     if hardened_filter != claims.filter {
         claims.filter = hardened_filter;
@@ -132,6 +138,7 @@ pub async fn ws_flight_handler(
                     group_by,
                     price_col,
                     value_col,
+                    live,
                 )
                 .await
             }
@@ -187,9 +194,154 @@ fn inject_flight_rpc(ticket_bytes: &[u8], rpc: serde_json::Value) -> Vec<u8> {
     ticket_bytes.to_vec()
 }
 
+/// Strips the synthetic trailing `__cdc_op` column from an Arrow Flight `live_cdc` batch
+/// and returns `(FrameOp::Upsert | FrameOp::Remove, aligned_batch)`.
+fn split_flight_cdc_batch(
+    batch: &RecordBatch,
+    target_schema: &Arc<Schema>,
+) -> anyhow::Result<Option<(FrameOp, RecordBatch)>> {
+    if batch.num_rows() == 0 {
+        return Ok(None);
+    }
+    let ncols = batch.num_columns();
+    if ncols < target_schema.fields().len() + 1 {
+        return Ok(None);
+    }
+    let op_str = batch
+        .column(ncols - 1)
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()
+        .and_then(|a| (!a.is_null(0)).then(|| a.value(0)))
+        .unwrap_or("upsert");
+    let frame_op = if op_str == "remove" {
+        FrameOp::Remove
+    } else {
+        FrameOp::Upsert
+    };
+    let data_cols = batch.columns()[..target_schema.fields().len()].to_vec();
+    let aligned = RecordBatch::try_new(target_schema.clone(), data_cols)?;
+    Ok(Some((frame_op, aligned)))
+}
+
+fn read_agg_key(col: &dyn arrow_array::Array, row: usize) -> String {
+    if col.is_null(row) {
+        return "(null)".to_owned();
+    }
+    if let Some(a) = col.as_any().downcast_ref::<arrow_array::StringArray>() {
+        a.value(row).to_owned()
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int64Array>() {
+        a.value(row).to_string()
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow_array::BooleanArray>() {
+        a.value(row).to_string()
+    } else {
+        "(other)".to_owned()
+    }
+}
+
+fn read_agg_num(col: &dyn arrow_array::Array, row: usize) -> f64 {
+    if col.is_null(row) {
+        return 0.0;
+    }
+    if let Some(a) = col.as_any().downcast_ref::<arrow_array::Float64Array>() {
+        let v = a.value(row);
+        if v.is_finite() { v } else { 0.0 }
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int64Array>() {
+        a.value(row) as f64
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow_array::Float32Array>() {
+        let v = a.value(row) as f64;
+        if v.is_finite() { v } else { 0.0 }
+    } else if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int32Array>() {
+        a.value(row) as f64
+    } else {
+        0.0
+    }
+}
+
+fn build_live_agg_batch(
+    agg_schema: &Arc<Schema>,
+    buckets: &std::collections::HashMap<String, (i64, f64)>,
+) -> anyhow::Result<Option<RecordBatch>> {
+    let mut entries: Vec<(String, i64, f64)> = buckets
+        .iter()
+        .filter(|(_, (c, _))| *c > 0)
+        .map(|(k, &(c, t))| (k.clone(), c, t))
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if entries.len() > 20 {
+        let tail = entries.split_off(19);
+        let tc: i64 = tail.iter().map(|e| e.1).sum();
+        let ts: f64 = tail.iter().map(|e| e.2).sum();
+        entries.push(("Other".to_owned(), tc, ts));
+    }
+    let groups = arrow_array::StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
+    let counts = arrow_array::Int64Array::from_iter_values(entries.iter().map(|e| e.1));
+    let totals = arrow_array::Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+    Ok(Some(RecordBatch::try_new(
+        agg_schema.clone(),
+        vec![Arc::new(groups), Arc::new(counts), Arc::new(totals)],
+    )?))
+}
+
+async fn handle_flight_pushdown_page_msg(
+    ws: &mut WebSocket,
+    client: &mut FlightClient,
+    ticket_bytes: &[u8],
+    schema: &Arc<Schema>,
+    total_rows: usize,
+    writer: &mut StreamWriter<Vec<u8>>,
+    msg: Message,
+) -> anyhow::Result<bool> {
+    match msg {
+        Message::Text(txt) => {
+            let Ok(req) = serde_json::from_str::<PageRequest>(&txt) else {
+                return Ok(false);
+            };
+            let limit = req.end.saturating_sub(req.start).min(MAX_PAGE_ROWS);
+            if limit == 0 || req.start >= total_rows {
+                let frame = frame_page(req.req_id, &[]);
+                return Ok(ws.send(Message::Binary(frame.into())).await.is_err());
+            }
+            let page_ticket = inject_flight_rpc(
+                ticket_bytes,
+                serde_json::json!({
+                    "op": "page",
+                    "offset": req.start,
+                    "limit": limit,
+                }),
+            );
+            let mut pstream = client.do_get(Ticket::new(page_ticket)).await?;
+            let mut page_batches: Vec<RecordBatch> = Vec::new();
+            while let Some(b) = pstream.try_next().await? {
+                if b.num_rows() > 0 {
+                    let aligned = RecordBatch::try_new(schema.clone(), b.columns().to_vec())?;
+                    page_batches.push(aligned);
+                }
+            }
+            let frame = if page_batches.is_empty() {
+                frame_page(req.req_id, &[])
+            } else {
+                let combined = if page_batches.len() == 1 {
+                    page_batches.remove(0)
+                } else {
+                    arrow_select::concat::concat_batches(schema, &page_batches)?
+                };
+                writer.write(&combined)?;
+                let batch_bytes = std::mem::take(writer.get_mut());
+                frame_page(req.req_id, &batch_bytes)
+            };
+            Ok(ws.send(Message::Binary(frame.into())).await.is_err())
+        }
+        Message::Close(_) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 /// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
 /// supporting pushdown RPC across all four modes (`paged`, `aggregate`, `summary`, `stream`)
-/// with automatic fallback for generic third-party Flight servers.
+/// plus live CDC streaming (`live=true`) with automatic fallback for generic Flight servers.
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
@@ -200,9 +352,10 @@ pub async fn bridge_flight_to_ws(
     group_by: Option<String>,
     price_col: Option<String>,
     value_col: Option<String>,
+    live: bool,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let mut client = FlightClient::new(channel);
+    let mut client = FlightClient::new(channel.clone());
 
     match mode {
         Some("paged") => {
@@ -255,64 +408,68 @@ pub async fn bridge_flight_to_ws(
                     .get("total_rows")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
+
+                let mut live_stream = if live {
+                    let cdc_ticket =
+                        inject_flight_rpc(&ticket_bytes, serde_json::json!({ "op": "live_cdc" }));
+                    let mut live_client = FlightClient::new(channel.clone());
+                    live_client.do_get(Ticket::new(cdc_ticket)).await.ok()
+                } else {
+                    None
+                };
+                let live_active = live_stream.is_some();
+
                 let ready_json = format!(
-                    r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":false}}"#
+                    r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":{live_active}}}"#
                 );
                 if ws.send(Message::Text(ready_json.into())).await.is_err() {
                     return Ok(());
                 }
-                while let Some(Ok(msg)) = ws.recv().await {
-                    match msg {
-                        Message::Text(txt) => {
-                            let Ok(req) = serde_json::from_str::<PageRequest>(&txt) else {
-                                continue;
-                            };
-                            let limit = req.end.saturating_sub(req.start).min(MAX_PAGE_ROWS);
-                            if limit == 0 || req.start >= total_rows {
-                                let frame = frame_page(req.req_id, &[]);
-                                if ws.send(Message::Binary(frame.into())).await.is_err() {
+                loop {
+                    if let Some(lstream) = live_stream.as_mut() {
+                        tokio::select! {
+                            ws_msg = ws.recv() => {
+                                let Some(Ok(msg)) = ws_msg else { break; };
+                                if handle_flight_pushdown_page_msg(
+                                    &mut ws, &mut client, &ticket_bytes, &schema, total_rows, &mut writer, msg
+                                ).await? {
                                     break;
                                 }
-                                continue;
                             }
-                            let page_ticket = inject_flight_rpc(
-                                &ticket_bytes,
-                                serde_json::json!({
-                                    "op": "page",
-                                    "offset": req.start,
-                                    "limit": limit,
-                                }),
-                            );
-                            let mut pstream = client.do_get(Ticket::new(page_ticket)).await?;
-                            let mut page_batches: Vec<RecordBatch> = Vec::new();
-                            while let Some(b) = pstream.try_next().await? {
-                                if b.num_rows() > 0 {
-                                    // Zero-copy Arc re-wrap so schema metadata matches StreamWriter.
-                                    let aligned = RecordBatch::try_new(
-                                        schema.clone(),
-                                        b.columns().to_vec(),
-                                    )?;
-                                    page_batches.push(aligned);
+                            cdc_res = lstream.try_next() => {
+                                match cdc_res {
+                                    Ok(Some(cdc_batch)) => {
+                                        if let Some((op, aligned)) = split_flight_cdc_batch(&cdc_batch, &schema)? {
+                                            writer.write(&aligned)?;
+                                            let bytes = std::mem::take(writer.get_mut());
+                                            if ws.send(Message::Binary(frame_with_op(op, &bytes).into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        live_stream = None;
+                                    }
                                 }
                             }
-                            let frame = if page_batches.is_empty() {
-                                frame_page(req.req_id, &[])
-                            } else {
-                                let combined = if page_batches.len() == 1 {
-                                    page_batches.remove(0)
-                                } else {
-                                    arrow_select::concat::concat_batches(&schema, &page_batches)?
-                                };
-                                writer.write(&combined)?;
-                                let batch_bytes = std::mem::take(writer.get_mut());
-                                frame_page(req.req_id, &batch_bytes)
-                            };
-                            if ws.send(Message::Binary(frame.into())).await.is_err() {
-                                break;
-                            }
                         }
-                        Message::Close(_) => break,
-                        _ => {}
+                    } else {
+                        let Some(Ok(msg)) = ws.recv().await else {
+                            break;
+                        };
+                        if handle_flight_pushdown_page_msg(
+                            &mut ws,
+                            &mut client,
+                            &ticket_bytes,
+                            &schema,
+                            total_rows,
+                            &mut writer,
+                            msg,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
                     }
                 }
                 return Ok(());
@@ -369,19 +526,153 @@ pub async fn bridge_flight_to_ws(
                 .map(String::as_str)
                 == Some("aggregate")
             {
-                let total_rows: usize = schema
+                let mut total_rows: usize = schema
                     .metadata()
                     .get("total_rows")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
-                return send_aggregate_batch(
-                    &mut ws,
-                    &schema,
-                    batches.first(),
-                    total_rows,
-                    query_ms,
-                )
-                .await;
+                if !live {
+                    return send_aggregate_batch(
+                        &mut ws,
+                        &schema,
+                        batches.first(),
+                        total_rows,
+                        query_ms,
+                    )
+                    .await;
+                }
+
+                // Live CDC aggregate over Arrow Flight gRPC: seed buckets from initial pushdown
+                // batch and apply incremental `live_cdc` Upsert/Remove deltas live!
+                let mut buckets: std::collections::HashMap<String, (i64, f64)> =
+                    std::collections::HashMap::new();
+                if let Some(init_batch) = batches.first() {
+                    let g_col = init_batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>();
+                    let c_col = init_batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>();
+                    let t_col = init_batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float64Array>();
+                    if let (Some(g), Some(c), Some(t)) = (g_col, c_col, t_col) {
+                        for r in 0..init_batch.num_rows() {
+                            buckets.insert(g.value(r).to_owned(), (c.value(r), t.value(r)));
+                        }
+                    }
+                }
+
+                let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
+                let schema_bytes = std::mem::take(writer.get_mut());
+                if ws
+                    .send(Message::Binary(
+                        frame_with_op(FrameOp::Schema, &schema_bytes).into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                if let Some(init_b) = batches.first() {
+                    writer.write(init_b)?;
+                    let b_bytes = std::mem::take(writer.get_mut());
+                    if ws
+                        .send(Message::Binary(frame_with_op(FrameOp::Add, &b_bytes).into()))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+
+                let cdc_ticket =
+                    inject_flight_rpc(&ticket_bytes, serde_json::json!({ "op": "live_cdc" }));
+                let mut live_client = FlightClient::new(channel.clone());
+                let mut live_stream = live_client.do_get(Ticket::new(cdc_ticket)).await.ok();
+                let live_active = live_stream.is_some();
+                let ready_json = format!(
+                    r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":{live_active}}}"#
+                );
+                if ws.send(Message::Text(ready_json.into())).await.is_err() {
+                    return Ok(());
+                }
+
+                let val_col_name = value_col.as_deref().unwrap_or("");
+                let mut live_ticks: u64 = 0;
+                loop {
+                    if let Some(lstream) = live_stream.as_mut() {
+                        tokio::select! {
+                            ws_msg = ws.recv() => {
+                                match ws_msg {
+                                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                    _ => {}
+                                }
+                            }
+                            cdc_res = lstream.try_next() => {
+                                match cdc_res {
+                                    Ok(Some(cdc_batch)) if cdc_batch.num_rows() > 0 => {
+                                        let ncols = cdc_batch.num_columns();
+                                        let op_str = cdc_batch
+                                            .column(ncols - 1)
+                                            .as_any()
+                                            .downcast_ref::<arrow_array::StringArray>()
+                                            .and_then(|a| (!a.is_null(0)).then(|| a.value(0)))
+                                            .unwrap_or("upsert");
+                                        let sign: i64 = if op_str == "remove" { -1 } else { 1 };
+                                        let cdc_s = cdc_batch.schema();
+                                        if let Ok(g_idx) = cdc_s.index_of(&gb) {
+                                            let v_idx = (!val_col_name.is_empty())
+                                                .then(|| cdc_s.index_of(val_col_name).ok())
+                                                .flatten();
+                                            let g_arr = cdc_batch.column(g_idx);
+                                            let v_arr = v_idx.map(|i| cdc_batch.column(i));
+                                            for r in 0..cdc_batch.num_rows() {
+                                                let k = read_agg_key(g_arr.as_ref(), r);
+                                                let dv = v_arr
+                                                    .map(|a| read_agg_num(a.as_ref(), r))
+                                                    .unwrap_or(1.0);
+                                                let entry = buckets.entry(k).or_insert((0, 0.0));
+                                                entry.0 = (entry.0 + sign).max(0);
+                                                entry.1 = (entry.1 + (sign as f64) * dv).max(0.0);
+                                            }
+                                            if sign > 0 {
+                                                total_rows += cdc_batch.num_rows();
+                                            } else {
+                                                total_rows = total_rows.saturating_sub(cdc_batch.num_rows());
+                                            }
+                                            if let Some(updated_b) = build_live_agg_batch(&schema, &buckets)? {
+                                                writer.write(&updated_b)?;
+                                                let bytes = std::mem::take(writer.get_mut());
+                                                if ws.send(Message::Binary(frame_with_op(FrameOp::Upsert, &bytes).into())).await.is_err() {
+                                                    break;
+                                                }
+                                                live_ticks += 1;
+                                                let tick_json = format!(r#"{{"type":"tick","totalRows":{total_rows},"ticks":{live_ticks}}}"#);
+                                                if ws.send(Message::Text(tick_json.into())).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(_) => {
+                                        live_stream = None;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match ws.recv().await {
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                return Ok(());
             }
             let (agg_schema, batch_opt, total_rows) = df_engine
                 .aggregate_batches(schema, batches, &gb, value_col.as_deref())

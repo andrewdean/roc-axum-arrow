@@ -14,6 +14,8 @@ fn default_role() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlightTicketClaims {
     pub session_id: String,
+    #[serde(default)]
+    pub principal: String,
     #[serde(default = "default_role")]
     pub role: String,
     pub dataset: String,
@@ -46,6 +48,7 @@ impl TicketSigner {
     }
 
     /// Mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` binding the principal's Cedar role.
+    #[allow(dead_code)]
     pub fn mint_for_role(
         &self,
         session_id: String,
@@ -54,9 +57,25 @@ impl TicketSigner {
         filter: String,
         ttl_secs: u64,
     ) -> Result<String> {
+        let principal = role.clone();
+        self.mint_for_principal(session_id, principal, role, dataset, filter, ttl_secs)
+    }
+
+    /// Mints `<base64url(json_claims)>.<base64url(hmac_sha256)>` binding both the authenticated
+    /// principal (`User::"<principal>"`) and normalized Cedar `role`.
+    pub fn mint_for_principal(
+        &self,
+        session_id: String,
+        principal: String,
+        role: String,
+        dataset: String,
+        filter: String,
+        ttl_secs: u64,
+    ) -> Result<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let claims = FlightTicketClaims {
             session_id,
+            principal,
             role,
             dataset,
             filter,

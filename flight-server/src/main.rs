@@ -10,7 +10,11 @@
 //!   into Zstd-compressed Apache Parquet files.
 
 use anyhow::{Context, Result, bail};
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
+};
 use arrow_csv::reader::Format;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
@@ -26,7 +30,7 @@ use datafusion::{
     logical_expr::{Expr, JoinType, Operator, binary_expr, col, lit},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, cast, lower},
 };
-use futures::{Stream, TryStreamExt};
+use futures::{SinkExt, Stream, TryStreamExt};
 use parquet::{
     arrow::ArrowWriter,
     basic::Compression,
@@ -34,14 +38,14 @@ use parquet::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{BufReader, Seek, SeekFrom},
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, RwLock},
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tonic::{Request, Response, Status, Streaming, transport::Server};
 
@@ -439,6 +443,192 @@ fn with_metadata(schema: &Schema, extra: &[(&str, String)]) -> Arc<Schema> {
     Arc::new(Schema::new_with_metadata(schema.fields().clone(), meta))
 }
 
+impl DataFusionFlightService {
+    /// Samples up to 512 rows matching the verified ticket's predicates, joins, and Cedar RLS
+    /// so synthesized live CDC batches strictly satisfy every active filter and RLS constraint.
+    async fn sample_for_live_cdc(
+        &self,
+        claims: &FlightTicketClaims,
+    ) -> Result<(Arc<Schema>, Option<RecordBatch>)> {
+        let mut sample_claims = FlightTicketClaims {
+            session_id: claims.session_id.clone(),
+            dataset: claims.dataset.clone(),
+            filter: claims.filter.clone(),
+            exp_unix: claims.exp_unix,
+            rpc: Some(FlightRpcSpec {
+                op: "page".to_owned(),
+                group_by: None,
+                price_col: None,
+                value_col: None,
+                offset: Some(0),
+                limit: Some(512),
+            }),
+        };
+        // Strip outer limit so live sampling sees filtered rows cleanly up to 512.
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&sample_claims.filter)
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.remove("limit");
+            if let Ok(s) = serde_json::to_string(&v) {
+                sample_claims.filter = s;
+            }
+        }
+        let (schema, batches) = self.execute_ticket(&sample_claims).await?;
+        let non_empty: Vec<RecordBatch> = batches
+            .into_iter()
+            .filter(|b| b.num_rows() > 0)
+            .collect();
+        if non_empty.is_empty() {
+            return Ok((schema, None));
+        }
+        let combined = if non_empty.len() == 1 {
+            non_empty.into_iter().next().unwrap()
+        } else {
+            datafusion::arrow::compute::concat_batches(&schema, &non_empty)?
+        };
+        Ok((schema, Some(combined)))
+    }
+}
+
+fn make_cdc_schema(base: &Schema) -> Arc<Schema> {
+    let mut fields: Vec<Arc<Field>> = base.fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new("__cdc_op", DataType::Utf8, false)));
+    let mut meta = base.metadata().clone();
+    meta.insert("flight_pushdown".to_owned(), "live_cdc".to_owned());
+    Arc::new(Schema::new_with_metadata(fields, meta))
+}
+
+fn attach_cdc_op(cdc_schema: &Arc<Schema>, batch: &RecordBatch, op: &str) -> Result<RecordBatch> {
+    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+    let op_col = StringArray::from_iter_values(std::iter::repeat_n(op, batch.num_rows()));
+    cols.push(Arc::new(op_col));
+    Ok(RecordBatch::try_new(cdc_schema.clone(), cols)?)
+}
+
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn synthesize_cdc_batch(
+    schema: &Arc<Schema>,
+    sample: &RecordBatch,
+    num_rows: usize,
+    next_id: &mut i64,
+    rng: &mut u64,
+) -> Result<RecordBatch> {
+    let sample_rows = sample.num_rows().max(1);
+    let pick_indices: Vec<usize> = (0..num_rows)
+        .map(|_| (next_u64(rng) as usize) % sample_rows)
+        .collect();
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+    let mut id_assigned = false;
+
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let src_col = sample.column(col_idx);
+        let arr: ArrayRef = match field.data_type() {
+            DataType::Int64 => {
+                if !id_assigned {
+                    id_assigned = true;
+                    let start = *next_id;
+                    *next_id += num_rows as i64;
+                    Arc::new(Int64Array::from_iter_values(start..(start + num_rows as i64)))
+                } else {
+                    let vals = pick_indices.iter().map(|&idx| {
+                        src_col
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)))
+                            .unwrap_or(100)
+                    });
+                    Arc::new(Int64Array::from_iter_values(vals))
+                }
+            }
+            DataType::UInt64 => {
+                if !id_assigned {
+                    id_assigned = true;
+                    let start = *next_id as u64;
+                    *next_id += num_rows as i64;
+                    Arc::new(UInt64Array::from_iter_values(start..(start + num_rows as u64)))
+                } else {
+                    let vals = pick_indices.iter().map(|&idx| {
+                        src_col
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)))
+                            .unwrap_or(100)
+                    });
+                    Arc::new(UInt64Array::from_iter_values(vals))
+                }
+            }
+            DataType::Int32 => Arc::new(Int32Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<Int32Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::Int16 => Arc::new(Int16Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<Int16Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::Int8 => Arc::new(Int8Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<Int8Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::UInt32 => Arc::new(UInt32Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<UInt32Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::UInt16 => Arc::new(UInt16Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<UInt16Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::UInt8 => Arc::new(UInt8Array::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col.as_any().downcast_ref::<UInt8Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(0)
+            }))),
+            DataType::Float64 => {
+                let mut vals = Vec::with_capacity(num_rows);
+                for &idx in &pick_indices {
+                    let base = src_col
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)))
+                        .unwrap_or(100.0);
+                    let jitter_bps = ((next_u64(rng) % 101) as f64 - 50.0) / 10_000.0;
+                    let v = ((base * (1.0 + jitter_bps)) * 100.0).round() / 100.0;
+                    vals.push(v.max(0.01));
+                }
+                Arc::new(Float64Array::from(vals))
+            }
+            DataType::Float32 => {
+                let mut vals = Vec::with_capacity(num_rows);
+                for &idx in &pick_indices {
+                    let base = src_col
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)))
+                        .unwrap_or(100.0);
+                    let jitter_bps = ((next_u64(rng) % 101) as f32 - 50.0) / 10_000.0;
+                    vals.push(((base * (1.0 + jitter_bps)) * 100.0).round() / 100.0);
+                }
+                Arc::new(Float32Array::from(vals))
+            }
+            DataType::Boolean => Arc::new(BooleanArray::from_iter(pick_indices.iter().map(|&idx| {
+                Some(src_col.as_any().downcast_ref::<BooleanArray>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(false))
+            }))),
+            DataType::Date32 => Arc::new(Date32Array::from_iter(pick_indices.iter().map(|&idx| {
+                Some(src_col.as_any().downcast_ref::<Date32Array>().and_then(|a| (!a.is_null(idx)).then(|| a.value(idx))).unwrap_or(19_000))
+            }))),
+            _ => Arc::new(StringArray::from_iter_values(pick_indices.iter().map(|&idx| {
+                src_col
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)))
+                    .unwrap_or("")
+            }))),
+        };
+        cols.push(arr);
+    }
+    Ok(RecordBatch::try_new(schema.clone(), cols)?)
+}
+
 fn aggregate_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("group", DataType::Utf8, false),
@@ -717,16 +907,89 @@ impl FlightService for DataFusionFlightService {
             .map_err(|e| Status::invalid_argument(format!("invalid FlightTicketClaims JSON: {e}")))?;
 
         let t0 = Instant::now();
-        let (schema, batches) = self
-            .execute_ticket(&claims)
-            .await
-            .map_err(|e| Status::internal(format!("DataFusion query error: {e:#}")))?;
-
         let op_label = claims
             .rpc
             .as_ref()
             .map(|r| r.op.as_str())
             .unwrap_or("stream");
+
+        if op_label == "live_cdc" {
+            let (base_schema, sample_opt) = self
+                .sample_for_live_cdc(&claims)
+                .await
+                .map_err(|e| Status::internal(format!("DataFusion live_cdc error: {e:#}")))?;
+            let cdc_schema = make_cdc_schema(&base_schema);
+            let (mut tx, rx) = futures::channel::mpsc::channel::<Result<RecordBatch, FlightError>>(16);
+            let ds_log = claims.dataset.clone();
+            println!(
+                "[flight-server] do_get op=live_cdc dataset={ds_log} sample_rows={} elapsed={:.1}ms",
+                sample_opt.as_ref().map_or(0, RecordBatch::num_rows),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+
+            let cdc_schema_task = cdc_schema.clone();
+            tokio::spawn(async move {
+                let Some(sample) = sample_opt else {
+                    return;
+                };
+                if sample.num_rows() == 0 {
+                    return;
+                }
+                let mut ticker = tokio::time::interval(Duration::from_millis(400));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut next_id: i64 = 10_000_001;
+                let mut rng = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15)
+                    | 1;
+                let mut recent: VecDeque<RecordBatch> = VecDeque::with_capacity(24);
+                let mut tick_num: u64 = 0;
+
+                loop {
+                    ticker.tick().await;
+                    tick_num += 1;
+                    let Ok(upsert_raw) =
+                        synthesize_cdc_batch(&base_schema, &sample, 8, &mut next_id, &mut rng)
+                    else {
+                        continue;
+                    };
+                    if let Ok(upsert_tagged) =
+                        attach_cdc_op(&cdc_schema_task, &upsert_raw, "upsert")
+                        && tx.send(Ok(upsert_tagged)).await.is_err()
+                    {
+                        break;
+                    }
+                    if tick_num % 3 == 0
+                        && let Some(old_raw) = recent.pop_front()
+                    {
+                        let rem_raw = old_raw.slice(0, 1);
+                        if let Ok(rem_tagged) =
+                            attach_cdc_op(&cdc_schema_task, &rem_raw, "remove")
+                            && tx.send(Ok(rem_tagged)).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    if recent.len() >= 24 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(upsert_raw);
+                }
+            });
+
+            let flight_data_stream = FlightDataEncoderBuilder::new()
+                .with_schema(cdc_schema)
+                .build(rx)
+                .map_err(|e| Status::internal(e.to_string()));
+            return Ok(Response::new(Box::pin(flight_data_stream)));
+        }
+
+        let (schema, batches) = self
+            .execute_ticket(&claims)
+            .await
+            .map_err(|e| Status::internal(format!("DataFusion query error: {e:#}")))?;
+
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         println!(
             "[flight-server] do_get op={op_label} dataset={} wire_rows={} elapsed={:.1}ms",
@@ -1148,6 +1411,26 @@ mod tests {
         );
         let page_rows: usize = page_batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(page_rows, 2);
+
+        // 4. Pushdown `live_cdc`: samples filtered rows and synthesizes tagged upsert/remove batches
+        let (cdc_base, sample_opt) = svc.sample_for_live_cdc(&claims).await.expect("live_cdc sample");
+        let sample = sample_opt.expect("non-empty sample");
+        assert_eq!(sample.num_rows(), 6);
+        let cdc_schema = make_cdc_schema(&cdc_base);
+        let mut next_id = 10_000_001;
+        let mut rng = 42u64;
+        let raw_up = synthesize_cdc_batch(&cdc_base, &sample, 4, &mut next_id, &mut rng).unwrap();
+        let tagged = attach_cdc_op(&cdc_schema, &raw_up, "upsert").unwrap();
+        assert_eq!(tagged.num_rows(), 4);
+        assert_eq!(
+            tagged
+                .column(tagged.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "upsert"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

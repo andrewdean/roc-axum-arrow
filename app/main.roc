@@ -32,7 +32,9 @@ AppError : [
 
 Model : {
     session_id : Str,
+    principal : Str,
     role : Auth.Role,
+    role_locked : Bool,
     can_live_tape : Bool,
     active_view : ActiveView,
     grid_query_raw : Str,
@@ -473,6 +475,14 @@ init = |flags| {
         Ok(r) => r
         Err(_) => ""
     }
+    principal = match WireJson.get_str(flags, "principal") {
+        Ok(p) => p.trim()
+        Err(_) => ""
+    }
+    role_locked = match WireJson.get_str(flags, "role_locked") {
+        Ok("true") => True
+        _ => False
+    }
     can_live_tape = match WireJson.get_str(flags, "can_live_tape") {
         Ok("false") => False
         _ => True
@@ -481,7 +491,9 @@ init = |flags| {
     initial_view = enforce_live_cap(raw_view, can_live_tape)
     model = {
         session_id,
+        principal,
         role: initial_role,
+        role_locked,
         can_live_tape,
         active_view: initial_view,
         grid_query_raw: "",
@@ -516,31 +528,35 @@ update = |model, event| match event {
     }
 
     Event.HttpAction({ path: "/set-role", signals_json }) => {
-        raw_role = match WireJson.get_str(signals_json, "role") {
-            Ok(r) => r
-            Err(_) => signals_json
-        }
-        next_can_live = match WireJson.get_str(signals_json, "canLiveTape") {
-            Ok("false") => False
-            Ok("true") => True
-            _ => model.can_live_tape
-        }
-        match Auth.parse_role(raw_role) {
-            Ok(next_role) => {
-                next_view = enforce_live_cap(model.active_view, next_can_live)
-                next = {
-                    ..model,
-                    role: next_role,
-                    can_live_tape: next_can_live,
-                    active_view: next_view,
-                    selected_row: Err(NoneSelected),
-                    last_error: Ok({}),
-                }
-                (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next_view))))
+        if model.role_locked {
+            (model, [])
+        } else {
+            raw_role = match WireJson.get_str(signals_json, "role") {
+                Ok(r) => r
+                Err(_) => signals_json
             }
-            Err(err) => {
-                next = { ..model, last_error: Err(err) }
-                (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
+            next_can_live = match WireJson.get_str(signals_json, "canLiveTape") {
+                Ok("false") => False
+                Ok("true") => True
+                _ => model.can_live_tape
+            }
+            match Auth.parse_role(raw_role) {
+                Ok(next_role) => {
+                    next_view = enforce_live_cap(model.active_view, next_can_live)
+                    next = {
+                        ..model,
+                        role: next_role,
+                        can_live_tape: next_can_live,
+                        active_view: next_view,
+                        selected_row: Err(NoneSelected),
+                        last_error: Ok({}),
+                    }
+                    (next, patch_chrome(next).append(Cmd.ReplaceUrl(model_to_url(next_role, next_view))))
+                }
+                Err(err) => {
+                    next = { ..model, last_error: Err(err) }
+                    (next, [Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(next) })])
+                }
             }
         }
     }
@@ -823,13 +839,27 @@ view_header_node = |model| {
             ]),
             Html.div(
                 [Html.class("role-bar"), Html.role("group"), Html.aria_label("RBAC Role and Row-Level Security")],
-                [
-                    Html.span([Html.class("filter-label")], [Html.text("Role")]),
-                    role_btn(sid, "admin", "Admin", model.role == Admin),
-                    role_btn(sid, "emea_desk", "EMEA Desk", model.role == EmeaDesk),
-                    role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
-                    Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
-                ],
+                if model.role_locked {
+                    principal_label =
+                        if model.principal.is_empty() {
+                            Auth.role_label(model.role)
+                        } else {
+                            "${model.principal} · ${Auth.role_label(model.role)}"
+                        }
+                    [
+                        Html.span([Html.class("filter-label")], [Html.text("Principal")]),
+                        Html.span([Html.class("auth-principal-pill")], [Html.text("JWT: ${principal_label}")]),
+                        Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
+                    ]
+                } else {
+                    [
+                        Html.span([Html.class("filter-label")], [Html.text("Role")]),
+                        role_btn(sid, "admin", "Admin", model.role == Admin),
+                        role_btn(sid, "emea_desk", "EMEA Desk", model.role == EmeaDesk),
+                        role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
+                        Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
+                    ]
+                },
             ),
         ],
     )
@@ -1497,4 +1527,15 @@ expect {
     (m0, _) = init("{\"session_id\":\"s_cap2\",\"query\":\"view=trades\",\"can_live_tape\":\"false\"}")
     (m1, _) = update(m0, Event.HttpAction({ path: "/sync-caps", signals_json: "{\"canLiveTape\":\"true\"}" }))
     !m0.can_live_tape and m1.can_live_tape and view_toolbar(m1).contains("Live Tape")
+}
+
+expect {
+    # JWT-authenticated sessions lock role switching and display the verified principal badge.
+    (m0, _) = init("{\"session_id\":\"s_jwt1\",\"role\":\"emea_desk\",\"principal\":\"alice@desk.io\",\"role_locked\":\"true\"}")
+    (m1, cmds1) = update(m0, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"admin\"}" }))
+    hdr = view_header(m1)
+    m0.role_locked
+        and m1.role == EmeaDesk
+        and cmds1.is_empty()
+        and hdr.contains("JWT: alice@desk.io")
 }
