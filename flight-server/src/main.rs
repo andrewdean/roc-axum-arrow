@@ -10,7 +10,7 @@
 //!   into Zstd-compressed Apache Parquet files.
 
 use anyhow::{Context, Result, bail};
-use arrow_array::RecordBatch;
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_csv::reader::Format;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
@@ -22,7 +22,8 @@ use arrow_flight::{
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
     datasource::MemTable,
-    logical_expr::{Expr, JoinType, col, lit},
+    functions_aggregate::expr_fn::{avg, count, max, min, sum},
+    logical_expr::{Expr, JoinType, Operator, binary_expr, col, lit},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, cast, lower},
 };
 use futures::{Stream, TryStreamExt};
@@ -39,10 +40,25 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Instant,
 };
 use tonic::{Request, Response, Status, Streaming, transport::Server};
+
+#[derive(Debug, Clone, Deserialize)]
+struct FlightRpcSpec {
+    op: String,
+    #[serde(default)]
+    group_by: Option<String>,
+    #[serde(default)]
+    price_col: Option<String>,
+    #[serde(default)]
+    value_col: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
 
 #[derive(Debug, Deserialize)]
 struct FlightTicketClaims {
@@ -52,6 +68,8 @@ struct FlightTicketClaims {
     filter: String,
     #[allow(dead_code)]
     exp_unix: u64,
+    #[serde(default)]
+    rpc: Option<FlightRpcSpec>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -105,12 +123,14 @@ struct JoinSpec {
 #[derive(Clone)]
 struct DataFusionFlightService {
     data_dir: PathBuf,
+    csv_cache: Arc<RwLock<HashMap<PathBuf, (Arc<Schema>, Vec<RecordBatch>)>>>,
 }
 
 impl DataFusionFlightService {
     fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            csv_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -153,16 +173,31 @@ impl DataFusionFlightService {
             return Ok(Arc::new(df.schema().as_arrow().clone()));
         }
 
-        // Load CSV with all-null column coercion to nullable Utf8 (matching `DataCatalog`).
+        // Load CSV with all-null column coercion to nullable Utf8 (cached in RAM for fast
+        // repeated viewport page RPCs & multi-table joins).
+        if let Ok(guard) = self.csv_cache.read()
+            && let Some((schema, batches)) = guard.get(&path)
+        {
+            let mem = MemTable::try_new(schema.clone(), vec![batches.clone()])?;
+            ctx.register_table(table_name, Arc::new(mem))?;
+            return Ok(schema.clone());
+        }
+
         let path_owned = path.clone();
         let (schema, batches) =
             tokio::task::spawn_blocking(move || read_csv_batches(&path_owned)).await??;
+        if let Ok(mut guard) = self.csv_cache.write() {
+            guard.insert(path, (schema.clone(), batches.clone()));
+        }
         let mem = MemTable::try_new(schema.clone(), vec![batches])?;
         ctx.register_table(table_name, Arc::new(mem))?;
         Ok(schema)
     }
 
-    async fn execute_ticket(&self, claims: &FlightTicketClaims) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+    async fn execute_ticket(
+        &self,
+        claims: &FlightTicketClaims,
+    ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
         let mut cfg = SessionConfig::new().with_batch_size(65_536);
         // Emit standard Arrow Utf8 (not Utf8View / IPC type 24) for browser Arrow JS compatibility.
         cfg.options_mut().execution.parquet.schema_force_view_types = false;
@@ -265,21 +300,353 @@ impl DataFusionFlightService {
                 typed_col(&s.col).sort(asc, false)
             })
             .collect();
-        if !sort_exprs.is_empty() {
-            df = df.sort(sort_exprs)?;
-        }
-        if let Some(lim) = envelope.limit.filter(|&l| l > 0) {
-            df = df.limit(0, Some(lim))?;
-        }
+        let outer_limit = envelope.limit.filter(|&l| l > 0);
 
-        let out_schema = Arc::new(df.schema().as_arrow().clone());
-        let mut batches = df.collect().await?;
-        // Always include an empty batch carrying the schema when 0 rows match so downstream
-        // clients receive column metadata and settle immediately to 0 rows.
-        if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(out_schema.clone()));
+        match claims.rpc.as_ref().map(|r| r.op.as_str()) {
+            Some("summary") => {
+                if let Some(lim) = outer_limit {
+                    if !sort_exprs.is_empty() {
+                        df = df.sort(sort_exprs)?;
+                    }
+                    df = df.limit(0, Some(lim))?;
+                }
+                let rpc = claims.rpc.as_ref().unwrap();
+                let batch = execute_kpi_aggregate(
+                    df,
+                    &schema,
+                    rpc.price_col.as_deref(),
+                    rpc.value_col.as_deref(),
+                )
+                .await?;
+                let out_schema = batch.schema();
+                Ok((out_schema, vec![batch]))
+            }
+            Some("aggregate") => {
+                if let Some(lim) = outer_limit {
+                    if !sort_exprs.is_empty() {
+                        df = df.sort(sort_exprs)?;
+                    }
+                    df = df.limit(0, Some(lim))?;
+                }
+                let rpc = claims.rpc.as_ref().unwrap();
+                let gb = rpc.group_by.as_deref().unwrap_or("");
+                let (agg_schema, batch_opt, total_rows) =
+                    execute_group_aggregate(df, &schema, gb, rpc.value_col.as_deref()).await?;
+                let tagged_schema = with_metadata(
+                    &agg_schema,
+                    &[
+                        ("flight_pushdown", "aggregate".to_owned()),
+                        ("total_rows", total_rows.to_string()),
+                    ],
+                );
+                let out_batch = match batch_opt {
+                    Some(b) => RecordBatch::try_new(tagged_schema.clone(), b.columns().to_vec())?,
+                    None => RecordBatch::new_empty(tagged_schema.clone()),
+                };
+                Ok((tagged_schema, vec![out_batch]))
+            }
+            Some("page_meta") => {
+                let cnt_batches = df
+                    .aggregate(vec![], vec![count(lit(1i64)).alias("n")])?
+                    .collect()
+                    .await?;
+                let mut total_rows = 0usize;
+                if let Some(b) = cnt_batches.first()
+                    && b.num_rows() > 0
+                {
+                    total_rows = extract_i64(b.column(0).as_ref(), 0).max(0) as usize;
+                }
+                if let Some(lim) = outer_limit {
+                    total_rows = total_rows.min(lim);
+                }
+                let meta_schema = with_metadata(
+                    &schema,
+                    &[
+                        ("flight_pushdown", "page_meta".to_owned()),
+                        ("total_rows", total_rows.to_string()),
+                    ],
+                );
+                Ok((meta_schema.clone(), vec![RecordBatch::new_empty(meta_schema)]))
+            }
+            Some("page") => {
+                let rpc = claims.rpc.as_ref().unwrap();
+                let req_offset = rpc.offset.unwrap_or(0);
+                let req_limit = rpc.limit.unwrap_or(500).min(10_000);
+                let page_schema =
+                    with_metadata(&schema, &[("flight_pushdown", "page".to_owned())]);
+
+                let eff_limit = match outer_limit {
+                    Some(cap) if req_offset >= cap => {
+                        return Ok((
+                            page_schema.clone(),
+                            vec![RecordBatch::new_empty(page_schema)],
+                        ));
+                    }
+                    Some(cap) => req_limit.min(cap - req_offset),
+                    None => req_limit,
+                };
+                if eff_limit == 0 {
+                    return Ok((
+                        page_schema.clone(),
+                        vec![RecordBatch::new_empty(page_schema)],
+                    ));
+                }
+
+                if !sort_exprs.is_empty() {
+                    df = df.sort(sort_exprs)?;
+                }
+                df = df.limit(req_offset, Some(eff_limit))?;
+
+                let raw_batches = df.collect().await?;
+                let mut out_batches = Vec::with_capacity(raw_batches.len().max(1));
+                for b in raw_batches {
+                    if b.num_rows() > 0 {
+                        out_batches.push(RecordBatch::try_new(
+                            page_schema.clone(),
+                            b.columns().to_vec(),
+                        )?);
+                    }
+                }
+                if out_batches.is_empty() {
+                    out_batches.push(RecordBatch::new_empty(page_schema.clone()));
+                }
+                Ok((page_schema, out_batches))
+            }
+            _ => {
+                if !sort_exprs.is_empty() {
+                    df = df.sort(sort_exprs)?;
+                }
+                if let Some(lim) = outer_limit {
+                    df = df.limit(0, Some(lim))?;
+                }
+
+                let out_schema = Arc::new(df.schema().as_arrow().clone());
+                let mut batches = df.collect().await?;
+                if batches.is_empty() {
+                    batches.push(RecordBatch::new_empty(out_schema.clone()));
+                }
+                Ok((out_schema, batches))
+            }
         }
-        Ok((out_schema, batches))
+    }
+}
+
+fn with_metadata(schema: &Schema, extra: &[(&str, String)]) -> Arc<Schema> {
+    let mut meta = schema.metadata().clone();
+    for (k, v) in extra {
+        meta.insert((*k).to_owned(), v.clone());
+    }
+    Arc::new(Schema::new_with_metadata(schema.fields().clone(), meta))
+}
+
+fn aggregate_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("group", DataType::Utf8, false),
+        Field::new("count", DataType::Int64, false),
+        Field::new("total", DataType::Float64, false),
+    ]))
+}
+
+fn kpi_summary_schema() -> Arc<Schema> {
+    let mut meta = HashMap::new();
+    meta.insert("flight_pushdown".to_owned(), "summary".to_owned());
+    Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("row_count", DataType::Int64, false),
+            Field::new("total_qty", DataType::Float64, false),
+            Field::new("avg", DataType::Float64, false),
+            Field::new("min", DataType::Float64, false),
+            Field::new("max", DataType::Float64, false),
+            Field::new("vwap", DataType::Float64, false),
+            Field::new("notional", DataType::Float64, false),
+        ],
+        meta,
+    ))
+}
+
+async fn execute_group_aggregate(
+    df: datafusion::prelude::DataFrame,
+    schema: &Schema,
+    group_by: &str,
+    value_col: Option<&str>,
+) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
+    let agg_schema = aggregate_schema();
+    if schema.index_of(group_by).is_err() {
+        return Ok((agg_schema, None, 0));
+    }
+
+    let g_expr = cast(typed_col(group_by), DataType::Utf8).alias("group");
+    let valid_val = value_col
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && schema.index_of(s).is_ok());
+
+    let mut aggs = vec![count(lit(1i64)).alias("count")];
+    if let Some(v) = valid_val {
+        aggs.push(sum(cast(typed_col(v), DataType::Float64)).alias("total"));
+    }
+
+    let batches = df.aggregate(vec![g_expr], aggs)?.collect().await?;
+    let mut entries: Vec<(String, i64, f64)> = Vec::new();
+    let mut total_rows = 0usize;
+
+    for b in batches {
+        for r in 0..b.num_rows() {
+            let g = if b.column(0).is_null(r) {
+                "(null)".to_owned()
+            } else if let Some(sa) = b.column(0).as_any().downcast_ref::<StringArray>() {
+                sa.value(r).to_owned()
+            } else {
+                "(other)".to_owned()
+            };
+            let c = extract_i64(b.column(1).as_ref(), r);
+            let t = if valid_val.is_some() {
+                extract_f64(b.column(2).as_ref(), r)
+            } else {
+                c as f64
+            };
+            total_rows += c.max(0) as usize;
+            entries.push((g, c, t));
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok((agg_schema, None, 0));
+    }
+
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if entries.len() > 20 {
+        let tail = entries.split_off(19);
+        let tail_c: i64 = tail.iter().map(|e| e.1).sum();
+        let tail_s: f64 = tail.iter().map(|e| e.2).sum();
+        entries.push(("Other".to_owned(), tail_c, tail_s));
+    }
+
+    let groups = StringArray::from_iter_values(entries.iter().map(|e| e.0.as_str()));
+    let counts = Int64Array::from_iter_values(entries.iter().map(|e| e.1));
+    let totals = Float64Array::from_iter_values(entries.iter().map(|e| e.2));
+
+    let out = RecordBatch::try_new(
+        agg_schema.clone(),
+        vec![Arc::new(groups), Arc::new(counts), Arc::new(totals)],
+    )?;
+    Ok((agg_schema, Some(out), total_rows))
+}
+
+async fn execute_kpi_aggregate(
+    df: datafusion::prelude::DataFrame,
+    schema: &Schema,
+    price_col: Option<&str>,
+    qty_col: Option<&str>,
+) -> Result<RecordBatch> {
+    let valid_price = price_col
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && schema.index_of(s).is_ok());
+    let valid_qty = qty_col
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && schema.index_of(s).is_ok());
+
+    let mut agg_exprs = vec![count(lit(1i64)).alias("row_count")];
+
+    let qty_out_idx = if let Some(q) = valid_qty {
+        let idx = agg_exprs.len();
+        let qf = cast(typed_col(q), DataType::Float64);
+        agg_exprs.push(sum(qf).alias("total_qty"));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let primary_metric = valid_price.or(valid_qty);
+    let metric_out_base = if let Some(m) = primary_metric {
+        let idx = agg_exprs.len();
+        let mf = cast(typed_col(m), DataType::Float64);
+        agg_exprs.push(avg(mf.clone()).alias("avg_val"));
+        agg_exprs.push(min(mf.clone()).alias("min_val"));
+        agg_exprs.push(max(mf).alias("max_val"));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let notional_out_idx = if let (Some(p), Some(q)) = (valid_price, valid_qty) {
+        let idx = agg_exprs.len();
+        let pf = cast(typed_col(p), DataType::Float64);
+        let qf = cast(typed_col(q), DataType::Float64);
+        let prod = binary_expr(pf, Operator::Multiply, qf);
+        agg_exprs.push(sum(prod).alias("notional"));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let batches = df.aggregate(vec![], agg_exprs)?.collect().await?;
+    let mut row_count = 0i64;
+    let mut total_qty = 0.0f64;
+    let mut avg_val = 0.0f64;
+    let mut min_val = 0.0f64;
+    let mut max_val = 0.0f64;
+    let mut notional = 0.0f64;
+
+    if let Some(b) = batches.first()
+        && b.num_rows() > 0
+    {
+        row_count = extract_i64(b.column(0).as_ref(), 0);
+        if let Some(i) = qty_out_idx {
+            total_qty = extract_f64(b.column(i).as_ref(), 0);
+        }
+        if let Some(base) = metric_out_base {
+            avg_val = extract_f64(b.column(base).as_ref(), 0);
+            min_val = extract_f64(b.column(base + 1).as_ref(), 0);
+            max_val = extract_f64(b.column(base + 2).as_ref(), 0);
+        }
+        if let Some(i) = notional_out_idx {
+            notional = extract_f64(b.column(i).as_ref(), 0);
+        }
+    }
+
+    let vwap = if total_qty > 0.0 && notional > 0.0 {
+        notional / total_qty
+    } else {
+        0.0
+    };
+
+    let out = RecordBatch::try_new(
+        kpi_summary_schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![row_count])),
+            Arc::new(Float64Array::from(vec![total_qty])),
+            Arc::new(Float64Array::from(vec![avg_val])),
+            Arc::new(Float64Array::from(vec![min_val])),
+            Arc::new(Float64Array::from(vec![max_val])),
+            Arc::new(Float64Array::from(vec![vwap])),
+            Arc::new(Float64Array::from(vec![notional])),
+        ],
+    )?;
+    Ok(out)
+}
+
+fn extract_i64(arr: &dyn Array, row: usize) -> i64 {
+    if arr.is_null(row) {
+        return 0;
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
+        a.value(row)
+    } else {
+        0
+    }
+}
+
+fn extract_f64(arr: &dyn Array, row: usize) -> f64 {
+    if arr.is_null(row) {
+        return 0.0;
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
+        let v = a.value(row);
+        if v.is_finite() { v } else { 0.0 }
+    } else if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
+        a.value(row) as f64
+    } else {
+        0.0
     }
 }
 
@@ -355,9 +722,14 @@ impl FlightService for DataFusionFlightService {
             .await
             .map_err(|e| Status::internal(format!("DataFusion query error: {e:#}")))?;
 
+        let op_label = claims
+            .rpc
+            .as_ref()
+            .map(|r| r.op.as_str())
+            .unwrap_or("stream");
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         println!(
-            "[flight-server] do_get dataset={} rows={} elapsed={:.1}ms",
+            "[flight-server] do_get op={op_label} dataset={} wire_rows={} elapsed={:.1}ms",
             claims.dataset,
             total_rows,
             t0.elapsed().as_secs_f64() * 1000.0
@@ -667,15 +1039,115 @@ mod tests {
             .expect("convert csv to parquet");
 
         let svc = DataFusionFlightService::new(&tmp);
+        let base_filter = r#"{"predicates":[{"col":"share_class","op":"eq","val":"PREFERRED"}]}"#;
         let claims = FlightTicketClaims {
             session_id: "s_test".into(),
             dataset: "equity-000.csv".into(), // auto-resolves companion .parquet!
-            filter: r#"{"predicates":[{"col":"share_class","op":"eq","val":"PREFERRED"}]}"#.into(),
+            filter: base_filter.into(),
             exp_unix: 9999999999,
+            rpc: None,
         };
         let (_, batches) = svc.execute_ticket(&claims).await.expect("execute_ticket");
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 6);
+
+        // 1. Pushdown `summary`: transfers 1 single row
+        let sum_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "equity-000.csv".into(),
+            filter: base_filter.into(),
+            exp_unix: 9999999999,
+            rpc: Some(FlightRpcSpec {
+                op: "summary".into(),
+                group_by: None,
+                price_col: None,
+                value_col: Some("shares_outstanding".into()),
+                offset: None,
+                limit: None,
+            }),
+        };
+        let (sum_schema, sum_batches) = svc.execute_ticket(&sum_claims).await.expect("summary");
+        assert_eq!(
+            sum_schema.metadata().get("flight_pushdown").map(String::as_str),
+            Some("summary")
+        );
+        assert_eq!(sum_batches.len(), 1);
+        assert_eq!(sum_batches[0].num_rows(), 1);
+        assert_eq!(extract_i64(sum_batches[0].column(0).as_ref(), 0), 6);
+
+        // 2. Pushdown `aggregate`: transfers grouped rows + exact total_rows metadata
+        let agg_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "equity-000.csv".into(),
+            filter: base_filter.into(),
+            exp_unix: 9999999999,
+            rpc: Some(FlightRpcSpec {
+                op: "aggregate".into(),
+                group_by: Some("share_class".into()),
+                price_col: None,
+                value_col: Some("shares_outstanding".into()),
+                offset: None,
+                limit: None,
+            }),
+        };
+        let (agg_schema, agg_batches) = svc.execute_ticket(&agg_claims).await.expect("aggregate");
+        assert_eq!(
+            agg_schema.metadata().get("flight_pushdown").map(String::as_str),
+            Some("aggregate")
+        );
+        assert_eq!(
+            agg_schema.metadata().get("total_rows").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(agg_batches[0].num_rows(), 1);
+
+        // 3. Pushdown `page_meta` + `page`: 0 rows on meta, exact 2-row slice on page(offset=2, limit=2)
+        let meta_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "equity-000.csv".into(),
+            filter: base_filter.into(),
+            exp_unix: 9999999999,
+            rpc: Some(FlightRpcSpec {
+                op: "page_meta".into(),
+                group_by: None,
+                price_col: None,
+                value_col: None,
+                offset: None,
+                limit: None,
+            }),
+        };
+        let (meta_schema, meta_batches) = svc.execute_ticket(&meta_claims).await.expect("page_meta");
+        assert_eq!(
+            meta_schema.metadata().get("flight_pushdown").map(String::as_str),
+            Some("page_meta")
+        );
+        assert_eq!(
+            meta_schema.metadata().get("total_rows").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(meta_batches[0].num_rows(), 0);
+
+        let page_claims = FlightTicketClaims {
+            session_id: "s_test".into(),
+            dataset: "equity-000.csv".into(),
+            filter: base_filter.into(),
+            exp_unix: 9999999999,
+            rpc: Some(FlightRpcSpec {
+                op: "page".into(),
+                group_by: None,
+                price_col: None,
+                value_col: None,
+                offset: Some(2),
+                limit: Some(2),
+            }),
+        };
+        let (page_schema, page_batches) = svc.execute_ticket(&page_claims).await.expect("page");
+        assert_eq!(
+            page_schema.metadata().get("flight_pushdown").map(String::as_str),
+            Some("page")
+        );
+        let page_rows: usize = page_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(page_rows, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

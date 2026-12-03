@@ -174,8 +174,22 @@ pub async fn ws_flight_handler(
     }))
 }
 
+fn inject_flight_rpc(ticket_bytes: &[u8], rpc: serde_json::Value) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(ticket_bytes) else {
+        return ticket_bytes.to_vec();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("rpc".to_owned(), rpc);
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            return encoded;
+        }
+    }
+    ticket_bytes.to_vec()
+}
+
 /// Bridges an external Arrow Flight gRPC server (`FLIGHT_ADDR`) to the browser WebSocket,
-/// supporting all four modes: `paged`, `aggregate`, `summary` (via DataFusion), and `stream`.
+/// supporting pushdown RPC across all four modes (`paged`, `aggregate`, `summary`, `stream`)
+/// with automatic fallback for generic third-party Flight servers.
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_flight_to_ws(
     mut ws: WebSocket,
@@ -189,10 +203,12 @@ pub async fn bridge_flight_to_ws(
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
     let mut client = FlightClient::new(channel);
-    let mut stream = client.do_get(Ticket::new(ticket_bytes)).await?;
 
     match mode {
         Some("paged") => {
+            let meta_ticket =
+                inject_flight_rpc(&ticket_bytes, serde_json::json!({ "op": "page_meta" }));
+            let mut stream = client.do_get(Ticket::new(meta_ticket)).await?;
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -203,6 +219,9 @@ pub async fn bridge_flight_to_ws(
                     batches.push(batch);
                 }
             }
+            if schema_opt.is_none() {
+                schema_opt = stream.schema().cloned();
+            }
             let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             let Some(schema) = schema_opt else {
                 let ready_json = format!(
@@ -211,7 +230,13 @@ pub async fn bridge_flight_to_ws(
                 let _ = ws.send(Message::Text(ready_json.into())).await;
                 return Ok(());
             };
-            let paged = Arc::new(PagedQuery::from_batches(schema.clone(), batches));
+
+            let is_pushdown = schema
+                .metadata()
+                .get("flight_pushdown")
+                .map(String::as_str)
+                == Some("page_meta");
+
             let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
             let schema_bytes = std::mem::take(writer.get_mut());
             if ws
@@ -223,6 +248,78 @@ pub async fn bridge_flight_to_ws(
             {
                 return Ok(());
             }
+
+            if is_pushdown {
+                let total_rows: usize = schema
+                    .metadata()
+                    .get("total_rows")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let ready_json = format!(
+                    r#"{{"type":"ready","totalRows":{total_rows},"queryMs":{query_ms:.2},"live":false}}"#
+                );
+                if ws.send(Message::Text(ready_json.into())).await.is_err() {
+                    return Ok(());
+                }
+                while let Some(Ok(msg)) = ws.recv().await {
+                    match msg {
+                        Message::Text(txt) => {
+                            let Ok(req) = serde_json::from_str::<PageRequest>(&txt) else {
+                                continue;
+                            };
+                            let limit = req.end.saturating_sub(req.start).min(MAX_PAGE_ROWS);
+                            if limit == 0 || req.start >= total_rows {
+                                let frame = frame_page(req.req_id, &[]);
+                                if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let page_ticket = inject_flight_rpc(
+                                &ticket_bytes,
+                                serde_json::json!({
+                                    "op": "page",
+                                    "offset": req.start,
+                                    "limit": limit,
+                                }),
+                            );
+                            let mut pstream = client.do_get(Ticket::new(page_ticket)).await?;
+                            let mut page_batches: Vec<RecordBatch> = Vec::new();
+                            while let Some(b) = pstream.try_next().await? {
+                                if b.num_rows() > 0 {
+                                    // Zero-copy Arc re-wrap so schema metadata matches StreamWriter.
+                                    let aligned = RecordBatch::try_new(
+                                        schema.clone(),
+                                        b.columns().to_vec(),
+                                    )?;
+                                    page_batches.push(aligned);
+                                }
+                            }
+                            let frame = if page_batches.is_empty() {
+                                frame_page(req.req_id, &[])
+                            } else {
+                                let combined = if page_batches.len() == 1 {
+                                    page_batches.remove(0)
+                                } else {
+                                    arrow_select::concat::concat_batches(&schema, &page_batches)?
+                                };
+                                writer.write(&combined)?;
+                                let batch_bytes = std::mem::take(writer.get_mut());
+                                frame_page(req.req_id, &batch_bytes)
+                            };
+                            if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                return Ok(());
+            }
+
+            // Generic third-party Flight server fallback: serve pages from collected batches.
+            let paged = Arc::new(PagedQuery::from_batches(schema.clone(), batches));
             let ready_json = format!(
                 r#"{{"type":"ready","totalRows":{},"queryMs":{query_ms:.2},"live":false}}"#,
                 paged.total_rows()
@@ -238,6 +335,16 @@ pub async fn bridge_flight_to_ws(
             Ok(())
         }
         Some("aggregate") => {
+            let gb = group_by.unwrap_or_default();
+            let agg_ticket = inject_flight_rpc(
+                &ticket_bytes,
+                serde_json::json!({
+                    "op": "aggregate",
+                    "group_by": gb,
+                    "value_col": value_col,
+                }),
+            );
+            let mut stream = client.do_get(Ticket::new(agg_ticket)).await?;
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -247,19 +354,51 @@ pub async fn bridge_flight_to_ws(
                 if batch.num_rows() > 0 {
                     batches.push(batch);
                 }
+            }
+            if schema_opt.is_none() {
+                schema_opt = stream.schema().cloned();
             }
             let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             let Some(schema) = schema_opt else {
                 let agg_schema = crate::datafusion_engine::aggregate_schema();
                 return send_aggregate_batch(&mut ws, &agg_schema, None, 0, query_ms).await;
             };
-            let gb = group_by.unwrap_or_default();
+            if schema
+                .metadata()
+                .get("flight_pushdown")
+                .map(String::as_str)
+                == Some("aggregate")
+            {
+                let total_rows: usize = schema
+                    .metadata()
+                    .get("total_rows")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                return send_aggregate_batch(
+                    &mut ws,
+                    &schema,
+                    batches.first(),
+                    total_rows,
+                    query_ms,
+                )
+                .await;
+            }
             let (agg_schema, batch_opt, total_rows) = df_engine
                 .aggregate_batches(schema, batches, &gb, value_col.as_deref())
                 .await?;
-            send_aggregate_batch(&mut ws, &agg_schema, batch_opt.as_ref(), total_rows, query_ms).await
+            send_aggregate_batch(&mut ws, &agg_schema, batch_opt.as_ref(), total_rows, query_ms)
+                .await
         }
         Some("summary") => {
+            let sum_ticket = inject_flight_rpc(
+                &ticket_bytes,
+                serde_json::json!({
+                    "op": "summary",
+                    "price_col": price_col,
+                    "value_col": value_col,
+                }),
+            );
+            let mut stream = client.do_get(Ticket::new(sum_ticket)).await?;
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -270,11 +409,35 @@ pub async fn bridge_flight_to_ws(
                     batches.push(batch);
                 }
             }
+            if schema_opt.is_none() {
+                schema_opt = stream.schema().cloned();
+            }
             let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            if let Some(schema) = &schema_opt
+                && schema
+                    .metadata()
+                    .get("flight_pushdown")
+                    .map(String::as_str)
+                    == Some("summary")
+                && let Some(kpi_batch) = batches.first()
+            {
+                return send_summary_batch(
+                    &mut ws,
+                    kpi_batch,
+                    query_ms,
+                    "Arrow Flight Pushdown · DataFusion",
+                )
+                .await;
+            }
             let kpi_batch = match schema_opt {
                 Some(schema) => {
                     df_engine
-                        .summarize_batches(schema, batches, price_col.as_deref(), value_col.as_deref())
+                        .summarize_batches(
+                            schema,
+                            batches,
+                            price_col.as_deref(),
+                            value_col.as_deref(),
+                        )
                         .await?
                 }
                 None => {
@@ -287,6 +450,7 @@ pub async fn bridge_flight_to_ws(
             send_summary_batch(&mut ws, &kpi_batch, query_ms, "Arrow Flight · DataFusion").await
         }
         _ => {
+            let mut stream = client.do_get(Ticket::new(ticket_bytes)).await?;
             let mut writer: Option<StreamWriter<Vec<u8>>> = None;
             while let Some(batch) = stream.try_next().await? {
                 let w = match writer.as_mut() {
