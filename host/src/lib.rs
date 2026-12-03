@@ -687,7 +687,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.7.0",
+            "version": "2.8.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -717,7 +717,7 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-const OPENAPI_ETAG: &str = "\"openapi-2.7.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.8.0\"";
 
 async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
     if headers
@@ -749,7 +749,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.7.0",
+        "version": "2.8.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -2544,7 +2544,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.7.0");
+        assert_eq!(spec["info"]["version"], "2.8.0");
         assert!(spec["paths"]["/docs"].is_object());
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());

@@ -8,11 +8,12 @@ Read `DESIGN.md` before making structural changes.
 3. Always verify HMAC tickets in `host/src/flight_ws.rs` *before* calling `ws.on_upgrade(...)`.
 4. When updating `host/src/ffi.rs`, verify `RocOps` field order against the locally installed `roc` 0.1.0 compiler (`roc glue` / `roc-platform-template-rust`).
 
-## Completed Foundations (`v0.1.0` → `v2.5.0`)
+## Completed Foundations (`v0.1.0` → `v2.8.0`)
 - [x] `host/` Axum 0.8 + Arrow 54 + DataFusion 46 + Parquet 54 + AWS Cedar 4.15 + Tonic `rustls` mTLS builds cleanly with `cargo clippy -- -D warnings`.
 - [x] `platform/main.roc` binary `Wire` FFI synced with `host/src/{ffi,wire}.rs` (`OwnedRocModel` + `roc_drop_model`, verified `0` leaked bytes under macOS `leaks`).
-- [x] Full unit & integration test suite (`mise run test`: 85 Roc + 42 Rust host + 1 Arrow Flight gRPC).
-- [x] Standalone `flight-server/` verified end-to-end across all 4 pushdown modes, live CDC, mTLS, dynamic `DATA_DIR` SQL discovery, and standard `ListFlights`/`GetSchema`/`GetFlightInfo`.
+- [x] Four air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>`, `<arrow-kpi>`, `<arrow-sql-editor>` CodeMirror 6 SQL + Cedar CLS Schema Explorer + DataFusion `EXPLAIN` viewer).
+- [x] Full unit & integration test suite (`mise run test`: 85 Roc + 43 Rust host + 1 Arrow Flight gRPC).
+- [x] Standalone `flight-server/` verified end-to-end across all 4 pushdown modes, live CDC, mTLS, dynamic `DATA_DIR` SQL discovery, native `--health-check`, and standard `ListFlights`/`GetSchema`/`GetFlightInfo`.
 
 ## Standard Verification Workflow
 - `mise run lint` — `roc check` + `cargo clippy -- -D warnings` (`host/` + `flight-server/`).

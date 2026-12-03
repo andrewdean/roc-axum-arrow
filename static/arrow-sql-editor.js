@@ -167,6 +167,165 @@ const explainViewerTheme = EditorView.theme({
 });
 
 /**
+ * Lightweight, zero-dependency, string/comment/parenthesis-safe SQL formatter.
+ * Splits top-level SQL clauses onto readable indented lines while preserving
+ * quoted strings, identifiers, comments, and parenthesized subexpressions.
+ */
+function formatSqlQuery(raw) {
+  const src = String(raw ?? '').trim();
+  if (!src) return '';
+
+  const tokens = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      while (i < src.length && /\s/.test(src[i])) i++;
+      tokens.push({ type: 'ws', text: ' ' });
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let j = i + 1;
+      while (j < src.length) {
+        if (src[j] === q) {
+          if (src[j + 1] === q) {
+            j += 2;
+            continue;
+          }
+          j++;
+          break;
+        }
+        j++;
+      }
+      tokens.push({ type: 'lit', text: src.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === '-' && src[i + 1] === '-') {
+      let j = i + 2;
+      while (j < src.length && src[j] !== '\n') j++;
+      tokens.push({ type: 'comment', text: src.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const j = end === -1 ? src.length : end + 2;
+      tokens.push({ type: 'comment', text: src.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === '(' || ch === ')' || ch === ',') {
+      tokens.push({ type: 'punct', text: ch });
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      tokens.push({ type: 'word', text: src.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: 'other', text: ch });
+    i++;
+  }
+
+  // Collapse whitespace and collect non-ws tokens for multi-word clause matching
+  const nonWs = tokens.filter((t) => t.type !== 'ws');
+  const CLAUSE_1 = new Set([
+    'SELECT', 'FROM', 'WHERE', 'HAVING', 'LIMIT', 'OFFSET', 'JOIN', 'UNION', 'INTERSECT', 'EXCEPT',
+  ]);
+  const CLAUSE_2 = new Set([
+    'GROUP BY', 'ORDER BY', 'INNER JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN', 'CROSS JOIN', 'UNION ALL',
+  ]);
+  const CLAUSE_3 = new Set(['LEFT OUTER JOIN', 'RIGHT OUTER JOIN', 'FULL OUTER JOIN']);
+
+  const lines = [];
+  let cur = '';
+  let depth = 0;
+  let inSelectClause = false;
+
+  const pushCur = () => {
+    const trimmed = cur.replace(/\s+$/, '');
+    if (trimmed.trim()) lines.push(trimmed);
+    cur = '';
+  };
+
+  for (let idx = 0; idx < nonWs.length; idx++) {
+    const tok = nonWs[idx];
+    const u0 = tok.type === 'word' ? tok.text.toUpperCase() : '';
+    const u1 = nonWs[idx + 1]?.type === 'word' ? nonWs[idx + 1].text.toUpperCase() : '';
+    const u2 = nonWs[idx + 2]?.type === 'word' ? nonWs[idx + 2].text.toUpperCase() : '';
+
+    if (depth === 0 && tok.type === 'word') {
+      const tri = `${u0} ${u1} ${u2}`;
+      const bi = `${u0} ${u1}`;
+      if (CLAUSE_3.has(tri)) {
+        pushCur();
+        inSelectClause = false;
+        cur = tri;
+        idx += 2;
+        continue;
+      }
+      if (CLAUSE_2.has(bi)) {
+        pushCur();
+        inSelectClause = false;
+        cur = bi;
+        idx += 1;
+        continue;
+      }
+      if (CLAUSE_1.has(u0)) {
+        pushCur();
+        inSelectClause = u0 === 'SELECT';
+        cur = u0;
+        continue;
+      }
+      if (u0 === 'AND' || u0 === 'OR') {
+        pushCur();
+        cur = `  ${u0}`;
+        continue;
+      }
+    }
+
+    if (tok.text === '(') {
+      const noSpaceBefore = cur.length === 0 || /[A-Za-z0-9_(]$/.test(cur);
+      cur += noSpaceBefore ? '(' : ' (';
+      depth++;
+      continue;
+    }
+    if (tok.text === ')') {
+      depth = Math.max(0, depth - 1);
+      cur += ')';
+      continue;
+    }
+    if (tok.text === ',') {
+      cur += ',';
+      if (depth === 0 && inSelectClause) {
+        pushCur();
+        cur = '  ';
+      }
+      continue;
+    }
+    if (tok.text === '.') {
+      cur += '.';
+      continue;
+    }
+    const prev = nonWs[idx - 1];
+    const needsSpace =
+      cur.length > 0 &&
+      !cur.endsWith(' ') &&
+      !cur.endsWith('(') &&
+      !cur.endsWith('.') &&
+      prev?.text !== '.';
+    cur += (needsSpace ? ' ' : '') + tok.text;
+  }
+  pushCur();
+  return lines.join('\n');
+}
+
+/**
  * 4th Air-Gapped Light-DOM Island: `<arrow-sql-editor>`
  * - Powered by vendored CodeMirror 6 (`/vendor/codemirror-sql.mjs`, zero CDN, zero Web Workers).
  * - Live AWS Cedar CLS-scoped table/column autocomplete fetched from `GET /api/schema`.
@@ -178,6 +337,9 @@ class ArrowSqlEditor extends HTMLElement {
 
   #mountEl = null;
   #sqlHost = null;
+  #schemaDrawer = null;
+  #schemaToggleBtn = null;
+  #cursorPosEl = null;
   #explainWrap = null;
   #explainHeaderMeta = null;
   #explainHost = null;
@@ -185,12 +347,15 @@ class ArrowSqlEditor extends HTMLElement {
 
   #sqlView = null;
   #sqlLangCompartment = new Compartment();
+  #explainWrapCompartment = new Compartment();
   #explainView = null;
 
   #schemaRole = '';
+  #schemaTables = [];
   #explainWs = null;
   #explainLastTicket = '';
   #explainTab = 'both'; // 'both' | 'logical' | 'physical'
+  #explainLineWrap = false;
   #explainPlans = { logical: '', physical: '' };
 
   get value() {
@@ -246,6 +411,9 @@ class ArrowSqlEditor extends HTMLElement {
     const topMeta = document.createElement('div');
     topMeta.className = 'sql-island-meta';
 
+    const leftWrap = document.createElement('div');
+    leftWrap.className = 'sql-explain-title-row';
+
     const leftLabel = document.createElement('span');
     leftLabel.className = 'sql-island-title';
     leftLabel.textContent = 'SQL Editor · CodeMirror 6 (PostgreSQL / DataFusion)';
@@ -254,7 +422,44 @@ class ArrowSqlEditor extends HTMLElement {
     this.#schemaStatusEl.className = 'sql-schema-badge';
     this.#schemaStatusEl.textContent = '⌘/Ctrl+Enter Run · ⌘/Ctrl+Shift+Enter Explain';
 
-    topMeta.append(leftLabel, this.#schemaStatusEl);
+    leftWrap.append(leftLabel, this.#schemaStatusEl);
+
+    const tools = document.createElement('div');
+    tools.className = 'sql-island-tools';
+
+    this.#cursorPosEl = document.createElement('span');
+    this.#cursorPosEl.className = 'sql-schema-badge';
+    this.#cursorPosEl.textContent = 'Ln 1, Col 1';
+
+    const formatBtn = document.createElement('button');
+    formatBtn.type = 'button';
+    formatBtn.className = 'filter-btn';
+    formatBtn.dataset.sqlAction = 'format';
+    formatBtn.title = 'Format SQL query (Shift+Alt+F)';
+    formatBtn.textContent = 'Format SQL';
+    formatBtn.addEventListener('click', () => this.#formatActiveSql());
+
+    this.#schemaToggleBtn = document.createElement('button');
+    this.#schemaToggleBtn.type = 'button';
+    this.#schemaToggleBtn.className = 'filter-btn';
+    this.#schemaToggleBtn.dataset.sqlAction = 'schema';
+    this.#schemaToggleBtn.setAttribute('aria-expanded', 'false');
+    this.#schemaToggleBtn.title = 'Browse Cedar CLS-scoped tables & columns (click to insert)';
+    this.#schemaToggleBtn.textContent = 'Schema';
+    this.#schemaToggleBtn.addEventListener('click', () => {
+      if (!this.#schemaDrawer) return;
+      const open = this.#schemaDrawer.hidden;
+      this.#schemaDrawer.hidden = !open;
+      this.#schemaToggleBtn.classList.toggle('active', open);
+      this.#schemaToggleBtn.setAttribute('aria-expanded', String(open));
+    });
+
+    tools.append(this.#cursorPosEl, formatBtn, this.#schemaToggleBtn);
+    topMeta.append(leftWrap, tools);
+
+    this.#schemaDrawer = document.createElement('div');
+    this.#schemaDrawer.className = 'sql-schema-drawer';
+    this.#schemaDrawer.hidden = true;
 
     this.#sqlHost = document.createElement('div');
     this.#sqlHost.className = 'sql-cm-editor-host';
@@ -298,6 +503,26 @@ class ArrowSqlEditor extends HTMLElement {
       expTabs.append(btn);
     }
 
+    const wrapBtn = document.createElement('button');
+    wrapBtn.type = 'button';
+    wrapBtn.className = 'filter-btn';
+    wrapBtn.dataset.planAction = 'wrap';
+    wrapBtn.setAttribute('aria-pressed', 'false');
+    wrapBtn.textContent = 'Wrap';
+    wrapBtn.addEventListener('click', () => {
+      this.#explainLineWrap = !this.#explainLineWrap;
+      wrapBtn.classList.toggle('active', this.#explainLineWrap);
+      wrapBtn.setAttribute('aria-pressed', String(this.#explainLineWrap));
+      if (this.#explainView) {
+        this.#explainView.dispatch({
+          effects: this.#explainWrapCompartment.reconfigure(
+            this.#explainLineWrap ? EditorView.lineWrapping : [],
+          ),
+        });
+      }
+    });
+    expTabs.append(wrapBtn);
+
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'filter-btn';
@@ -318,8 +543,74 @@ class ArrowSqlEditor extends HTMLElement {
     this.#explainHost.className = 'sql-explain-cm-host';
 
     this.#explainWrap.append(expHead, this.#explainHost);
-    shell.append(topMeta, this.#sqlHost, this.#explainWrap);
+    shell.append(topMeta, this.#schemaDrawer, this.#sqlHost, this.#explainWrap);
     this.#mountEl.append(shell);
+  }
+
+  #formatActiveSql() {
+    if (!this.#sqlView) return;
+    const curr = this.#sqlView.state.doc.toString();
+    const formatted = formatSqlQuery(curr);
+    if (formatted && formatted !== curr) {
+      this.#sqlView.dispatch({
+        changes: { from: 0, to: curr.length, insert: formatted },
+      });
+    }
+    this.#sqlView.focus();
+  }
+
+  #insertAtCursor(text) {
+    if (!this.#sqlView) return;
+    const { from, to } = this.#sqlView.state.selection.main;
+    this.#sqlView.dispatch({
+      changes: { from, to, insert: text },
+      selection: { anchor: from + text.length },
+    });
+    this.#sqlView.focus();
+  }
+
+  #renderSchemaDrawer() {
+    if (!this.#schemaDrawer) return;
+    this.#schemaDrawer.replaceChildren();
+    if (this.#schemaTables.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'sql-schema-badge';
+      empty.textContent = 'No Cedar-authorized tables available for this role.';
+      this.#schemaDrawer.append(empty);
+      return;
+    }
+    for (const tbl of this.#schemaTables) {
+      const card = document.createElement('div');
+      card.className = 'sql-schema-table';
+      card.dataset.tableName = tbl.name;
+
+      const tblBtn = document.createElement('button');
+      tblBtn.type = 'button';
+      tblBtn.className = 'sql-schema-table-btn';
+      tblBtn.textContent = tbl.name;
+      tblBtn.title = `Insert table name "${tbl.name}" at cursor`;
+      tblBtn.addEventListener('click', () => this.#insertAtCursor(tbl.name));
+
+      const colsWrap = document.createElement('div');
+      colsWrap.className = 'sql-schema-cols';
+      for (const col of tbl.columns || []) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'sql-schema-col-chip';
+        chip.dataset.colName = col.name;
+        chip.title = `Insert "${col.name}" (${col.data_type || 'any'}) at cursor`;
+        const nameNode = document.createTextNode(col.name);
+        const typeSpan = document.createElement('span');
+        typeSpan.className = 'sql-schema-col-type';
+        typeSpan.textContent = String(col.data_type || '').replace(/\(.*\)/, '');
+        chip.append(nameNode, typeSpan);
+        chip.addEventListener('click', () => this.#insertAtCursor(col.name));
+        colsWrap.append(chip);
+      }
+
+      card.append(tblBtn, colsWrap);
+      this.#schemaDrawer.append(card);
+    }
   }
 
   #mountSqlEditor() {
@@ -349,12 +640,29 @@ class ArrowSqlEditor extends HTMLElement {
           return true;
         },
       },
+      {
+        key: 'Shift-Alt-f',
+        run: () => {
+          this.#formatActiveSql();
+          return true;
+        },
+      },
     ]);
+
+    const cursorListener = EditorView.updateListener.of((update) => {
+      if ((update.selectionSet || update.docChanged) && this.#cursorPosEl) {
+        const head = update.state.selection.main.head;
+        const line = update.state.doc.lineAt(head);
+        const col = head - line.from + 1;
+        this.#cursorPosEl.textContent = `Ln ${line.number}, Col ${col}`;
+      }
+    });
 
     const state = EditorState.create({
       doc: initialDoc,
       extensions: [
         runBindings,
+        cursorListener,
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightActiveLine(),
@@ -397,10 +705,16 @@ class ArrowSqlEditor extends HTMLElement {
       const data = await res.json();
       const schema = {};
       const tableNames = [];
+      this.#schemaTables = [];
       for (const tbl of data.tables || []) {
         if (!tbl?.name) continue;
         tableNames.push(tbl.name);
         schema[tbl.name] = (tbl.columns || []).map((c) => c.name);
+        this.#schemaTables.push(tbl);
+      }
+      this.#renderSchemaDrawer();
+      if (this.#schemaToggleBtn) {
+        this.#schemaToggleBtn.textContent = `Schema (${tableNames.length})`;
       }
       if (this.#sqlView) {
         this.#sqlView.dispatch({
@@ -505,7 +819,13 @@ class ArrowSqlEditor extends HTMLElement {
           }
           this.#explainPlans = { logical, physical };
           if (this.#explainHeaderMeta) {
-            this.#explainHeaderMeta.textContent = 'DataFusion Logical & Physical Plan · Cedar RLS/CLS Pushed Down';
+            const execMatches = physical.match(/\b[A-Z][A-Za-z0-9]*Exec\b/g) || [];
+            const hasFilter = /\bFilterExec\b|\bFilter:|\bpredicate=/.test(physical + '\n' + logical);
+            const hasPruning = /\bParquetExec\b|\bprojection=/.test(physical + '\n' + logical);
+            const tags = [`${execMatches.length} physical ops`];
+            if (hasFilter) tags.push('Filter/RLS Pushdown');
+            if (hasPruning) tags.push('Column Pruning');
+            this.#explainHeaderMeta.textContent = tags.join(' · ');
           }
           this.#renderExplainText();
         } catch {
@@ -548,6 +868,9 @@ class ArrowSqlEditor extends HTMLElement {
         doc: text,
         extensions: [
           lineNumbers(),
+          this.#explainWrapCompartment.of(
+            this.#explainLineWrap ? EditorView.lineWrapping : [],
+          ),
           EditorState.readOnly.of(true),
           EditorView.editable.of(false),
           datafusionPlanLanguage,

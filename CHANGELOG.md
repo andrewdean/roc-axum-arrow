@@ -2,6 +2,13 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.8.0] — 4th Light-DOM Island `<arrow-sql-editor>` (CodeMirror 6 SQL Editor, Cedar CLS Schema Explorer & DataFusion `EXPLAIN` Viewer)
+- **4th Air-Gapped Light-DOM Island (`static/arrow-sql-editor.js`, `static/vendor/codemirror-sql.mjs`, `app/main.roc`)**: Replaced the plain `<textarea>` in SQL Workbench with a dedicated `<arrow-sql-editor>` Custom Element powered by a vendored 129 KB gzipped CodeMirror 6 ESM bundle (zero CDN, zero Web Workers, zero CSP relaxations, zero Rust changes required to add the island).
+- **Live Cedar CLS-Scoped Autocomplete & Schema Explorer Drawer**: Fetches `GET /api/schema?role=<role>` once per role to populate CodeMirror's PostgreSQL/DataFusion SQL autocomplete and an interactive `Schema (N)` drawer where clicking any Cedar-authorized table or column inserts it at the cursor.
+- **SQL Formatter & Cursor Telemetry**: Added zero-dependency string/comment/parenthesis-safe `Format SQL` (`Shift+Alt+F`), `⌘/Ctrl+Enter` Run SQL, `⌘/Ctrl+Shift+Enter` Explain Plan, and live `Ln X, Col Y` cursor telemetry.
+- **Integrated Syntax-Highlighted DataFusion `EXPLAIN` Plan Viewer**: Streams `(plan_type, plan)` Arrow IPC over the shared HMAC-authenticated `/ws/flight?mode=paged` ticket (Embedded & Arrow Flight modes) into a read-only CodeMirror 6 viewer with a custom DataFusion plan grammar, physical operator count + RLS/projection pushdown tags, `Both / Logical Plan / Physical Plan` tabs, line-`Wrap` toggle, and `Copy Plan`.
+- Updated `DESIGN.md` 4-island topology, OpenAPI (`ETag: "openapi-2.8.0"`), `/api/version`, `flight-server --version`, and Kubernetes tags to **`2.8.0`**.
+
 ## [v2.7.0] — Admin Live Cedar Compliance Matrix (`GET /api/cedar/matrix`) & Native `flight-server --health-check` gRPC Probe
 - **Admin Live Cedar Governance Matrix (`GET /api/cedar/matrix`)**: Evaluates the live active Cedar policy set across all dynamically discovered `DATA_DIR` datasets × roles (`admin`, `emea_desk`, `iex_trader`), returning machine-verifiable RBAC capabilities, compiled RLS predicates, and CLS hidden columns (gated by `Action::"ViewAudit"`, `403` for non-admin). Added `Cedar Matrix` button in `/docs`.
 - **Native Arrow Flight gRPC Health Probe (`flight-server --health-check` & `--version`)**: Added a zero-dependency native gRPC `ListFlights` readiness/healthcheck CLI flag to `flight-server` for container and Kubernetes probes.

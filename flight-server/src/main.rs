@@ -1648,7 +1648,7 @@ fn compile_ag_grid_filter(schema: &Schema, col_name: &str, spec: &serde_json::Va
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
-        println!("roc-arrow-flight-server 2.7.0");
+        println!("roc-arrow-flight-server 2.8.0");
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--health-check") {

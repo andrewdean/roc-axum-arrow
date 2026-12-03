@@ -182,6 +182,18 @@ async function run() {
     `Cedar CLS must strip external_account_number from EMEA Desk SQL Workbench view, got headers: ${sqlEmeaHeaders.join(', ')}`
   );
 
+  // Verify Cedar CLS-scoped Schema Explorer drawer in <arrow-sql-editor>
+  await page.locator('#sql-editor button[data-sql-action="schema"]').click();
+  await page.waitForFunction(() => {
+    const drawer = document.querySelector('#sql-editor .sql-schema-drawer');
+    return drawer && !drawer.hidden && drawer.textContent.includes('accounts') && drawer.textContent.includes('currency_code');
+  }, undefined, { timeout: 5000 });
+  const emeaDrawerText = await page.locator('#sql-editor .sql-schema-drawer').textContent();
+  assert.ok(!emeaDrawerText.includes('external_account_number'), 'Schema drawer must omit CLS-denied external_account_number for EMEA Desk');
+  assert.ok(!emeaDrawerText.includes('audit_events'), 'Schema drawer must omit Admin-only audit_events for EMEA Desk');
+  // Close Schema drawer
+  await page.locator('#sql-editor button[data-sql-action="schema"]').click();
+
   // Explain Plan for EMEA Desk proves Cedar RLS pushdown & CLS column omission in BOTH
   // AG Grid AND the syntax-highlighted CodeMirror 6 DataFusion EXPLAIN Plan viewer!
   await page.locator('#explain-sql-btn').click();
@@ -193,6 +205,7 @@ async function run() {
       && grid.includes('physical_plan')
       && grid.includes('currency_code')
       && expPanel && !expPanel.hidden
+      && expText.includes('physical ops')
       && expText.includes('=== LOGICAL PLAN ===')
       && expText.includes('=== PHYSICAL PLAN ===')
       && expText.toLowerCase().includes('eur');
@@ -200,12 +213,18 @@ async function run() {
   const explainTokenCount = await page.locator('#sql-editor .sql-explain-cm-host .cm-line span').count();
   assert.ok(explainTokenCount >= 3, `expected syntax-highlighted DataFusion EXPLAIN tokens, got ${explainTokenCount}`);
 
-  // Switch EXPLAIN viewer tab to Physical Plan only
+  // Switch EXPLAIN viewer tab to Physical Plan only + test Wrap toggle
   await page.locator('#sql-editor .sql-explain-tabs button', { hasText: 'Physical Plan' }).click();
   await page.waitForFunction(() => {
     const txt = document.querySelector('#sql-editor .sql-explain-cm-host')?.textContent || '';
     return txt.includes('=== PHYSICAL PLAN ===') && !txt.includes('=== LOGICAL PLAN ===');
   }, undefined, { timeout: 5000 });
+  await page.locator('#sql-editor button[data-plan-action="wrap"]').click();
+  await page.waitForFunction(
+    () => document.querySelector('#sql-editor .sql-explain-cm-host .cm-content')?.classList.contains('cm-lineWrapping') === true,
+    undefined,
+    { timeout: 5000 },
+  );
 
   // Recent query history chip re-runs the previous query in 1 click (and hides EXPLAIN panel)
   await page.locator('#toolbar .history-chip').first().click();
@@ -221,6 +240,13 @@ async function run() {
   await page.evaluate((sql) => {
     document.getElementById('sql-editor').value = sql;
   }, 'SELECT currency_code, COUNT(*) AS cnt FROM accounts GROUP BY currency_code ORDER BY cnt DESC');
+  // Verify Format SQL splits clauses onto clean indented multi-line SQL before executing
+  await page.locator('#sql-editor button[data-sql-action="format"]').click();
+  const formattedSql = await page.evaluate(() => document.getElementById('sql-editor').value);
+  assert.ok(
+    formattedSql.includes('\nFROM accounts\nGROUP BY') && formattedSql.includes('\nORDER BY'),
+    `expected Format SQL to split clauses onto multiple lines, got: ${formattedSql}`,
+  );
   await page.locator('#run-sql-btn').click();
   await page.waitForFunction(() => {
     const grid = document.querySelector('#live-grid')?.textContent || '';
@@ -449,7 +475,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.7.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.8.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -478,7 +504,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.7.0');
+  assert.equal(verJson.version, '2.8.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

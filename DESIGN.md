@@ -1,6 +1,6 @@
 # Architecture & Design Specification: Roc + Axum + Datastar + Arrow IPC & Flight
 
-This document specifies the architecture of **roc-axum-arrow**, covering the cross-language boundaries between **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, and **air-gapped Browser JavaScript (Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19)**, how three Light-DOM islands stay synchronized via declarative TEA subscriptions, how **embedded DataFusion/Parquet** and **external Apache Arrow Flight gRPC servers (`FLIGHT_ADDR`)** share one zero-change control plane, and our deliberate non-use of WebAssembly (WASM).
+This document specifies the architecture of **roc-axum-arrow**, covering the cross-language boundaries between **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, and **air-gapped Browser JavaScript (Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6)**, how four Light-DOM islands stay synchronized via declarative TEA subscriptions, how **embedded DataFusion/Parquet** and **external Apache Arrow Flight gRPC servers (`FLIGHT_ADDR`)** share one zero-change control plane, and our deliberate non-use of WebAssembly (WASM).
 
 ---
 
@@ -13,7 +13,7 @@ The system splits every user interaction into three isolated planes so that **do
 | **Control Plane** | **Roc 0.1.0** (native machine code) | `app/main.roc`, `app/Domain/{Auth,Grid,Equity,Account,Trade,VenueAnalytics,SqlWorkbench}.roc`, `platform/{main,Event,Cmd,Sub,Html,Wire,WireJson,Query}.roc` | Domain ADTs, pure-Roc RBAC & Row-Level Security (`Auth.Role`), opaque IDs, pure TEA `init(flags)`/`update`/`subscriptions`, declarative `Query` IR (incl. `InList`, `JoinSpec`, & read-only SQL Workbench `__sql__`), URL navigation codec (`Cmd.ReplaceUrl`), typed Datastar HTML rendering | Native C-ABI FFI (`roc_init`, `roc_update`, `roc_drop_model`) over opaque `Box(Model)` + type-tagged binary `Wire` ↔ Rust; Datastar HTTP `POST` + SSE ↔ Browser |
 | **Data Plane & Host** | **Rust** (`staticlib`, Axum 0.8, Tokio, Arrow 54, DataFusion 46, Parquet 54, Arrow Flight / Tonic 0.12, AWS Cedar 4.15, `jsonwebtoken` 9 + `rustls`) | `host/src/{lib,authn,authz,audit,ffi,wire,replay,catalog,datafusion_engine,live_feed,tickets,flight_ws}.rs`, `policies/authz.cedar` | HTTP/SSE server, optional **JWT/OIDC AuthN** (`AUTH_JWT_SECRET` HS256 / `AUTH_JWKS_URL` RS256/ES256, `Bearer` + cookie, role-lock), authoritative **AWS Cedar 4.15 PDP** (`partial-eval` RBAC + RLS + hot-reload), **structured JSONL Cedar audit trail** (`AUDIT_LOG_FILE`), `X-Auth-Role` gateway header extraction, per-tab HMAC session IDs, same-origin CSRF/CSWSH guard, `/healthz`, `/metrics`, `/export` (CSV/Parquet, embedded + Flight), per-session serialization + idle eviction (`roc_drop_model`), subscription diffing, optional dev SSE action-replay, HMAC-SHA256 principal+role-bound ticket signing & pre-upgrade verification, schema-agnostic `DataCatalog` (CSV/Parquet + bounded `QueryCache`), Apache DataFusion SQL/Join/KPI engine (`mode=summary`, `JoinSpec`), schema-agnostic `LiveFeed` (`0x02 Upsert`/`0x03 Remove`), and full 4-mode **Arrow Flight gRPC pushdown & Live CDC proxy (`FLIGHT_ADDR`)** | Native C-ABI ↔ Roc; gRPC (`arrow-flight`) ↔ external Flight server; Binary WebSocket (`/ws/flight`) + HTTP (`/export`) ↔ Browser |
 | **Arrow Flight Server** | **Rust** (`flight-server`, Tonic 0.12 + Arrow Flight 54 + DataFusion 46 + Parquet 54) | `flight-server/{Cargo.toml,src/main.rs}` | Standalone out-of-process Apache Arrow Flight gRPC server (`do_get`, `list_flights`) backed by DataFusion 46 + Parquet 54 (single-table + multi-table SQL joins + RLS predicates), plus `--convert-parquet` CSV → Zstd Parquet CLI | gRPC (`grpc://FLIGHT_BIND_ADDR`) ↔ `data-explorer` host (`FLIGHT_ADDR`) |
-| **Client Islands** | **JavaScript** (air-gapped vendored ESM in `static/vendor/`, zero CDN, zero bundler) | `static/{index.html,arrow-grid.js,arrow-chart.js,arrow-kpi.js}`, `static/vendor/*` | Three Light-DOM custom-element islands (`<arrow-grid>` AG Grid v33 `infinite` + live CDC overlay; `<arrow-chart>` React 19 + live CDC bars; `<arrow-kpi>` DataFusion VWAP/Notional strip + CSV/Parquet export) isolated via `data-ignore` + `data-ignore-morph` with automatic expired-ticket recovery | SSE (`EventSource`) + `fetch` (`@post`) + Binary WebSocket (`ArrayBuffer`) |
+| **Client Islands** | **JavaScript** (air-gapped vendored ESM in `static/vendor/`, zero CDN, zero bundler) | `static/{index.html,arrow-grid.js,arrow-chart.js,arrow-kpi.js,arrow-sql-editor.js}`, `static/vendor/*` | Four Light-DOM custom-element islands (`<arrow-grid>` AG Grid v33 `infinite` + live CDC overlay; `<arrow-chart>` React 19 + live CDC bars; `<arrow-kpi>` DataFusion VWAP/Notional strip + CSV/Parquet/Arrow export; `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped autocomplete, SQL formatter, schema drawer & DataFusion `EXPLAIN` syntax viewer) isolated via `data-ignore` + `data-ignore-morph` with automatic expired-ticket recovery | SSE (`EventSource`) + `fetch` (`@post`) + Binary WebSocket (`ArrayBuffer`) |
 
 ### System Topology
 
@@ -23,7 +23,8 @@ flowchart LR
         DS["Datastar 1.0.4 (Per-Tab Session + Signals + SSE Morph + URL Sync)"]
         AG["Island 1: arrow-grid (AG Grid 33 infinite + Live CDC)"]
         RC["Island 2: arrow-chart (React 19 + Live CDC)"]
-        KPI["Island 3: arrow-kpi (DataFusion KPI/VWAP + CSV/Parquet Export)"]
+        KPI["Island 3: arrow-kpi (DataFusion KPI/VWAP + CSV/Parquet/Arrow Export)"]
+        SQLE["Island 4: arrow-sql-editor (CodeMirror 6 SQL + Cedar Schema + EXPLAIN)"]
         AJS["apache-arrow 18 JS (Local Vendored)"]
     end
 
@@ -55,17 +56,21 @@ flowchart LR
     DS -. "Morph outer attrs (skips data-ignore + data-ignore-morph)" .-> AG
     DS -. "Morph outer attrs (skips data-ignore + data-ignore-morph)" .-> RC
     DS -. "Morph outer attrs (skips data-ignore + data-ignore-morph)" .-> KPI
+    DS -. "Morph outer attrs (skips data-ignore + data-ignore-morph)" .-> SQLE
     AG -- "CustomEvents (grid-row-selected, grid-query-changed)" --> DS
     RC -- "CustomEvents (chart-slice-selected)" --> DS
-    KPI -- "GET /export?ticket=T2&format=csv|parquet" --> AX
+    SQLE -- "CustomEvents (sql-run, sql-explain)" --> DS
+    KPI -- "GET /export?ticket=T2&format=csv|parquet|arrow" --> AX
 
     AG -- "WS /ws/flight?ticket=T1&mode=paged&live=..." --> WS
     RC -- "WS /ws/flight?ticket=T2&mode=aggregate&live=..." --> WS
     KPI -- "WS /ws/flight?ticket=T2&mode=summary" --> WS
+    SQLE -- "WS /ws/flight?ticket=T1&mode=paged (EXPLAIN) + GET /api/schema" --> WS
     WS -- "Binary Arrow IPC (0x00 Schema, 0x01 Add, 0x02 Upsert, 0x03 Remove, 0x04 Page)" --> AJS
     AJS --> AG
     AJS --> RC
     AJS --> KPI
+    AJS --> SQLE
 
     AX <--> FFI
     AX <--> TKT

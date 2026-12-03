@@ -876,6 +876,85 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
+    .sql-island-tools {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .sql-schema-drawer {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 0.5rem;
+      padding: 0.55rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .sql-schema-drawer[hidden] {
+      display: none;
+    }
+
+    .sql-schema-table {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      padding: 0.45rem 0.55rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+    }
+
+    .sql-schema-table-btn {
+      appearance: none;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .sql-schema-table-btn:hover {
+      text-decoration: underline;
+    }
+
+    .sql-schema-cols {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem;
+    }
+
+    .sql-schema-col-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg);
+      color: var(--text);
+      padding: 0.12rem 0.38rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      cursor: pointer;
+    }
+
+    .sql-schema-col-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .sql-schema-col-type {
+      color: var(--muted);
+      margin-left: 0.25rem;
+      font-size: 0.66rem;
+    }
+
     .sql-actions-bar {
       display: flex;
       flex-wrap: wrap;
