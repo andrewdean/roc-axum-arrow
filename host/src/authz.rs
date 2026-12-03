@@ -1,66 +1,46 @@
-//! Authoritative AWS Cedar (`cedar-policy` 4.15) Policy Decision Point (PDP)
-//! for both RBAC (Action + Dataset) and 10M-row Row-Level Security (RLS).
+//! AWS Cedar Policy Decision Point (PDP) for RBAC + Row-Level Security (RLS)
+//! + Column-Level Security (CLS).
 //!
-//! Uses Cedar's **partial evaluation** (`Authorizer::is_authorized_partial`) with
-//! unknown row-level attributes (`RestrictedExpression::new_unknown`) to compile
-//! residual `.cedar` policies **once per ticket/query** into Arrow/DataFusion
-//! predicates pushed straight down into Parquet row-group pruning and vectorized scans.
+//! Uses `cedar-policy` partial evaluation (`is_authorized_partial`) with known
+//! `(principal, role, action, resource.dataset)` and unknown row/column attributes,
+//! compiling residual `.cedar` policies once per ticket/request into deduplicated
+//! Arrow/DataFusion filter pushdowns and zero-copy Arrow `Schema`/`RecordBatch`
+//! projections.
 
-use crate::audit::{AuditLogger, AuditPredicate, AuditStats};
+use crate::audit::{AuditDecision, AuditEntry, AuditError, AuditLogger, AuditStats};
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{ArrowError, Schema};
 use cedar_policy::{
     Authorizer, Context as CedarContext, Decision, Effect, Entities, Entity, EntityId,
     EntityTypeName, EntityUid, PolicySet, Request, RestrictedExpression,
 };
+pub use query_core::{Predicate as RlsPredicate, PredicateOp, SqlTableScope, TableAccess};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, RwLock},
     time::{Instant, SystemTime},
 };
+use thiserror::Error;
 
 const EMBEDDED_POLICIES: &str = include_str!("../../policies/authz.cedar");
 
-/// Row-level attributes treated as Cedar `Unknown`s during partial evaluation so
-/// residual policies compile cleanly to Arrow / DataFusion filter predicates.
+/// Row attributes exposed as Cedar `Unknown`s for partial-evaluation RLS compilation.
 const UNKNOWN_ROW_ATTRS: &[&str] = &[
     "voting_rights",
     "currency_code",
     "venue",
     "share_class",
     "account_type",
-    "symbol",
+    "status",
     "side",
+    "symbol",
     "region",
-    "mic_code",
 ];
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum AuthzAction {
-    Query,
-    Export,
-    LiveTape,
-    SqlQuery,
-    ViewAudit,
-}
-
-impl AuthzAction {
-    fn cedar_id(self) -> &'static str {
-        match self {
-            AuthzAction::Query => "Query",
-            AuthzAction::Export => "Export",
-            AuthzAction::LiveTape => "LiveTape",
-            AuthzAction::SqlQuery => "SqlQuery",
-            AuthzAction::ViewAudit => "ViewAudit",
-        }
-    }
-}
-
-pub use query_core::{Predicate as RlsPredicate, PredicateOp, SqlTableScope, TableAccess};
 
 /// Logical tables exposed inside the Read-Only DataFusion SQL Workbench, mapped to their
 /// underlying catalog dataset identifiers so Cedar RLS (`Action::"Query"`) and CLS
@@ -72,11 +52,186 @@ pub const SQL_LOGICAL_TABLES: &[(&str, &str)] = &[
     ("venues", "venues-000.csv"),
 ];
 
+// ---------------------------------------------------------------------------
+// Boundary Newtypes, Sealed Proofs & Typed Errors
+// ---------------------------------------------------------------------------
+
+/// Normalized Cedar role identifier (e.g. `admin`, `emea_desk`, `iex_trader`).
+/// Unknown names are preserved verbatim so Cedar fails closed (`Deny`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct CedarRole(String);
+
+impl CedarRole {
+    pub fn parse(raw: &str) -> Self {
+        let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "admin" => "admin".to_owned(),
+            "emea" | "emea_desk" => "emea_desk".to_owned(),
+            "iex" | "iex_trader" => "iex_trader".to_owned(),
+            other => other.to_owned(),
+        };
+        Self(normalized)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CedarRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for CedarRole {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Non-empty, ASCII-sanitized Cedar user subject (`User::"<subject>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct Subject(String);
+
+impl Subject {
+    pub fn from_raw_or_role(raw: &str, role: &CedarRole) -> Self {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@' | ':'))
+            .take(64)
+            .collect();
+        if cleaned.is_empty() {
+            Self(role.as_str().to_owned())
+        } else {
+            Self(cleaned)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Subject {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Sealed filter JSON proven to have passed Cedar authorization and RLS
+/// predicate injection. Constructible *exclusively* by [`CedarAuthorizer::authorize_filter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedFilter(String);
+
+impl AuthorizedFilter {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum AuthzError {
+    #[error("access denied by Cedar policy for action {action:?} on dataset '{dataset}'")]
+    Denied {
+        action: AuthzAction,
+        dataset: String,
+    },
+    #[error("unknown Cedar action '{0}' (expected Query, Export, LiveTape, SqlQuery, ViewAudit)")]
+    UnknownAction(String),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AuthzAction {
+    Query,
+    Export,
+    LiveTape,
+    SqlQuery,
+    ViewAudit,
+}
+
+impl AuthzAction {
+    pub const fn cedar_id(self) -> &'static str {
+        match self {
+            Self::Query => "Query",
+            Self::Export => "Export",
+            Self::LiveTape => "LiveTape",
+            Self::SqlQuery => "SqlQuery",
+            Self::ViewAudit => "ViewAudit",
+        }
+    }
+}
+
+impl FromStr for AuthzAction {
+    type Err = AuthzError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "query" => Ok(Self::Query),
+            "export" => Ok(Self::Export),
+            "livetape" | "live_tape" => Ok(Self::LiveTape),
+            "sqlquery" | "sql_query" | "sql" => Ok(Self::SqlQuery),
+            "viewaudit" | "view_audit" | "audit" => Ok(Self::ViewAudit),
+            other => Err(AuthzError::UnknownAction(other.to_owned())),
+        }
+    }
+}
+
+/// Controls whether a Cedar evaluation emits an entry to the structured audit trail.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AuditMode {
+    Record,
+    Skip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzDecision {
     AllowUnrestricted,
     AllowWithRls(Vec<RlsPredicate>),
     Deny,
+}
+
+impl AuthzDecision {
+    pub const fn is_allowed(&self) -> bool {
+        !matches!(self, Self::Deny)
+    }
+}
+
+/// Fail-closed Column-Level Security projection result.
+#[derive(Debug, Clone)]
+pub enum ClsProjection {
+    Unrestricted(Arc<Schema>),
+    Projected {
+        schema: Arc<Schema>,
+        keep_indices: Vec<usize>,
+    },
+}
+
+impl ClsProjection {
+    pub fn schema(&self) -> &Arc<Schema> {
+        match self {
+            Self::Unrestricted(s) | Self::Projected { schema: s, .. } => s,
+        }
+    }
+
+    pub fn project_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+        match self {
+            Self::Unrestricted(_) => Ok(batch.clone()),
+            Self::Projected { keep_indices, .. } => batch.project(keep_indices),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -87,14 +242,40 @@ pub struct ActionCapabilities {
     pub can_sql_query: bool,
 }
 
+/// Backing source for active Cedar policies (eliminates paired `Option`s on `LoadedPolicies`).
+enum PolicySource {
+    Embedded,
+    Inline,
+    File {
+        path: PathBuf,
+        label: String,
+        last_stat: Option<(SystemTime, u64)>,
+        reload_count: u64,
+    },
+}
+
+impl PolicySource {
+    fn label(&self) -> &str {
+        match self {
+            Self::Embedded => "embedded:policies/authz.cedar",
+            Self::Inline => "candidate:inline",
+            Self::File { label, .. } => label.as_str(),
+        }
+    }
+
+    fn reload_count(&self) -> u64 {
+        match self {
+            Self::File { reload_count, .. } => *reload_count,
+            Self::Embedded | Self::Inline => 0,
+        }
+    }
+}
+
 struct LoadedPolicies {
     policy_set: Arc<PolicySet>,
     policy_count: usize,
-    source_label: String,
-    file_path: Option<PathBuf>,
-    last_stat: Option<(SystemTime, u64)>,
+    source: PolicySource,
     last_src: String,
-    reload_count: u64,
 }
 
 fn file_stat_sig(path: &Path) -> Option<(SystemTime, u64)> {
@@ -110,48 +291,54 @@ pub struct CedarAuthorizer {
 }
 
 impl CedarAuthorizer {
-    /// Loads Cedar policies from `CEDAR_POLICY_FILE`, or `policies/authz.cedar` if present,
-    /// falling back to the embedded `policies/authz.cedar` compiled into the binary.
+    /// Loads Cedar policies from `override_path` (if provided), else `policies/authz.cedar`
+    /// on disk (if present), else the embedded default policy set.
     #[allow(dead_code)]
     pub fn load(override_path: Option<&str>) -> Result<Self> {
         Self::load_with_audit(override_path, AuditLogger::disabled())
     }
 
     pub fn load_with_audit(override_path: Option<&str>, audit: AuditLogger) -> Result<Self> {
-        let (src, label, file_path) = if let Some(p) = override_path.filter(|s| !s.trim().is_empty())
-        {
+        let (src, source) = if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
             let pb = PathBuf::from(p);
             let text = std::fs::read_to_string(&pb)
                 .with_context(|| format!("failed to read CEDAR_POLICY_FILE={p}"))?;
-            (text, p.to_owned(), Some(pb))
-        } else if let Ok(text) = std::fs::read_to_string("policies/authz.cedar") {
+            let last_stat = file_stat_sig(&pb);
             (
                 text,
-                "policies/authz.cedar".to_owned(),
-                Some(PathBuf::from("policies/authz.cedar")),
+                PolicySource::File {
+                    path: pb,
+                    label: p.to_owned(),
+                    last_stat,
+                    reload_count: 0,
+                },
+            )
+        } else if let Ok(text) = std::fs::read_to_string("policies/authz.cedar") {
+            let pb = PathBuf::from("policies/authz.cedar");
+            let last_stat = file_stat_sig(&pb);
+            (
+                text,
+                PolicySource::File {
+                    path: pb,
+                    label: "policies/authz.cedar".to_owned(),
+                    last_stat,
+                    reload_count: 0,
+                },
             )
         } else {
-            (
-                EMBEDDED_POLICIES.to_owned(),
-                "embedded:policies/authz.cedar".to_owned(),
-                None,
-            )
+            (EMBEDDED_POLICIES.to_owned(), PolicySource::Embedded)
         };
 
         let policy_set = PolicySet::from_str(&src)
-            .with_context(|| format!("failed to parse Cedar policy set ({label})"))?;
+            .with_context(|| format!("failed to parse Cedar policy set ({})", source.label()))?;
         let policy_count = policy_set.policies().count();
-        let last_stat = file_path.as_deref().and_then(file_stat_sig);
 
         Ok(Self {
             inner: Arc::new(RwLock::new(LoadedPolicies {
                 policy_set: Arc::new(policy_set),
                 policy_count,
-                source_label: label,
-                file_path,
-                last_stat,
+                source,
                 last_src: src,
-                reload_count: 0,
             })),
             audit,
         })
@@ -167,11 +354,8 @@ impl CedarAuthorizer {
             inner: Arc::new(RwLock::new(LoadedPolicies {
                 policy_set: Arc::new(policy_set),
                 policy_count,
-                source_label: "candidate:inline".to_owned(),
-                file_path: None,
-                last_stat: None,
+                source: PolicySource::Inline,
                 last_src: src.to_owned(),
-                reload_count: 0,
             })),
             audit: AuditLogger::disabled(),
         })
@@ -189,15 +373,19 @@ impl CedarAuthorizer {
         self.audit.recent(limit)
     }
 
-    pub fn audit_record_batch(&self) -> Result<(Arc<Schema>, RecordBatch)> {
+    pub fn audit_record_batch(&self) -> Result<(Arc<Schema>, RecordBatch), AuditError> {
         self.audit.to_record_batch()
     }
 
     pub fn can_view_audit(&self, principal: &str, role: &str) -> bool {
-        !matches!(
-            self.authorize_principal(principal, role, AuthzAction::ViewAudit, "__audit__", false),
-            AuthzDecision::Deny
+        self.authorize_principal(
+            principal,
+            role,
+            AuthzAction::ViewAudit,
+            "__audit__",
+            AuditMode::Skip,
         )
+        .is_allowed()
     }
 
     pub fn policy_count(&self) -> usize {
@@ -207,12 +395,15 @@ impl CedarAuthorizer {
     pub fn source_label(&self) -> String {
         self.inner
             .read()
-            .map(|g| g.source_label.clone())
+            .map(|g| g.source.label().to_owned())
             .unwrap_or_default()
     }
 
     pub fn reload_count(&self) -> u64 {
-        self.inner.read().map(|g| g.reload_count).unwrap_or(0)
+        self.inner
+            .read()
+            .map(|g| g.source.reload_count())
+            .unwrap_or(0)
     }
 
     pub fn policy_source_text(&self) -> String {
@@ -230,10 +421,12 @@ impl CedarAuthorizer {
             let Ok(g) = self.inner.read() else {
                 return false;
             };
-            let Some(p) = g.file_path.clone() else {
-                return false;
-            };
-            (p, g.last_stat)
+            match &g.source {
+                PolicySource::File {
+                    path, last_stat, ..
+                } => (path.clone(), *last_stat),
+                PolicySource::Embedded | PolicySource::Inline => return false,
+            }
         };
 
         let Some(curr_stat) = file_stat_sig(&path) else {
@@ -250,7 +443,9 @@ impl CedarAuthorizer {
         let Ok(mut g) = self.inner.write() else {
             return false;
         };
-        g.last_stat = Some(curr_stat);
+        if let PolicySource::File { last_stat, .. } = &mut g.source {
+            *last_stat = Some(curr_stat);
+        }
         if src == g.last_src {
             return false;
         }
@@ -261,17 +456,23 @@ impl CedarAuthorizer {
                 g.policy_set = Arc::new(next_set);
                 g.policy_count = count;
                 g.last_src = src;
-                g.reload_count += 1;
-                println!(
-                    "[cedar] hot-reloaded {count} policies from {} (reload #{})",
-                    g.source_label, g.reload_count
-                );
+                if let PolicySource::File {
+                    label,
+                    reload_count,
+                    ..
+                } = &mut g.source
+                {
+                    *reload_count += 1;
+                    println!(
+                        "[cedar] hot-reloaded {count} policies from {label} (reload #{reload_count})"
+                    );
+                }
                 true
             }
             Err(err) => {
                 eprintln!(
                     "[cedar] hot-reload failed for {} ({err}); keeping previous valid policy set",
-                    g.source_label
+                    g.source.label()
                 );
                 false
             }
@@ -281,12 +482,7 @@ impl CedarAuthorizer {
     /// Normalizes role aliases (`""`/`"admin"`, `"emea"`/`"emea_desk"`, `"iex"`/`"iex_trader"`).
     /// Unknown role names are preserved as-is so Cedar fails closed (`Deny`).
     pub fn normalize_role(raw: &str) -> String {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "admin" => "admin".to_owned(),
-            "emea" | "emea_desk" => "emea_desk".to_owned(),
-            "iex" | "iex_trader" => "iex_trader".to_owned(),
-            other => other.to_owned(),
-        }
+        CedarRole::parse(raw).as_str().to_owned()
     }
 
     /// Evaluates Cedar policies for `(role, action, dataset)` using partial evaluation.
@@ -297,7 +493,7 @@ impl CedarAuthorizer {
         action: AuthzAction,
         dataset: &str,
     ) -> AuthzDecision {
-        self.authorize_principal(role, role, action, dataset, false)
+        self.authorize_principal(role, role, action, dataset, AuditMode::Skip)
     }
 
     /// Evaluates Cedar policies for `(User::<principal> in Role::<role>, action, dataset)`
@@ -308,64 +504,31 @@ impl CedarAuthorizer {
         role: &str,
         action: AuthzAction,
         dataset: &str,
-        record_audit: bool,
+        audit_mode: AuditMode,
     ) -> AuthzDecision {
         let t0 = Instant::now();
         let _ = self.reload_if_changed();
-        let norm_role = Self::normalize_role(role);
-        let eff_principal = if principal.trim().is_empty() {
-            norm_role.as_str()
-        } else {
-            principal.trim()
-        };
+        let norm_role = CedarRole::parse(role);
+        let subject = Subject::from_raw_or_role(principal, &norm_role);
 
-        let decision = self.eval_partial(eff_principal, &norm_role, action, dataset);
+        let decision = self.eval_partial(&subject, &norm_role, action, dataset);
 
-        if record_audit {
+        if audit_mode == AuditMode::Record {
             let latency_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            match &decision {
-                AuthzDecision::AllowUnrestricted => {
-                    self.audit.record(
-                        eff_principal,
-                        &norm_role,
-                        action.cedar_id(),
-                        dataset,
-                        "allow",
-                        &[],
-                        latency_us,
-                    );
-                }
-                AuthzDecision::AllowWithRls(preds) => {
-                    let audit_preds: Vec<AuditPredicate<'_>> = preds
-                        .iter()
-                        .map(|p| AuditPredicate {
-                            col: &p.col,
-                            op: p.op.as_wire_str(),
-                            val: &p.val,
-                        })
-                        .collect();
-                    self.audit.record(
-                        eff_principal,
-                        &norm_role,
-                        action.cedar_id(),
-                        dataset,
-                        "allow_rls",
-                        &audit_preds,
-                        latency_us,
-                    );
-                }
-                AuthzDecision::Deny => {
-                    self.audit.record(
-                        eff_principal,
-                        &norm_role,
-                        action.cedar_id(),
-                        dataset,
-                        "deny",
-                        &[],
-                        latency_us,
-                    );
-                }
-            }
+            let (audit_decision, rls_preds): (AuditDecision, &[RlsPredicate]) = match &decision {
+                AuthzDecision::AllowUnrestricted => (AuditDecision::Allow, &[]),
+                AuthzDecision::AllowWithRls(preds) => (AuditDecision::AllowRls, preds.as_slice()),
+                AuthzDecision::Deny => (AuditDecision::Deny, &[]),
+            };
+            self.audit.record(AuditEntry {
+                principal: subject.as_str(),
+                role: norm_role.as_str(),
+                action: action.cedar_id(),
+                dataset,
+                decision: audit_decision,
+                rls_predicates: rls_preds,
+                latency_us,
+            });
         }
 
         decision
@@ -373,8 +536,8 @@ impl CedarAuthorizer {
 
     fn eval_partial(
         &self,
-        principal: &str,
-        norm_role: &str,
+        principal: &Subject,
+        role: &CedarRole,
         action: AuthzAction,
         dataset: &str,
     ) -> AuthzDecision {
@@ -383,7 +546,7 @@ impl CedarAuthorizer {
             Err(_) => return AuthzDecision::Deny,
         };
 
-        let Ok((request, entities)) = build_partial_request(principal, norm_role, action, dataset)
+        let Ok((request, entities)) = build_partial_request(principal, role, action, dataset)
         else {
             return AuthzDecision::Deny;
         };
@@ -395,35 +558,29 @@ impl CedarAuthorizer {
             Some(Decision::Allow) => AuthzDecision::AllowUnrestricted,
             Some(Decision::Deny) => AuthzDecision::Deny,
             None => {
-                // Fail closed if any residual `forbid` policy remains un-eliminated.
-                let mut permit_preds: Vec<Vec<RlsPredicate>> = Vec::new();
-                for residual in partial.nontrivial_residuals() {
-                    if residual.effect() == Effect::Forbid {
-                        return AuthzDecision::Deny;
-                    }
-                    let Ok(json) = residual.to_json() else {
-                        return AuthzDecision::Deny;
-                    };
-                    match compile_residual_policy_json(&json) {
-                        Some(preds) if !preds.is_empty() => permit_preds.push(preds),
-                        _ => return AuthzDecision::Deny,
-                    }
-                }
+                // Fail closed if any residual `forbid` policy remains un-eliminated
+                // or any permit residual cannot be cleanly compiled.
+                let permit_preds: Option<Vec<Vec<RlsPredicate>>> = partial
+                    .nontrivial_residuals()
+                    .map(|residual| {
+                        if residual.effect() == Effect::Forbid {
+                            return None;
+                        }
+                        let json = residual.to_json().ok()?;
+                        compile_residual_policy_json(&json).filter(|p| !p.is_empty())
+                    })
+                    .collect();
 
-                // Single residual permit policy (conjunction of predicates) -> direct pushdown.
-                // Multiple residual permit policies for the same dataset would require OR across
-                // policies; our policy set partitions by dataset so each dataset yields <= 1.
-                if permit_preds.len() == 1 {
-                    AuthzDecision::AllowWithRls(permit_preds.remove(0))
-                } else {
-                    AuthzDecision::Deny
+                match permit_preds.as_deref() {
+                    Some([single]) => AuthzDecision::AllowWithRls(single.clone()),
+                    _ => AuthzDecision::Deny,
                 }
             }
         }
     }
 
-    /// Computes live action-level UI capabilities (`Query`, `Export`, `LiveTape`) for
-    /// `(role, dataset)` directly from the active Cedar policy set (without polluting audit logs).
+    /// Computes live action-level UI capabilities (`Query`, `Export`, `LiveTape`, `SqlQuery`)
+    /// directly from the active Cedar policy set (without polluting audit logs).
     #[allow(dead_code)]
     pub fn capabilities_for(&self, role: &str, dataset: &str) -> ActionCapabilities {
         self.capabilities_for_principal(role, role, dataset)
@@ -435,23 +592,15 @@ impl CedarAuthorizer {
         role: &str,
         dataset: &str,
     ) -> ActionCapabilities {
+        let check = |action, ds| {
+            self.authorize_principal(principal, role, action, ds, AuditMode::Skip)
+                .is_allowed()
+        };
         ActionCapabilities {
-            can_query: !matches!(
-                self.authorize_principal(principal, role, AuthzAction::Query, dataset, false),
-                AuthzDecision::Deny
-            ),
-            can_export: !matches!(
-                self.authorize_principal(principal, role, AuthzAction::Export, dataset, false),
-                AuthzDecision::Deny
-            ),
-            can_live_tape: !matches!(
-                self.authorize_principal(principal, role, AuthzAction::LiveTape, dataset, false),
-                AuthzDecision::Deny
-            ),
-            can_sql_query: !matches!(
-                self.authorize_principal(principal, role, AuthzAction::SqlQuery, "__sql__", false),
-                AuthzDecision::Deny
-            ),
+            can_query: check(AuthzAction::Query, dataset),
+            can_export: check(AuthzAction::Export, dataset),
+            can_live_tape: check(AuthzAction::LiveTape, dataset),
+            can_sql_query: check(AuthzAction::SqlQuery, "__sql__"),
         }
     }
 
@@ -465,23 +614,19 @@ impl CedarAuthorizer {
         column: &str,
     ) -> bool {
         let _ = self.reload_if_changed();
-        let policy_set = match self.inner.read() {
-            Ok(g) => g.policy_set.clone(),
-            Err(_) => return false,
+        let Ok(policy_set) = self.inner.read().map(|g| g.policy_set.clone()) else {
+            return false;
         };
-        let norm_role = Self::normalize_role(role);
-        let eff_principal = if principal.trim().is_empty() {
-            norm_role.as_str()
-        } else {
-            principal.trim()
-        };
-        let Ok((request, entities)) =
-            build_column_request(eff_principal, &norm_role, dataset, column)
+        let norm_role = CedarRole::parse(role);
+        let subject = Subject::from_raw_or_role(principal, &norm_role);
+        let Ok((request, entities)) = build_column_request(&subject, &norm_role, dataset, column)
         else {
             return false;
         };
-        let authorizer = Authorizer::new();
-        authorizer.is_authorized(&request, &policy_set, &entities).decision() == Decision::Allow
+        Authorizer::new()
+            .is_authorized(&request, &policy_set, &entities)
+            .decision()
+            == Decision::Allow
     }
 
     /// Returns the list of columns denied by Cedar CLS (`Action::"ViewColumn"`) from `columns`.
@@ -518,9 +663,8 @@ impl CedarAuthorizer {
     }
 
     /// Partial-evaluates Cedar CLS (`Action::"ViewColumn"`, `resource.column == Unknown("column")`)
-    /// to extract the exact set of forbidden column names for `(principal, role, dataset)` without
-    /// requiring local table schemas. Returns `None` (fail-closed) if all columns are denied or an
-    /// unrepresentable `forbid` residual remains.
+    /// to extract the sorted, deduplicated set of forbidden column names without requiring local
+    /// schemas. Returns `None` (fail-closed) if all columns are denied or unrepresentable.
     pub fn denied_columns_partial(
         &self,
         principal: &str,
@@ -529,22 +673,17 @@ impl CedarAuthorizer {
     ) -> Option<Vec<String>> {
         let _ = self.reload_if_changed();
         let policy_set = self.inner.read().ok()?.policy_set.clone();
-        let norm_role = Self::normalize_role(role);
-        let eff_principal = if principal.trim().is_empty() {
-            norm_role.as_str()
-        } else {
-            principal.trim()
-        };
+        let norm_role = CedarRole::parse(role);
+        let subject = Subject::from_raw_or_role(principal, &norm_role);
         let (request, entities) =
-            build_partial_column_request(eff_principal, &norm_role, dataset).ok()?;
-        let authorizer = Authorizer::new();
-        let partial = authorizer.is_authorized_partial(&request, &policy_set, &entities);
+            build_partial_column_request(&subject, &norm_role, dataset).ok()?;
+        let partial = Authorizer::new().is_authorized_partial(&request, &policy_set, &entities);
 
         match partial.decision() {
             Some(Decision::Allow) => Some(Vec::new()),
             Some(Decision::Deny) => None,
             None => {
-                let mut denied: Vec<String> = Vec::new();
+                let mut denied = BTreeSet::new();
                 for residual in partial.nontrivial_residuals() {
                     if residual.effect() != Effect::Forbid {
                         continue;
@@ -560,28 +699,22 @@ impl CedarAuthorizer {
                         }
                         match pred.op {
                             PredicateOp::Eq => {
-                                if !denied.contains(&pred.val) {
-                                    denied.push(pred.val);
-                                }
+                                denied.insert(pred.val);
                             }
                             PredicateOp::In => {
-                                for item in pred
-                                    .val
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if !denied.iter().any(|d| d == item) {
-                                        denied.push(item.to_owned());
-                                    }
-                                }
+                                denied.extend(
+                                    pred.val
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned),
+                                );
                             }
                             _ => return None,
                         }
                     }
                 }
-                denied.sort();
-                Some(denied)
+                Some(denied.into_iter().collect())
             }
         }
     }
@@ -612,8 +745,13 @@ impl CedarAuthorizer {
         tables
             .iter()
             .map(|(alias, source)| {
-                let decision =
-                    self.authorize_principal(principal, role, AuthzAction::Query, source, false);
+                let decision = self.authorize_principal(
+                    principal,
+                    role,
+                    AuthzAction::Query,
+                    source,
+                    AuditMode::Skip,
+                );
                 let rls_preds = match decision {
                     AuthzDecision::Deny => None,
                     AuthzDecision::AllowUnrestricted => Some(Vec::new()),
@@ -632,94 +770,81 @@ impl CedarAuthorizer {
             .collect()
     }
 
-    /// Projects an Arrow `Schema` against Cedar Column-Level Security (`Action::"ViewColumn"`).
-    /// Returns `(projected_schema, Some(keep_indices))` when at least one column is denied, or
-    /// `(schema.clone(), None)` when all columns are visible (zero overhead).
+    /// Fail-closed Arrow `Schema` projection against Cedar Column-Level Security (`Action::"ViewColumn"`).
     pub fn project_schema_cls(
         &self,
         schema: &Arc<Schema>,
         principal: &str,
         role: &str,
         dataset: &str,
-    ) -> (Arc<Schema>, Option<Vec<usize>>) {
-        let mut keep = Vec::with_capacity(schema.fields().len());
-        let mut any_denied = false;
-        for (i, field) in schema.fields().iter().enumerate() {
-            if self.can_view_column(principal, role, dataset, field.name()) {
-                keep.push(i);
-            } else {
-                any_denied = true;
-            }
-        }
-        if !any_denied {
-            return (schema.clone(), None);
-        }
-        if let Ok(proj) = schema.project(&keep) {
-            (Arc::new(proj), Some(keep))
+    ) -> Result<ClsProjection, ArrowError> {
+        let keep: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| self.can_view_column(principal, role, dataset, field.name()))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if keep.len() == schema.fields().len() {
+            Ok(ClsProjection::Unrestricted(schema.clone()))
         } else {
-            (schema.clone(), None)
+            let projected = Arc::new(schema.project(&keep)?);
+            Ok(ClsProjection::Projected {
+                schema: projected,
+                keep_indices: keep,
+            })
         }
-    }
-
-    /// Zero-copy projects a `RecordBatch` to the allowed column indices (or clones if unrestricted).
-    pub fn project_batch_cls(
-        batch: &RecordBatch,
-        keep: Option<&[usize]>,
-    ) -> Result<RecordBatch> {
-        match keep {
-            Some(indices) => Ok(batch.project(indices)?),
-            None => Ok(batch.clone()),
-        }
-    }
-
-    /// Authorizes `(role, action, dataset)` via Cedar and injects any required RLS
-    /// predicates into `filter_json` before HMAC ticket signing (fail-closed on `Deny`).
-    #[allow(dead_code)]
-    pub fn enforce_filter_json(
-        &self,
-        role: &str,
-        action: AuthzAction,
-        dataset: &str,
-        filter_json: &str,
-    ) -> std::result::Result<String, ()> {
-        self.enforce_filter_json_for_principal(role, role, action, dataset, filter_json)
     }
 
     /// Authorizes `(User::<principal> in Role::<role>, action, dataset)` via Cedar, emits a
-    /// structured audit record, and injects any required RLS predicates into `filter_json`.
-    pub fn enforce_filter_json_for_principal(
+    /// structured audit record, and injects any required RLS predicates into a sealed
+    /// [`AuthorizedFilter`] required for HMAC ticket minting.
+    pub fn authorize_filter(
         &self,
         principal: &str,
         role: &str,
         action: AuthzAction,
         dataset: &str,
         filter_json: &str,
-    ) -> std::result::Result<String, ()> {
-        match self.authorize_principal(principal, role, action, dataset, true) {
-            AuthzDecision::Deny => Err(()),
-            AuthzDecision::AllowUnrestricted => Ok(filter_json.to_owned()),
-            AuthzDecision::AllowWithRls(rls_preds) => Ok(merge_rls_into_filter_json(
-                filter_json,
-                &rls_preds,
+    ) -> Result<AuthorizedFilter, AuthzError> {
+        match self.authorize_principal(principal, role, action, dataset, AuditMode::Record) {
+            AuthzDecision::Deny => Err(AuthzError::Denied {
+                action,
+                dataset: dataset.to_owned(),
+            }),
+            AuthzDecision::AllowUnrestricted => Ok(AuthorizedFilter(filter_json.to_owned())),
+            AuthzDecision::AllowWithRls(rls_preds) => Ok(AuthorizedFilter(
+                merge_rls_into_filter_json(filter_json, &rls_preds),
             )),
         }
     }
 }
 
-fn build_partial_request(
-    principal: &str,
-    role: &str,
-    action: AuthzAction,
-    dataset: &str,
-) -> Result<(Request, Entities)> {
+fn build_principal_entities(
+    principal: &Subject,
+    role: &CedarRole,
+) -> Result<(EntityUid, [Entity; 2])> {
     let role_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("Role")?,
-        EntityId::from_str(role)?,
+        EntityId::from_str(role.as_str())?,
     );
     let user_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("User")?,
-        EntityId::from_str(principal)?,
+        EntityId::from_str(principal.as_str())?,
     );
+    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
+    let user_entity = Entity::new(user_uid.clone(), HashMap::new(), HashSet::from([role_uid]))?;
+    Ok((user_uid, [role_entity, user_entity]))
+}
+
+fn build_partial_request(
+    principal: &Subject,
+    role: &CedarRole,
+    action: AuthzAction,
+    dataset: &str,
+) -> Result<(Request, Entities)> {
+    let (user_uid, [role_entity, user_entity]) = build_principal_entities(principal, role)?;
     let action_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("Action")?,
         EntityId::from_str(action.cedar_id())?,
@@ -728,49 +853,30 @@ fn build_partial_request(
         EntityTypeName::from_str("Row")?,
         EntityId::from_str("row")?,
     );
-
-    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
-    let user_entity = Entity::new(
-        user_uid.clone(),
-        HashMap::new(),
-        HashSet::from([role_uid]),
-    )?;
-
-    let mut row_attrs: HashMap<String, RestrictedExpression> = HashMap::new();
-    row_attrs.insert(
+    let row_attrs: HashMap<String, RestrictedExpression> = std::iter::once((
         "dataset".to_owned(),
         RestrictedExpression::new_string(dataset.to_owned()),
-    );
-    for &attr in UNKNOWN_ROW_ATTRS {
-        row_attrs.insert(attr.to_owned(), RestrictedExpression::new_unknown(attr));
-    }
+    ))
+    .chain(
+        UNKNOWN_ROW_ATTRS
+            .iter()
+            .map(|&attr| (attr.to_owned(), RestrictedExpression::new_unknown(attr))),
+    )
+    .collect();
     let row_entity = Entity::new(row_uid.clone(), row_attrs, HashSet::new())?;
 
     let entities = Entities::from_entities([role_entity, user_entity, row_entity], None)?;
-    let request = Request::new(
-        user_uid,
-        action_uid,
-        row_uid,
-        CedarContext::empty(),
-        None,
-    )?;
+    let request = Request::new(user_uid, action_uid, row_uid, CedarContext::empty(), None)?;
     Ok((request, entities))
 }
 
 fn build_column_request(
-    principal: &str,
-    role: &str,
+    principal: &Subject,
+    role: &CedarRole,
     dataset: &str,
     column: &str,
 ) -> Result<(Request, Entities)> {
-    let role_uid = EntityUid::from_type_name_and_id(
-        EntityTypeName::from_str("Role")?,
-        EntityId::from_str(role)?,
-    );
-    let user_uid = EntityUid::from_type_name_and_id(
-        EntityTypeName::from_str("User")?,
-        EntityId::from_str(principal)?,
-    );
+    let (user_uid, [role_entity, user_entity]) = build_principal_entities(principal, role)?;
     let action_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("Action")?,
         EntityId::from_str("ViewColumn")?,
@@ -779,48 +885,29 @@ fn build_column_request(
         EntityTypeName::from_str("Column")?,
         EntityId::from_str(&format!("{dataset}:{column}"))?,
     );
-
-    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
-    let user_entity = Entity::new(
-        user_uid.clone(),
-        HashMap::new(),
-        HashSet::from([role_uid]),
-    )?;
-    let mut col_attrs: HashMap<String, RestrictedExpression> = HashMap::new();
-    col_attrs.insert(
-        "dataset".to_owned(),
-        RestrictedExpression::new_string(dataset.to_owned()),
-    );
-    col_attrs.insert(
-        "column".to_owned(),
-        RestrictedExpression::new_string(column.to_owned()),
-    );
+    let col_attrs = HashMap::from([
+        (
+            "dataset".to_owned(),
+            RestrictedExpression::new_string(dataset.to_owned()),
+        ),
+        (
+            "column".to_owned(),
+            RestrictedExpression::new_string(column.to_owned()),
+        ),
+    ]);
     let col_entity = Entity::new(col_uid.clone(), col_attrs, HashSet::new())?;
 
     let entities = Entities::from_entities([role_entity, user_entity, col_entity], None)?;
-    let request = Request::new(
-        user_uid,
-        action_uid,
-        col_uid,
-        CedarContext::empty(),
-        None,
-    )?;
+    let request = Request::new(user_uid, action_uid, col_uid, CedarContext::empty(), None)?;
     Ok((request, entities))
 }
 
 fn build_partial_column_request(
-    principal: &str,
-    role: &str,
+    principal: &Subject,
+    role: &CedarRole,
     dataset: &str,
 ) -> Result<(Request, Entities)> {
-    let role_uid = EntityUid::from_type_name_and_id(
-        EntityTypeName::from_str("Role")?,
-        EntityId::from_str(role)?,
-    );
-    let user_uid = EntityUid::from_type_name_and_id(
-        EntityTypeName::from_str("User")?,
-        EntityId::from_str(principal)?,
-    );
+    let (user_uid, [role_entity, user_entity]) = build_principal_entities(principal, role)?;
     let action_uid = EntityUid::from_type_name_and_id(
         EntityTypeName::from_str("Action")?,
         EntityId::from_str("ViewColumn")?,
@@ -829,32 +916,20 @@ fn build_partial_column_request(
         EntityTypeName::from_str("Column")?,
         EntityId::from_str(&format!("{dataset}:*"))?,
     );
-
-    let role_entity = Entity::new(role_uid.clone(), HashMap::new(), HashSet::new())?;
-    let user_entity = Entity::new(
-        user_uid.clone(),
-        HashMap::new(),
-        HashSet::from([role_uid]),
-    )?;
-    let mut col_attrs: HashMap<String, RestrictedExpression> = HashMap::new();
-    col_attrs.insert(
-        "dataset".to_owned(),
-        RestrictedExpression::new_string(dataset.to_owned()),
-    );
-    col_attrs.insert(
-        "column".to_owned(),
-        RestrictedExpression::new_unknown("column"),
-    );
+    let col_attrs = HashMap::from([
+        (
+            "dataset".to_owned(),
+            RestrictedExpression::new_string(dataset.to_owned()),
+        ),
+        (
+            "column".to_owned(),
+            RestrictedExpression::new_unknown("column"),
+        ),
+    ]);
     let col_entity = Entity::new(col_uid.clone(), col_attrs, HashSet::new())?;
 
     let entities = Entities::from_entities([role_entity, user_entity, col_entity], None)?;
-    let request = Request::new(
-        user_uid,
-        action_uid,
-        col_uid,
-        CedarContext::empty(),
-        None,
-    )?;
+    let request = Request::new(user_uid, action_uid, col_uid, CedarContext::empty(), None)?;
     Ok((request, entities))
 }
 
@@ -867,8 +942,7 @@ fn compile_residual_policy_json(policy_json: &Value) -> Option<Vec<RlsPredicate>
         if cond.get("kind").and_then(Value::as_str) != Some("when") {
             return None;
         }
-        let body = cond.get("body")?;
-        extract_expr_predicates(body, &mut out)?;
+        extract_expr_predicates(cond.get("body")?, &mut out)?;
     }
     Some(out)
 }
@@ -876,23 +950,16 @@ fn compile_residual_policy_json(policy_json: &Value) -> Option<Vec<RlsPredicate>
 fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<()> {
     let obj = expr.as_object()?;
 
-    // Literal `true` (eliminated sub-clause)
     if let Some(v) = obj.get("Value") {
-        return if v.as_bool() == Some(true) {
-            Some(())
-        } else {
-            None
-        };
+        return (v.as_bool() == Some(true)).then_some(());
     }
 
-    // Conjunction `left && right`
     if let Some(and_node) = obj.get("&&").and_then(Value::as_object) {
         extract_expr_predicates(and_node.get("left")?, out)?;
         extract_expr_predicates(and_node.get("right")?, out)?;
         return Some(());
     }
 
-    // Binary comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) between Unknown(col) and literal Value
     for cedar_op in ["==", "!=", "<", "<=", ">", ">="] {
         let Some(ir_op) = PredicateOp::from_cedar(cedar_op) else {
             continue;
@@ -922,7 +989,6 @@ fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<
         }
     }
 
-    // Set membership: `["EUR", "GBP"].contains(unknown("currency_code"))`
     if let Some(contains) = obj.get("contains").and_then(Value::as_object) {
         let left = contains.get("left")?;
         let right = contains.get("right")?;
@@ -944,7 +1010,6 @@ fn extract_expr_predicates(expr: &Value, out: &mut Vec<RlsPredicate>) -> Option<
 
 fn extract_unknown_name(node: &Value) -> Option<String> {
     let obj = node.as_object()?;
-    // Cedar 4.x JSON AST: `{"unknown": [{"Value": "voting_rights"}]}`
     if let Some(u) = obj.get("unknown").or_else(|| obj.get("Unknown")) {
         if let Some(arr) = u.as_array()
             && let Some(first) = arr.first()
@@ -959,17 +1024,14 @@ fn extract_unknown_name(node: &Value) -> Option<String> {
             return Some(name.to_owned());
         }
     }
-    // Also handle `GetAttr { left: Var("resource"), attr: "col" }` in case an attr wasn't substituted
     if let Some(ga) = obj.get(".") {
-        let attr = ga.get("attr").and_then(Value::as_str)?;
-        return Some(attr.to_owned());
+        return ga.get("attr").and_then(Value::as_str).map(str::to_owned);
     }
     None
 }
 
 fn extract_scalar_str(node: &Value) -> Option<String> {
-    let v = node.as_object()?.get("Value")?;
-    match v {
+    match node.as_object()?.get("Value")? {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Number(n) => Some(n.to_string()),
@@ -979,10 +1041,7 @@ fn extract_scalar_str(node: &Value) -> Option<String> {
 
 fn extract_string_set(node: &Value) -> Option<Vec<String>> {
     let arr = node.as_object()?.get("Set")?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        out.push(extract_scalar_str(item)?);
-    }
+    let mut out: Vec<String> = arr.iter().map(extract_scalar_str).collect::<Option<_>>()?;
     out.sort();
     Some(out)
 }
@@ -1028,7 +1087,6 @@ fn merge_rls_into_filter_json(filter_json: &str, rls_preds: &[RlsPredicate]) -> 
         return filter_json.to_owned();
     };
 
-    // Prepend Cedar RLS predicates if not already present (order-insensitive for `"in"` sets).
     let mut to_prepend: Vec<Value> = rls_preds
         .iter()
         .filter(|p| {
@@ -1064,10 +1122,9 @@ mod tests {
 
     #[test]
     fn cedar_partial_eval_enforces_rbac_and_compiles_rls_predicates() {
-        let authz = CedarAuthorizer::load(None).expect("load embedded Cedar policies");
+        let authz = CedarAuthorizer::load(None).expect("load embedded cedar policies");
         assert!(authz.policy_count() >= 7);
 
-        // Admin: unrestricted across Query, Export, LiveTape
         assert_eq!(
             authz.authorize_dataset("admin", AuthzAction::Query, "trades-10m.csv"),
             AuthzDecision::AllowUnrestricted
@@ -1081,7 +1138,6 @@ mod tests {
             AuthzDecision::AllowUnrestricted
         );
 
-        // EMEA Desk: Query & Export allowed with Cedar partial-eval RLS; LiveTape DENIED!
         assert_eq!(
             authz.authorize_dataset("emea_desk", AuthzAction::Query, "equity-000.csv"),
             AuthzDecision::AllowWithRls(vec![RlsPredicate {
@@ -1111,8 +1167,6 @@ mod tests {
             AuthzDecision::Deny
         );
 
-        // IEX Trader: Equities unrestricted; Accounts USD-only; Trades IEX-only for Query/LiveTape,
-        // and Export DENIED on 10M trade tape!
         assert_eq!(
             authz.authorize_dataset("iex_trader", AuthzAction::Query, "equity-000.csv"),
             AuthzDecision::AllowUnrestricted
@@ -1137,8 +1191,6 @@ mod tests {
             authz.authorize_dataset("iex_trader", AuthzAction::Export, "trades-10m.csv"),
             AuthzDecision::Deny
         );
-
-        // Unknown / tampered role fails closed!
         assert_eq!(
             authz.authorize_dataset("superhacker", AuthzAction::Query, "equity-000.csv"),
             AuthzDecision::Deny
@@ -1149,36 +1201,50 @@ mod tests {
     fn cedar_enforces_and_deduplicates_rls_in_filter_json() {
         let authz = CedarAuthorizer::load(None).unwrap();
         let merged = authz
-            .enforce_filter_json("iex_trader", AuthzAction::Query, "trades-10m.csv", "")
+            .authorize_filter("iex_trader", "iex_trader", AuthzAction::Query, "trades-10m.csv", "")
             .expect("allowed with RLS");
-        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        let parsed: Value = serde_json::from_str(merged.as_str()).unwrap();
         let preds = parsed["predicates"].as_array().unwrap();
         assert_eq!(preds.len(), 1);
         assert_eq!(preds[0]["col"], "venue");
         assert_eq!(preds[0]["op"], "eq");
         assert_eq!(preds[0]["val"], "IEX");
 
-        // Re-running on already-hardened filter JSON does not duplicate the predicate
         let merged2 = authz
-            .enforce_filter_json("iex_trader", AuthzAction::Query, "trades-10m.csv", &merged)
+            .authorize_filter(
+                "iex_trader",
+                "iex_trader",
+                AuthzAction::Query,
+                "trades-10m.csv",
+                merged.as_str(),
+            )
             .unwrap();
-        let parsed2: Value = serde_json::from_str(&merged2).unwrap();
+        let parsed2: Value = serde_json::from_str(merged2.as_str()).unwrap();
         assert_eq!(parsed2["predicates"].as_array().unwrap().len(), 1);
 
-        // Set-order-insensitive deduplication: Roc's "NYSE,BATS" matches Cedar's "BATS,NYSE"
         let roc_filter = r#"{"predicates":[{"col":"venue","op":"in","val":"NYSE,BATS"}],"defaultSort":[],"gridQuery":{}}"#;
         let emea_merged = authz
-            .enforce_filter_json("emea_desk", AuthzAction::Query, "trades-10m.csv", roc_filter)
+            .authorize_filter(
+                "emea_desk",
+                "emea_desk",
+                AuthzAction::Query,
+                "trades-10m.csv",
+                roc_filter,
+            )
             .unwrap();
-        let emea_parsed: Value = serde_json::from_str(&emea_merged).unwrap();
+        let emea_parsed: Value = serde_json::from_str(emea_merged.as_str()).unwrap();
         assert_eq!(emea_parsed["predicates"].as_array().unwrap().len(), 1);
 
-        // Denied action returns Err(())
-        assert!(
-            authz
-                .enforce_filter_json("iex_trader", AuthzAction::Export, "trades-10m.csv", "")
-                .is_err()
-        );
+        assert!(matches!(
+            authz.authorize_filter(
+                "iex_trader",
+                "iex_trader",
+                AuthzAction::Export,
+                "trades-10m.csv",
+                ""
+            ),
+            Err(AuthzError::Denied { .. })
+        ));
     }
 
     #[test]
@@ -1202,7 +1268,6 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Liv
         assert!(!caps0.can_export);
         assert!(caps0.can_live_tape);
 
-        // Edit file on disk to grant Export to iex_trader (different byte length guarantees stat change)
         let updated = r#"
 permit(principal in Role::"admin", action in [Action::"Query", Action::"Export", Action::"LiveTape"], resource);
 permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Export", Action::"LiveTape"], resource is Row) when {
@@ -1211,13 +1276,12 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
 "#;
         std::fs::write(&tmp, updated).unwrap();
         let caps1 = authz.capabilities_for("iex_trader", "trades-10m.csv");
-        assert!(caps1.can_export, "expected hot-reloaded Cedar policy to grant Export");
+        assert!(caps1.can_export);
         assert_eq!(authz.reload_count(), 1);
 
-        // Write invalid Cedar syntax: hot-reload must fail safely and keep the last valid policy set!
         std::fs::write(&tmp, "permit( BROKEN SYNTAX !!!").unwrap();
         let caps2 = authz.capabilities_for("iex_trader", "trades-10m.csv");
-        assert!(caps2.can_export, "previous valid policy must stay active on syntax error");
+        assert!(caps2.can_export);
         assert_eq!(authz.reload_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);
@@ -1231,14 +1295,29 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
             "currency_code",
             "external_account_number",
         ];
-        assert!(authz.denied_columns("admin", "admin", "account-000.csv", &acct_cols).is_empty());
+        assert!(
+            authz
+                .denied_columns("admin", "admin", "account-000.csv", &acct_cols)
+                .is_empty()
+        );
         assert_eq!(
             authz.denied_columns("alice", "emea_desk", "account-000.csv", &acct_cols),
             vec!["external_account_number".to_owned()]
         );
 
-        let venue_cols = ["trade_id", "symbol", "venue", "price", "fee_bps", "lit_market"];
-        assert!(authz.denied_columns("admin", "admin", "trades-10m.csv", &venue_cols).is_empty());
+        let venue_cols = [
+            "trade_id",
+            "symbol",
+            "venue",
+            "price",
+            "fee_bps",
+            "lit_market",
+        ];
+        assert!(
+            authz
+                .denied_columns("admin", "admin", "trades-10m.csv", &venue_cols)
+                .is_empty()
+        );
         assert_eq!(
             authz.denied_columns("bob", "iex_trader", "trades-10m.csv", &venue_cols),
             vec!["fee_bps".to_owned(), "lit_market".to_owned()]
@@ -1253,7 +1332,6 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
     fn cedar_sql_table_scopes_enforce_rls_and_cls_per_role() {
         let authz = CedarAuthorizer::load(None).expect("load embedded cedar policies");
 
-        // Admin: unrestricted across all 4 logical tables with zero denied columns
         let admin_scopes = authz.sql_table_scopes("admin", "admin");
         for alias in ["equities", "accounts", "trades", "venues"] {
             let s = admin_scopes.get(alias).expect("scope present");
@@ -1266,14 +1344,11 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
             );
         }
 
-        // EMEA Desk: permitted SqlQuery; accounts scoped to EUR/GBP + hides external_account_number;
-        // trades scoped to NYSE/BATS; equities scoped to voting_rights=true; venues allowed.
         let emea_caps = authz.capabilities_for("emea_desk", "__sql__");
         assert!(emea_caps.can_sql_query);
         assert!(emea_caps.can_export);
         let emea_scopes = authz.sql_table_scopes("alice", "emea_desk");
-        let emea_acct = emea_scopes.get("accounts").unwrap();
-        match &emea_acct.access {
+        match &emea_scopes.get("accounts").unwrap().access {
             TableAccess::Allowed {
                 predicates,
                 denied_columns,
@@ -1282,18 +1357,16 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
                 assert_eq!(predicates[0].col, "currency_code");
                 assert_eq!(denied_columns, &vec!["external_account_number".to_owned()]);
             }
-            TableAccess::Denied => panic!("expected accounts allowed for EMEA Desk"),
+            TableAccess::Denied => panic!("expected accounts allowed"),
         }
-        let emea_trades = emea_scopes.get("trades").unwrap();
-        match &emea_trades.access {
+        match &emea_scopes.get("trades").unwrap().access {
             TableAccess::Allowed { predicates, .. } => {
                 assert_eq!(predicates[0].col, "venue");
             }
-            TableAccess::Denied => panic!("expected trades allowed for EMEA Desk"),
+            TableAccess::Denied => panic!("expected trades allowed"),
         }
         assert!(emea_scopes.get("venues").unwrap().is_allowed());
 
-        // IEX Trader: SqlQuery denied by default; even if hot-reloaded, trades & venues hide fee_bps & lit_market!
         let iex_caps = authz.capabilities_for("iex_trader", "__sql__");
         assert!(!iex_caps.can_sql_query);
         let iex_scopes = authz.sql_table_scopes("bob", "iex_trader");
@@ -1305,7 +1378,7 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
                         &vec!["fee_bps".to_owned(), "lit_market".to_owned()]
                     );
                 }
-                TableAccess::Denied => panic!("expected {alias} allowed for IEX Trader"),
+                TableAccess::Denied => panic!("expected {alias} allowed"),
             }
         }
     }
@@ -1316,20 +1389,22 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
             permit (
                 principal in Role::"admin",
                 action in [Action::"Query", Action::"Export"],
-                resource is Row
+                resource
             );
         "#;
-        let authz = CedarAuthorizer::from_policy_str(valid).expect("valid policy parses");
-        assert_eq!(authz.policy_count(), 1);
-        assert_eq!(
-            authz.authorize_principal("alice", "admin", AuthzAction::Query, "equity-000.csv", false),
-            AuthzDecision::AllowUnrestricted
+        let parsed = CedarAuthorizer::from_policy_str(valid).expect("valid candidate cedar");
+        assert_eq!(parsed.policy_count(), 1);
+        assert!(
+            parsed
+                .authorize_dataset("admin", AuthzAction::Query, "equity-000.csv")
+                .is_allowed()
         );
         assert_eq!(
-            authz.authorize_principal("bob", "iex_trader", AuthzAction::Query, "equity-000.csv", false),
+            parsed.authorize_dataset("emea_desk", AuthzAction::Query, "equity-000.csv"),
             AuthzDecision::Deny
         );
 
-        assert!(CedarAuthorizer::from_policy_str("permit ( broken syntax").is_err());
+        let invalid = r#"permit ( principal in Role::"admin", BROKEN"#;
+        assert!(CedarAuthorizer::from_policy_str(invalid).is_err());
     }
 }

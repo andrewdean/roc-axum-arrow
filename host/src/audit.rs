@@ -5,29 +5,78 @@
 //! (`ts_unix_ms`, `principal`, `role`, `action`, `dataset`, `decision`, `rls_predicates`,
 //! `latency_us`) and flushes immediately for real-time log tailing / SIEM ingestion.
 
-use anyhow::{Context, Result};
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
+use query_core::Predicate;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+use thiserror::Error;
 
 const AUDIT_RING_CAPACITY: usize = 1000;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AuditPredicate<'a> {
-    pub col: &'a str,
-    pub op: &'a str,
-    pub val: &'a str,
+static AUDIT_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
+    Arc::new(Schema::new(vec![
+        Field::new("ts_unix_ms", DataType::Int64, false),
+        Field::new("principal", DataType::Utf8, false),
+        Field::new("role", DataType::Utf8, false),
+        Field::new("action", DataType::Utf8, false),
+        Field::new("dataset", DataType::Utf8, false),
+        Field::new("decision", DataType::Utf8, false),
+        Field::new("rls_predicates", DataType::Utf8, false),
+        Field::new("latency_us", DataType::Int64, false),
+    ]))
+});
+
+#[derive(Debug, Error)]
+pub enum AuditError {
+    #[error("failed to prepare audit log {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("arrow audit batch error: {0}")]
+    Arrow(#[from] ArrowError),
+}
+
+/// Typed authorization audit decision replacing stringly-typed `"allow"|"allow_rls"|"deny"`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDecision {
+    Allow,
+    AllowRls,
+    Deny,
+}
+
+impl AuditDecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::AllowRls => "allow_rls",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Borrowed audit event submission replacing a 7-parameter positional method.
+pub struct AuditEntry<'a> {
+    pub principal: &'a str,
+    pub role: &'a str,
+    pub action: &'a str,
+    pub dataset: &'a str,
+    pub decision: AuditDecision,
+    pub rls_predicates: &'a [Predicate],
+    pub latency_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,8 +98,8 @@ struct AuditRecord<'a> {
     role: &'a str,
     action: &'a str,
     dataset: &'a str,
-    decision: &'a str,
-    rls_predicates: &'a [AuditPredicate<'a>],
+    decision: AuditDecision,
+    rls_predicates: &'a [Predicate],
     latency_us: u64,
 }
 
@@ -61,10 +110,19 @@ pub struct AuditStats {
     pub deny_total: u64,
 }
 
+/// ADT eliminating coupled `writer: Mutex<Option<_>>` + `path_label: Option<String>`
+/// (and avoiding a mutex acquisition on every decision when file logging is disabled).
+enum FileSink {
+    Disabled,
+    Jsonl {
+        path_label: String,
+        writer: Mutex<BufWriter<File>>,
+    },
+}
+
 struct AuditSink {
-    writer: Mutex<Option<BufWriter<File>>>,
+    file: FileSink,
     ring: Mutex<VecDeque<AuditEvent>>,
-    path_label: Option<String>,
     allow_total: AtomicU64,
     allow_rls_total: AtomicU64,
     deny_total: AtomicU64,
@@ -79,9 +137,8 @@ impl AuditLogger {
     pub fn disabled() -> Self {
         Self {
             inner: Arc::new(AuditSink {
-                writer: Mutex::new(None),
+                file: FileSink::Disabled,
                 ring: Mutex::new(VecDeque::with_capacity(128)),
-                path_label: None,
                 allow_total: AtomicU64::new(0),
                 allow_rls_total: AtomicU64::new(0),
                 deny_total: AtomicU64::new(0),
@@ -89,7 +146,7 @@ impl AuditLogger {
         }
     }
 
-    pub fn open(path: Option<&str>) -> Result<Self> {
+    pub fn open(path: Option<&str>) -> Result<Self, AuditError> {
         let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self::disabled());
         };
@@ -97,19 +154,26 @@ impl AuditLogger {
         if let Some(parent) = pb.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create audit log directory for {p}"))?;
+            std::fs::create_dir_all(parent).map_err(|source| AuditError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&pb)
-            .with_context(|| format!("failed to open AUDIT_LOG_FILE={p}"))?;
+            .map_err(|source| AuditError::Io {
+                path: pb.clone(),
+                source,
+            })?;
         Ok(Self {
             inner: Arc::new(AuditSink {
-                writer: Mutex::new(Some(BufWriter::new(file))),
+                file: FileSink::Jsonl {
+                    path_label: p.to_owned(),
+                    writer: Mutex::new(BufWriter::new(file)),
+                },
                 ring: Mutex::new(VecDeque::with_capacity(128)),
-                path_label: Some(p.to_owned()),
                 allow_total: AtomicU64::new(0),
                 allow_rls_total: AtomicU64::new(0),
                 deny_total: AtomicU64::new(0),
@@ -118,7 +182,10 @@ impl AuditLogger {
     }
 
     pub fn path_label(&self) -> Option<&str> {
-        self.inner.path_label.as_deref()
+        match &self.inner.file {
+            FileSink::Disabled => None,
+            FileSink::Jsonl { path_label, .. } => Some(path_label.as_str()),
+        }
     }
 
     pub fn stats(&self) -> AuditStats {
@@ -140,55 +207,50 @@ impl AuditLogger {
 
     /// Materializes the live in-memory audit ring buffer as a zero-I/O Arrow `RecordBatch`
     /// for querying via DataFusion SQL Workbench (`SELECT * FROM audit_events`).
-    pub fn to_record_batch(&self) -> Result<(Arc<Schema>, RecordBatch)> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("ts_unix_ms", DataType::Int64, false),
-            Field::new("principal", DataType::Utf8, false),
-            Field::new("role", DataType::Utf8, false),
-            Field::new("action", DataType::Utf8, false),
-            Field::new("dataset", DataType::Utf8, false),
-            Field::new("decision", DataType::Utf8, false),
-            Field::new("rls_predicates", DataType::Utf8, false),
-            Field::new("latency_us", DataType::Int64, false),
-        ]));
+    pub fn to_record_batch(&self) -> Result<(Arc<Schema>, RecordBatch), AuditError> {
+        let schema = AUDIT_SCHEMA.clone();
         let events = self.recent(AUDIT_RING_CAPACITY);
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(Int64Array::from_iter_values(events.iter().map(|e| e.ts_unix_ms))),
-                Arc::new(StringArray::from_iter_values(events.iter().map(|e| e.principal.as_str()))),
-                Arc::new(StringArray::from_iter_values(events.iter().map(|e| e.role.as_str()))),
-                Arc::new(StringArray::from_iter_values(events.iter().map(|e| e.action.as_str()))),
-                Arc::new(StringArray::from_iter_values(events.iter().map(|e| e.dataset.as_str()))),
-                Arc::new(StringArray::from_iter_values(events.iter().map(|e| e.decision.as_str()))),
+                Arc::new(Int64Array::from_iter_values(
+                    events.iter().map(|e| e.ts_unix_ms),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    events.iter().map(|e| e.principal.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    events.iter().map(|e| e.role.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    events.iter().map(|e| e.action.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    events.iter().map(|e| e.dataset.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    events.iter().map(|e| e.decision.as_str()),
+                )),
                 Arc::new(StringArray::from_iter_values(
                     events.iter().map(|e| e.rls_predicates.as_str()),
                 )),
-                Arc::new(Int64Array::from_iter_values(events.iter().map(|e| e.latency_us))),
+                Arc::new(Int64Array::from_iter_values(
+                    events.iter().map(|e| e.latency_us),
+                )),
             ],
         )?;
         Ok((schema, batch))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
-        &self,
-        principal: &str,
-        role: &str,
-        action: &str,
-        dataset: &str,
-        decision: &str,
-        rls_predicates: &[AuditPredicate<'_>],
-        latency_us: u64,
-    ) {
-        match decision {
-            "allow" => {
+    pub fn record(&self, entry: AuditEntry<'_>) {
+        match entry.decision {
+            AuditDecision::Allow => {
                 self.inner.allow_total.fetch_add(1, Ordering::Relaxed);
             }
-            "allow_rls" => {
+            AuditDecision::AllowRls => {
                 self.inner.allow_rls_total.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {
+            AuditDecision::Deny => {
                 self.inner.deny_total.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -198,12 +260,13 @@ impl AuditLogger {
             .map(|d| d.as_millis())
             .unwrap_or(0);
 
-        let rls_summary = if rls_predicates.is_empty() {
+        let rls_summary = if entry.rls_predicates.is_empty() {
             String::new()
         } else {
-            rls_predicates
+            entry
+                .rls_predicates
                 .iter()
-                .map(|p| format!("{} {} {}", p.col, p.op, p.val))
+                .map(|p| format!("{} {} {}", p.col, p.op.as_wire_str(), p.val))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
@@ -214,36 +277,33 @@ impl AuditLogger {
             }
             ring.push_back(AuditEvent {
                 ts_unix_ms: ts_unix_ms.min(i64::MAX as u128) as i64,
-                principal: principal.to_owned(),
-                role: role.to_owned(),
-                action: action.to_owned(),
-                dataset: dataset.to_owned(),
-                decision: decision.to_owned(),
+                principal: entry.principal.to_owned(),
+                role: entry.role.to_owned(),
+                action: entry.action.to_owned(),
+                dataset: entry.dataset.to_owned(),
+                decision: entry.decision.as_str().to_owned(),
                 rls_predicates: rls_summary,
-                latency_us: latency_us.min(i64::MAX as u64) as i64,
+                latency_us: entry.latency_us.min(i64::MAX as u64) as i64,
             });
         }
 
-        let Ok(mut guard) = self.inner.writer.lock() else {
-            return;
-        };
-        let Some(writer) = guard.as_mut() else {
-            return;
-        };
-
-        let rec = AuditRecord {
-            ts_unix_ms,
-            principal,
-            role,
-            action,
-            dataset,
-            decision,
-            rls_predicates,
-            latency_us,
-        };
-        if let Ok(line) = serde_json::to_string(&rec) {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
+        if let FileSink::Jsonl { writer, .. } = &self.inner.file
+            && let Ok(mut guard) = writer.lock()
+        {
+            let rec = AuditRecord {
+                ts_unix_ms,
+                principal: entry.principal,
+                role: entry.role,
+                action: entry.action,
+                dataset: entry.dataset,
+                decision: entry.decision,
+                rls_predicates: entry.rls_predicates,
+                latency_us: entry.latency_us,
+            };
+            if let Ok(line) = serde_json::to_string(&rec) {
+                let _ = writeln!(guard, "{line}");
+                let _ = guard.flush();
+            }
         }
     }
 }
@@ -251,6 +311,7 @@ impl AuditLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use query_core::PredicateOp;
 
     #[test]
     fn writes_structured_jsonl_and_tracks_counters() {
@@ -258,29 +319,37 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         let logger = AuditLogger::open(Some(tmp.to_str().unwrap())).unwrap();
-        logger.record("alice", "admin", "Query", "equity-000.csv", "allow", &[], 42);
-        logger.record(
-            "bob",
-            "emea_desk",
-            "Query",
-            "account-000.csv",
-            "allow_rls",
-            &[AuditPredicate {
-                col: "currency_code",
-                op: "in",
-                val: "EUR,GBP",
+        logger.record(AuditEntry {
+            principal: "alice",
+            role: "admin",
+            action: "Query",
+            dataset: "equity-000.csv",
+            decision: AuditDecision::Allow,
+            rls_predicates: &[],
+            latency_us: 42,
+        });
+        logger.record(AuditEntry {
+            principal: "bob",
+            role: "emea_desk",
+            action: "Query",
+            dataset: "account-000.csv",
+            decision: AuditDecision::AllowRls,
+            rls_predicates: &[Predicate {
+                col: "currency_code".into(),
+                op: PredicateOp::In,
+                val: "EUR,GBP".into(),
             }],
-            85,
-        );
-        logger.record(
-            "carol",
-            "iex_trader",
-            "Export",
-            "trades-10m.csv",
-            "deny",
-            &[],
-            33,
-        );
+            latency_us: 85,
+        });
+        logger.record(AuditEntry {
+            principal: "carol",
+            role: "iex_trader",
+            action: "Export",
+            dataset: "trades-10m.csv",
+            decision: AuditDecision::Deny,
+            rls_predicates: &[],
+            latency_us: 33,
+        });
 
         let st = logger.stats();
         assert_eq!(st.allow_total, 1);

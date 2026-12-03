@@ -16,14 +16,14 @@ mod wire;
 use crate::{
     audit::AuditLogger,
     authn::{AuthenticatedPrincipal, JwtAuthenticator, OidcClient, clear_auth_cookie_header},
-    authz::{AuthzAction, CedarAuthorizer},
+    authz::{AuditMode, AuthzAction, CedarAuthorizer},
     catalog::DataCatalog,
     datafusion_engine::DataFusionEngine,
     ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
     live_feed::LiveFeed,
     replay::ReplayLog,
     security::{SecurityConfig, client_key_from_headers, security_headers_middleware, too_many_requests_response},
-    tickets::TicketSigner,
+    tickets::{SessionId, TicketRequest, TicketSigner},
 };
 use axum::{
     Json, Router,
@@ -991,9 +991,9 @@ async fn audit_recent(
         &principal.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+    if !decision.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
     let limit = q.limit.unwrap_or(100);
@@ -1045,7 +1045,7 @@ async fn api_datasets(
             &principal.role,
             AuthzAction::Query,
             &d.dataset,
-            false,
+            AuditMode::Skip,
         );
         let rls_predicates = match decision {
             crate::authz::AuthzDecision::Deny => continue,
@@ -1095,9 +1095,9 @@ async fn api_schema(
         &principal.role,
         AuthzAction::SqlQuery,
         datafusion_engine::SQL_WORKBENCH_DATASET,
-        true,
+        AuditMode::Record,
     );
-    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+    if !decision.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
     let tables = app.catalog.sql_logical_tables();
@@ -1211,9 +1211,9 @@ async fn api_query(
         &principal.role,
         AuthzAction::SqlQuery,
         datafusion_engine::SQL_WORKBENCH_DATASET,
-        true,
+        AuditMode::Record,
     );
-    if matches!(decision, crate::authz::AuthzDecision::Deny) {
+    if !decision.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1439,29 +1439,26 @@ async fn api_cedar_check(
         &caller.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+    if !gate.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let action = match req.action.trim().to_ascii_lowercase().as_str() {
-        "query" => AuthzAction::Query,
-        "export" => AuthzAction::Export,
-        "livetape" | "live_tape" => AuthzAction::LiveTape,
-        "sqlquery" | "sql_query" => AuthzAction::SqlQuery,
-        "viewaudit" | "view_audit" => AuthzAction::ViewAudit,
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
+    let action: AuthzAction = req.action.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let eff_principal = if req.principal.trim().is_empty() {
         req.role.as_str()
     } else {
         req.principal.trim()
     };
-    let decision = app
-        .authz
-        .authorize_principal(eff_principal, &req.role, action, &req.dataset, false);
+    let decision = app.authz.authorize_principal(
+        eff_principal,
+        &req.role,
+        action,
+        &req.dataset,
+        AuditMode::Skip,
+    );
     let (decision_label, rls_predicates) = match decision {
         crate::authz::AuthzDecision::AllowUnrestricted => ("allow", Vec::new()),
         crate::authz::AuthzDecision::AllowWithRls(preds) => ("allow_rls", preds),
@@ -1515,9 +1512,9 @@ async fn api_cedar_validate(
         &caller.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+    if !gate.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1579,7 +1576,7 @@ fn build_cedar_matrix(authz: &CedarAuthorizer, datasets: &[String]) -> Vec<serde
                 role,
                 AuthzAction::Query,
                 ds,
-                false,
+                AuditMode::Skip,
             ) {
                 crate::authz::AuthzDecision::AllowWithRls(preds) => preds,
                 _ => Vec::new(),
@@ -1614,9 +1611,9 @@ async fn api_cedar_matrix(
         &caller.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+    if !gate.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
     let datasets: Vec<String> = app
@@ -1649,9 +1646,9 @@ async fn api_cedar_policies(
         &caller.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+    if !gate.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(Json(serde_json::json!({
@@ -1679,9 +1676,9 @@ async fn api_cedar_reload(
         &caller.role,
         AuthzAction::ViewAudit,
         "__audit__",
-        true,
+        AuditMode::Record,
     );
-    if matches!(gate, crate::authz::AuthzDecision::Deny) {
+    if !gate.is_allowed() {
         return Err(StatusCode::FORBIDDEN);
     }
     let reloaded = app.authz.reload_if_changed();
@@ -1727,39 +1724,27 @@ async fn export_filtered(
         return Ok(too_many_requests_response(retry_after));
     }
 
-    let (mut claims, mut raw_ticket_bytes) = app
+    let verified = app
         .signer
         .verify(&q.ticket)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     // Authoritative AWS Cedar Export RBAC + RLS check (and SqlQuery for SQL Workbench exports).
-    if claims.dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+    if verified.claims().dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
         app.authz
-            .enforce_filter_json_for_principal(
-                &claims.principal,
-                &claims.role,
+            .authorize_filter(
+                verified.effective_principal(),
+                &verified.claims().role,
                 AuthzAction::SqlQuery,
-                &claims.dataset,
-                &claims.filter,
+                &verified.claims().dataset,
+                &verified.claims().filter,
             )
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    let hardened_filter = app
-        .authz
-        .enforce_filter_json_for_principal(
-            &claims.principal,
-            &claims.role,
-            AuthzAction::Export,
-            &claims.dataset,
-            &claims.filter,
-        )
+    let authorized = verified
+        .authorize(&app.authz, AuthzAction::Export)
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    if hardened_filter != claims.filter {
-        claims.filter = hardened_filter;
-        if let Ok(re_encoded) = serde_json::to_vec(&claims) {
-            raw_ticket_bytes = re_encoded;
-        }
-    }
+    let claims = authorized.claims();
 
     let format = q
         .format
@@ -1775,93 +1760,92 @@ async fn export_filtered(
         .unwrap_or("export")
         .to_owned();
 
-    let uses_host_audit_table = dataset == datafusion_engine::SQL_WORKBENCH_DATASET
-        && filter.to_ascii_lowercase().contains("audit_events");
-    let (raw_schema, raw_batches) = if let Some(ch) = (!uses_host_audit_table).then(|| app.flight_channel.clone()).flatten() {
-        let flight_ticket_bytes = if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
-            let tables = app.catalog.sql_logical_tables();
-        let scopes = app
-            .authz
-            .sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
-            flight_ws::inject_flight_sql_scopes(&raw_ticket_bytes, &scopes)
-        } else {
-            raw_ticket_bytes
-        };
-        let mut client = arrow_flight::FlightClient::new(ch);
-        let mut stream = client
-            .do_get(arrow_flight::Ticket::new(flight_ticket_bytes))
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut schema_opt = None;
-        let mut batches = Vec::new();
-        while let Some(b) = futures_util::TryStreamExt::try_next(&mut stream)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?
+    let flt_lower = filter.to_ascii_lowercase();
+    let uses_host_virtual_table = dataset == datafusion_engine::SQL_WORKBENCH_DATASET
+        && (flt_lower.contains("audit_events") || flt_lower.contains("information_schema"));
+    let (raw_schema, raw_batches) =
+        if let Some(ch) = (!uses_host_virtual_table)
+            .then(|| app.flight_channel.clone())
+            .flatten()
         {
-            if schema_opt.is_none() {
-                schema_opt = Some(b.schema());
-            }
-            if b.num_rows() > 0 {
-                batches.push(b);
-            }
-        }
-        if schema_opt.is_none() {
-            schema_opt = stream.schema().cloned();
-        }
-        let schema = schema_opt.ok_or(StatusCode::NO_CONTENT)?;
-        (schema, batches)
-    } else if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
-        let sql = datafusion_engine::extract_sql_from_filter(&filter)
-            .ok_or(StatusCode::BAD_REQUEST)?;
-        let tables = app.catalog.sql_logical_tables();
-        let scopes = app
-            .authz
-            .sql_table_scopes_for_tables(&claims.principal, &claims.role, &tables);
-        let audit_tbl = if app.authz.can_view_audit(&claims.principal, &claims.role) {
-            app.authz.audit_record_batch().ok()
-        } else {
-            None
-        };
-        tokio::time::timeout(
-            app.query_timeout,
-            app.df_engine
-                .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
-        )
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-    } else {
-        app.df_engine
-            .query_batches(&catalog, &dataset, &filter)
+            let sql_scopes = (dataset == datafusion_engine::SQL_WORKBENCH_DATASET).then(|| {
+                let tables = app.catalog.sql_logical_tables();
+                app.authz.sql_table_scopes_for_tables(
+                    authorized.effective_principal(),
+                    &claims.role,
+                    &tables,
+                )
+            });
+            let flight_ticket_bytes = authorized
+                .encode_for_flight(None, Vec::new(), sql_scopes)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut client = arrow_flight::FlightClient::new(ch);
+            let (schema_opt, batches) =
+                flight_ws::collect_flight_batches(&mut client, flight_ticket_bytes)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let schema = schema_opt.ok_or(StatusCode::NO_CONTENT)?;
+            (schema, batches)
+        } else if dataset == datafusion_engine::SQL_WORKBENCH_DATASET {
+            let sql = datafusion_engine::extract_sql_from_filter(&filter)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let tables = app.catalog.sql_logical_tables();
+            let scopes = app.authz.sql_table_scopes_for_tables(
+                authorized.effective_principal(),
+                &claims.role,
+                &tables,
+            );
+            let audit_tbl = app
+                .authz
+                .can_view_audit(authorized.effective_principal(), &claims.role)
+                .then(|| app.authz.audit_record_batch().ok())
+                .flatten();
+            tokio::time::timeout(
+                app.query_timeout,
+                app.df_engine
+                    .execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
+            )
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    };
-
-    // Enforce AWS Cedar Column-Level Security (CLS) before serializing CSV or Parquet bytes!
-    let (schema, cls_keep) = app.authz.project_schema_cls(
-        &raw_schema,
-        &claims.principal,
-        &claims.role,
-        &claims.dataset,
-    );
-    let mut batches: Vec<arrow_array::RecordBatch> = Vec::with_capacity(raw_batches.len());
-    let mut exported_rows = 0usize;
-    const MAX_EXPORT_ROWS: usize = 500_000;
-    for b in &raw_batches {
-        if exported_rows >= MAX_EXPORT_ROWS {
-            break;
-        }
-        let remaining = MAX_EXPORT_ROWS - exported_rows;
-        let sliced = if b.num_rows() > remaining {
-            b.slice(0, remaining)
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_REQUEST)?
         } else {
-            b.clone()
+            app.df_engine
+                .query_batches(&catalog, &dataset, &filter)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         };
-        exported_rows += sliced.num_rows();
-        let proj = CedarAuthorizer::project_batch_cls(&sliced, cls_keep.as_deref())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        batches.push(proj);
-    }
+
+    // Enforce AWS Cedar Column-Level Security (CLS) fail-closed before serializing bytes!
+    let cls = app
+        .authz
+        .project_schema_cls(
+            &raw_schema,
+            authorized.effective_principal(),
+            &claims.role,
+            &claims.dataset,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let schema = cls.schema().clone();
+    const MAX_EXPORT_ROWS: usize = 500_000;
+    let mut exported_rows = 0usize;
+    let batches: Vec<arrow_array::RecordBatch> = raw_batches
+        .iter()
+        .scan(MAX_EXPORT_ROWS, |rem, b| {
+            if *rem == 0 {
+                return None;
+            }
+            let take = b.num_rows().min(*rem);
+            *rem -= take;
+            exported_rows += take;
+            Some(if take < b.num_rows() {
+                b.slice(0, take)
+            } else {
+                b.clone()
+            })
+        })
+        .map(|sliced| cls.project_batch(&sliced))
+        .collect::<Result<_, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let (bytes, content_type, filename) = if format == "parquet" {
         let data = DataCatalog::export_batches_to_parquet(schema, &batches)
@@ -2184,7 +2168,7 @@ fn reconcile_subscriptions(
         } else {
             AuthzAction::Query
         };
-        let Ok(hardened_filter) = app.authz.enforce_filter_json_for_principal(
+        let Ok(hardened_filter) = app.authz.authorize_filter(
             &tea.principal,
             &tea.role,
             sub_action,
@@ -2206,8 +2190,12 @@ fn reconcile_subscriptions(
 
         seen_ids.insert(id.clone());
         let fingerprint = format!(
-            "{}\0{}\0{dataset}\0{hardened_filter}\0{render_key}\0{}\0{}\0{cls_hidden_str}",
-            tea.principal, tea.role, caps.can_export, caps.can_live_tape
+            "{}\0{}\0{dataset}\0{}\0{render_key}\0{}\0{}\0{cls_hidden_str}",
+            tea.principal,
+            tea.role,
+            hardened_filter.as_str(),
+            caps.can_export,
+            caps.can_live_tape
         );
 
         let unchanged = tea
@@ -2219,22 +2207,26 @@ fn reconcile_subscriptions(
             continue;
         }
 
-        let ticket_key = (dataset.clone(), hardened_filter.clone());
+        let ticket_key = (dataset.clone(), hardened_filter.as_str().to_owned());
         let ticket = if let Some(cached) = step_tickets.get(&ticket_key) {
             cached.clone()
         } else {
-            let Ok(minted) = app.signer.mint_for_principal(
-                session_id.to_owned(),
-                tea.principal.clone(),
-                tea.role.clone(),
-                dataset,
-                hardened_filter,
-                300,
-            ) else {
+            let Ok(sid) = SessionId::parse(session_id) else {
                 continue;
             };
-            step_tickets.insert(ticket_key, minted.clone());
-            minted
+            let Ok(minted) = app.signer.mint(TicketRequest {
+                session_id: &sid,
+                principal: &tea.principal,
+                role: &tea.role,
+                dataset: &dataset,
+                filter: hardened_filter,
+                ttl: std::time::Duration::from_secs(300),
+            }) else {
+                continue;
+            };
+            let minted_str = minted.into_string();
+            step_tickets.insert(ticket_key, minted_str.clone());
+            minted_str
         };
 
         let mut html = html_template
@@ -2271,10 +2263,26 @@ async fn execute_cmds(
     for cmd in cmds {
         match cmd {
             HostCmd::MintFlightTicket { dataset, filter } => {
-                let Ok(signed) = app
-                    .signer
-                    .mint(session_id.to_owned(), dataset, filter, 300)
-                else {
+                let Ok(sid) = SessionId::parse(session_id) else {
+                    continue;
+                };
+                let Ok(authorized_filter) = app.authz.authorize_filter(
+                    &tea.principal,
+                    &tea.role,
+                    AuthzAction::Query,
+                    &dataset,
+                    &filter,
+                ) else {
+                    continue;
+                };
+                let Ok(signed) = app.signer.mint(TicketRequest {
+                    session_id: &sid,
+                    principal: &tea.principal,
+                    role: &tea.role,
+                    dataset: &dataset,
+                    filter: authorized_filter,
+                    ttl: std::time::Duration::from_secs(300),
+                }) else {
                     continue;
                 };
 
@@ -2282,7 +2290,12 @@ async fn execute_cmds(
                     continue;
                 };
                 if let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
-                    ffi::update_tea(prev_model, HostEvent::TicketMinted { ticket: &signed })
+                    ffi::update_tea(
+                        prev_model,
+                        HostEvent::TicketMinted {
+                            ticket: signed.as_str(),
+                        },
+                    )
                 })
                 .await
                 {

@@ -668,7 +668,7 @@ mod tests {
             "iex_trader",
             crate::authz::AuthzAction::Export,
             "trades-10m.csv",
-            true,
+            crate::authz::AuditMode::Record,
         );
         assert!(authz.can_view_audit("admin", "admin"));
         assert!(!authz.can_view_audit("alice", "emea_desk"));
