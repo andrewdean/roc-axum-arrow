@@ -677,7 +677,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.2.0",
+            "version": "2.3.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -705,8 +705,28 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-async fn openapi_spec() -> impl IntoResponse {
-    Json(build_openapi_spec())
+const OPENAPI_ETAG: &str = "\"openapi-2.3.0\"";
+
+async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == OPENAPI_ETAG)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, OPENAPI_ETAG)],
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::ETAG, OPENAPI_ETAG),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        Json(build_openapi_spec()),
+    )
+        .into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -717,7 +737,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -2390,7 +2410,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.2.0");
+        assert_eq!(spec["info"]["version"], "2.3.0");
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());
         assert!(spec["paths"]["/api/datasets"].is_object());

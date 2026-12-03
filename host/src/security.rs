@@ -284,6 +284,20 @@ pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
         .into_response()
 }
 
+pub fn cache_control_for_path(path: &str) -> Option<&'static str> {
+    if path.starts_with("/vendor/") {
+        Some("public, max-age=31536000, immutable")
+    } else if path.starts_with("/api/")
+        || path.starts_with("/audit/")
+        || path == "/export"
+        || path.starts_with("/session/")
+    {
+        Some("no-store")
+    } else {
+        None
+    }
+}
+
 /// Axum middleware that enforces optional global rate limiting (`RATE_LIMIT_RPS`), propagates
 /// `X-Request-Id`, and injects defense-in-depth HTTP security headers (CSP, XFO, XCTO, HSTS).
 pub async fn security_headers_middleware(
@@ -337,6 +351,11 @@ pub async fn security_headers_middleware(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
+    }
+    if !h.contains_key(header::CACHE_CONTROL)
+        && let Some(cc) = cache_control_for_path(&path)
+    {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
     if sec.access_log_json {
         let ts_unix_ms = std::time::SystemTime::now()
@@ -404,5 +423,18 @@ mod tests {
         assert_eq!(snap.count, 3);
         assert_eq!(snap.cumulative_counts, vec![1, 1, 2, 2, 2, 3]);
         assert!(snap.sum_ms >= 3042.0);
+    }
+
+    #[test]
+    fn cache_control_policies_match_asset_and_api_paths() {
+        assert_eq!(
+            cache_control_for_path("/vendor/ag-grid-community.mjs"),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(cache_control_for_path("/api/query"), Some("no-store"));
+        assert_eq!(cache_control_for_path("/audit/recent"), Some("no-store"));
+        assert_eq!(cache_control_for_path("/export"), Some("no-store"));
+        assert_eq!(cache_control_for_path("/session/s_1/stream"), Some("no-store"));
+        assert_eq!(cache_control_for_path("/healthz"), None);
     }
 }

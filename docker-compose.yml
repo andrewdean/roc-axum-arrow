@@ -51,6 +51,10 @@ services:
       OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
       OIDC_REDIRECT_URI: "${OIDC_REDIRECT_URI:-}"
       ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-}"
+      ACCESS_LOG_JSON: "${ACCESS_LOG_JSON:-0}"
+      RATE_LIMIT_RPS: "${RATE_LIMIT_RPS:-0}"
+      EXPORT_RATE_LIMIT_RPM: "${EXPORT_RATE_LIMIT_RPM:-60}"
+      QUERY_TIMEOUT_SECS: "${QUERY_TIMEOUT_SECS:-30}"
     volumes:
       # Mount policies/ for zero-restart live AWS Cedar policy hot-reload:
       - ./policies:/app/policies:ro

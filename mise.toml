@@ -55,6 +55,24 @@ run = "DEV_REPLAY_FILE=.dev-replay.jsonl roc run app/main.roc"
 description = "Run Rust and Roc type checks"
 depends = ["host-check", "roc-check"]
 
+[tasks.lint]
+description = "Run CI-parity Roc checks and strict Rust Clippy (-D warnings) across host and flight-server"
+run = """
+set -euo pipefail
+roc check platform/main.roc
+roc check app/main.roc
+cargo clippy --manifest-path host/Cargo.toml -- -D warnings
+cargo clippy --manifest-path flight-server/Cargo.toml -- -D warnings
+"""
+
+[tasks.flight-build]
+description = "Build standalone Arrow Flight gRPC server in release mode"
+run = "cargo build --release --manifest-path flight-server/Cargo.toml"
+
+[tasks.build-all]
+description = "Build both data-explorer and standalone flight-server release binaries"
+depends = ["build", "flight-build"]
+
 [tasks.flight-test]
 description = "Run standalone Arrow Flight gRPC server unit tests"
 run = "cargo test --manifest-path flight-server/Cargo.toml"

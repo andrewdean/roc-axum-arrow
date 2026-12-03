@@ -2,6 +2,14 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.3.0] — Immutable Vendor Caching, API `no-store`, OpenAPI `ETag`/`304`, `Alt+1..5` Tab Shortcuts & `mise run lint`
+- **Smart HTTP `Cache-Control` & `ETag` (`host/src/security.rs`, `host/src/lib.rs`)**:
+  - Serves vendored air-gapped client libraries (`/vendor/*`) with `Cache-Control: public, max-age=31536000, immutable` for zero-byte repeat loads.
+  - Serves authenticated/data endpoints (`/api/*`, `/audit/*`, `/export`, `/session/*`) with `Cache-Control: no-store`.
+  - Serves `GET /openapi.json` with `ETag: "openapi-2.3.0"` and `304 Not Modified` on matching `If-None-Match`.
+- **Accessible Keyboard Tab Switching (`app/main.roc`, `static/index.html`)**: Added native `accesskey="1..5"` and `Alt+1..5` quick tab navigation (documented in the pure-Roc `API & Ops` popover).
+- **Developer & Ops Ergonomics**: Added `mise run lint` (CI-parity `roc check` + `cargo clippy -- -D warnings`), `mise run flight-build`, and `mise run build-all` in `mise.toml`; exposed rate-limit, timeout, and `ACCESS_LOG_JSON` knobs in `docker-compose.yml`.
+
 ## [v2.2.0] — Standard Arrow Flight `GetSchema`/`GetFlightInfo`, Query Metadata Headers & Theme URL Sync
 - **Standard Arrow Flight Metadata RPCs (`flight-server/`)**: Implemented `GetSchema`, `GetFlightInfo` (with IPC-encoded Arrow schema and file byte size), and deterministically sorted `ListFlights` for full compatibility with PyArrow, DuckDB, and third-party Arrow Flight clients.
 - **Query Execution Metadata Headers**: Attached `X-Query-Elapsed-Ms`, `X-Row-Count`, and `X-Authz-Role` response headers to all `POST /api/query` formats (JSON, NDJSON, CSV, Parquet, Arrow IPC) and `GET /export` downloads.

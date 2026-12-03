@@ -923,6 +923,17 @@
         if (target && typeof target.togglePopover === 'function') target.togglePopover();
       });
     }
+
+    // Alt+1..5 quick tab switching (ignored while typing in form controls).
+    document.addEventListener('keydown', (e) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if (e.key >= '1' && e.key <= '5') {
+        const tab = document.querySelector(`#view-tabs button[data-shortcut="${e.key}"]`);
+        if (tab) { e.preventDefault(); tab.click(); }
+      }
+    });
   </script>
 </body>
 </html>

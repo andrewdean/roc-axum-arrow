@@ -367,18 +367,28 @@ async function run() {
     return hdr?.getAttribute('data-theme') === 'dark' && window.location.search.includes('theme=dark');
   }, undefined, { timeout: 5000 });
 
-  // 8b. HTTP Security Headers, Gzip Compression, OpenAPI 3.1, Health/Readiness & Metrics
+  // 8b. HTTP Security Headers, Cache-Control, Gzip Compression, OpenAPI 3.1 + ETag/304, Health/Readiness & Metrics
   const openapiRes = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'Accept-Encoding': 'gzip' },
   });
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
+  const openapiEtag = openapiRes.headers()['etag'];
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.3.0'), 'expected ETag on /openapi.json');
+  const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
+    headers: { 'If-None-Match': openapiEtag },
+  });
+  assert.equal(openapi304.status(), 304, 'expected 304 Not Modified on matching ETag');
   const openapi = await openapiRes.json();
   assert.equal(openapi.openapi, '3.1.0');
   assert.ok(
     openapi.paths['/api/schema'] && openapi.paths['/readyz'] && openapi.paths['/api/cedar/policies'] && openapi.paths['/api/cedar/reload'],
     'expected core paths in /openapi.json',
   );
+  const vendorRes = await page.request.get(`${BASE_URL}/vendor/datastar.js`);
+  assert.equal(vendorRes.status(), 200);
+  assert.ok((vendorRes.headers()['cache-control'] || '').includes('immutable'), 'expected immutable Cache-Control on /vendor/*');
+  assert.equal(dsEmea.headers()['cache-control'], 'no-store', 'expected no-store Cache-Control on /api/*');
   const homeRes = await page.request.get(`${BASE_URL}/`);
   assert.equal(homeRes.status(), 200);
   const h = homeRes.headers();
@@ -393,7 +403,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.2.0');
+  assert.equal(verJson.version, '2.3.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

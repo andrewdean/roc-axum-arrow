@@ -1139,7 +1139,7 @@ view_header_node = |model| {
                 ]),
             ]),
             Html.div([Html.class("ops-popover-foot")], [
-                Html.text("SQL Workbench: ⌘/Ctrl+Enter executes · Esc closes this panel"),
+                Html.text("Alt+1..5 switches tabs · SQL Workbench: ⌘/Ctrl+Enter executes · Esc closes"),
             ]),
         ],
     )
@@ -1185,8 +1185,8 @@ view_header_node = |model| {
 view_header : Model -> Str
 view_header = |model| Html.render(view_header_node(model))
 
-tab_button : Str, Str, Str, Bool -> Html
-tab_button = |session_id, view_key, label, is_active| {
+tab_button : Str, Str, Str, Str, Bool -> Html
+tab_button = |session_id, view_key, shortcut_key, label, is_active| {
     cls = if is_active { "tab-btn active" } else { "tab-btn" }
     post_expr = Html.ds_post_action(session_id, "switch-view")
     Html.button(
@@ -1195,6 +1195,8 @@ tab_button = |session_id, view_key, label, is_active| {
             Html.role("tab"),
             Html.class(cls),
             Html.aria_selected(is_active),
+            Html.attr("accesskey", shortcut_key),
+            Html.attr("data-shortcut", shortcut_key),
             Html.ds_on("click", "\$view = '${view_key}'; ${post_expr}"),
         ],
         [Html.text(label)],
@@ -1213,11 +1215,11 @@ view_tabs_node = |model| {
     Html.nav(
         [Html.id("view-tabs"), Html.class("view-tabs"), Html.role("tablist"), Html.aria_label("Datasets")],
         [
-            tab_button(model.session_id, "equities", "Equities (equity-000.csv)", is_eq),
-            tab_button(model.session_id, "accounts", "Accounts (account-000.csv)", is_acc),
-            tab_button(model.session_id, "trades", "Trades (10M)", is_tr),
-            tab_button(model.session_id, "venue_join", "Venue Analytics (trades ⋈ venues)", is_vj),
-            tab_button(model.session_id, "sql", "SQL Workbench (DataFusion)", is_sql),
+            tab_button(model.session_id, "equities", "1", "Equities (equity-000.csv)", is_eq),
+            tab_button(model.session_id, "accounts", "2", "Accounts (account-000.csv)", is_acc),
+            tab_button(model.session_id, "trades", "3", "Trades (10M)", is_tr),
+            tab_button(model.session_id, "venue_join", "4", "Venue Analytics (trades ⋈ venues)", is_vj),
+            tab_button(model.session_id, "sql", "5", "SQL Workbench (DataFusion)", is_sql),
         ],
     )
 }
@@ -2103,4 +2105,5 @@ expect {
         and model_url(m1) == "/?view=sql&sql_preset=top_symbols&explain=on&theme=light"
         and cmds1.len() == 2
         and subscriptions(m0).len() == 2
+        and view_tabs(m0).contains("accesskey=\"5\"")
 }
