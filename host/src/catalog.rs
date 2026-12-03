@@ -56,6 +56,14 @@ struct CachedTable {
 /// `RecordBatch`es (deduplicating concurrent cold loads per file), and provides both:
 /// - `open_stream`: lazy streaming Arrow IPC chunks (`mode=stream`)
 /// - `open_paged`: parallel key-packed Top-K / sorted random-access viewport paging (`mode=paged`)
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoveredDataset {
+    pub dataset: String,
+    pub alias: String,
+    pub format: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct DataCatalog {
     data_dir: PathBuf,
@@ -599,6 +607,66 @@ impl DataCatalog {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Scans `data_dir` for safe `.parquet` / `.csv` datasets, preferring `<stem>.parquet`
+    /// when both exist alongside one another, and maps canonical SQL aliases.
+    pub fn list_datasets(&self) -> Result<Vec<DiscoveredDataset>> {
+        let mut by_stem: std::collections::BTreeMap<String, (Option<u64>, Option<u64>)> =
+            std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&self.data_dir)
+            .with_context(|| format!("failed to read data_dir {}", self.data_dir.display()))?
+        {
+            let Ok(entry) = entry else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if validate_source_name(&fname).is_err() {
+                continue;
+            }
+            if let Some(stem) = fname.strip_suffix(".parquet") {
+                by_stem.entry(stem.to_owned()).or_default().0 = Some(meta.len());
+            } else if let Some(stem) = fname.strip_suffix(".csv") {
+                by_stem.entry(stem.to_owned()).or_default().1 = Some(meta.len());
+            }
+        }
+
+        let mut out = Vec::with_capacity(by_stem.len());
+        for (stem, (pq_sz, csv_sz)) in by_stem {
+            let (dataset, format, size_bytes) = match (pq_sz, csv_sz) {
+                (Some(sz), Some(_)) => (format!("{stem}.csv"), "parquet", sz),
+                (Some(sz), None) => (format!("{stem}.parquet"), "parquet", sz),
+                (None, Some(sz)) => (format!("{stem}.csv"), "csv", sz),
+                (None, None) => continue,
+            };
+            let alias = match dataset.as_str() {
+                "equity-000.csv" => "equities".to_owned(),
+                "account-000.csv" => "accounts".to_owned(),
+                "trades-10m.csv" | "trades-10m.parquet" => "trades".to_owned(),
+                "venues-000.csv" => "venues".to_owned(),
+                _ => stem
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect(),
+            };
+            out.push(DiscoveredDataset {
+                dataset,
+                alias,
+                format: format.to_owned(),
+                size_bytes,
+            });
+        }
+        Ok(out)
     }
 
     pub fn cached_dataset_count(&self) -> usize {
@@ -2816,5 +2884,16 @@ mod tests {
         assert_eq!(reader.schema().fields().len(), schema.fields().len());
         let total_rows: usize = reader.map(|r| r.unwrap().num_rows()).sum();
         assert_eq!(total_rows, 4);
+    }
+
+    #[test]
+    fn list_datasets_discovers_and_deduplicates_parquet_and_csv() {
+        let catalog = workspace_catalog();
+        let list = catalog.list_datasets().unwrap();
+        assert!(list.iter().any(|d| d.alias == "equities" && d.dataset == "equity-000.csv"));
+        assert!(list.iter().any(|d| d.alias == "accounts" && d.dataset == "account-000.csv"));
+        assert!(list.iter().any(|d| d.alias == "venues" && d.dataset == "venues-000.csv"));
+        let trades: Vec<_> = list.iter().filter(|d| d.alias == "trades").collect();
+        assert_eq!(trades.len(), 1, "trades-10m.parquet and trades-10m.csv should deduplicate");
     }
 }

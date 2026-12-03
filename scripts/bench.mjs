@@ -237,7 +237,7 @@ async function main() {
       `${WS_BASE}/ws/flight?ticket=${encodeURIComponent(tradesTicket)}&mode=aggregate&group_by=venue&value_col=quantity`
     );
 
-    // 3. SQL Workbench: default Venue VWAP Join across 10M trades x venues
+    // 3. SQL Workbench: default Venue VWAP Join across 10M trades x venues (grid + chart)
     const { ticket: sqlTicket } = await openSessionAndMintTicket(BASE_URL, [
       ['switch-view', { view: 'sql' }],
     ]);
@@ -245,6 +245,24 @@ async function main() {
       `${WS_BASE}/ws/flight?ticket=${encodeURIComponent(sqlTicket)}&mode=paged`,
       { reqId: 1, start: 0, end: 50 }
     );
+    const sqlChart = await benchWs(
+      `${WS_BASE}/ws/flight?ticket=${encodeURIComponent(sqlTicket)}&mode=aggregate&group_by=venue_name&value_col=trades`
+    );
+
+    // 4. Stateless REST SQL API (`POST /api/query` JSON & zero-copy Arrow IPC)
+    const restSqlBody = JSON.stringify({
+      sql: 'SELECT v.venue_name, COUNT(*) AS trades, SUM(t.quantity) AS volume FROM trades t JOIN venues v ON t.venue = v.venue GROUP BY v.venue_name ORDER BY trades DESC',
+    });
+    const tJson0 = performance.now();
+    const restJson = await httpReq(`${BASE_URL}/api/query?role=admin&format=json`, 'POST', restSqlBody, {
+      'Content-Type': 'application/json',
+    });
+    const restJsonMs = performance.now() - tJson0;
+    const tArrow0 = performance.now();
+    const restArrow = await httpReq(`${BASE_URL}/api/query?role=admin&format=arrow`, 'POST', restSqlBody, {
+      'Content-Type': 'application/json',
+    });
+    const restArrowMs = performance.now() - tArrow0;
 
     const hostRss = hostProc ? `${getRssMb(hostProc.pid)} MB` : 'n/a';
     const flightRss = flightProc ? `${getRssMb(flightProc.pid)} MB` : 'n/a';
@@ -256,7 +274,8 @@ async function main() {
     console.log(`| **Trades 10M deep-scroll \`page\` (rows 37,500..38,000)** | **${tradesPaged.pageMs.toFixed(1)} ms** (500 rows) |`);
     console.log(`| **Trades 10M \`mode=summary\` (VWAP + Notional)** | **${tradesSummary.ready.wallMs.toFixed(1)} ms** (${tradesSummary.ready.engine || 'DataFusion'}) |`);
     console.log(`| **Trades 10M \`mode=aggregate\` (GROUP BY venue)** | **${tradesAgg.ready.wallMs.toFixed(1)} ms** |`);
-    console.log(`| **SQL Workbench 10M Venue VWAP Join** | **${sqlPaged.ready.wallMs.toFixed(1)} ms** (${sqlPaged.ready.totalRows} rows) |`);
+    console.log(`| **SQL Workbench 10M Venue VWAP Join (Grid + Chart)** | **${sqlPaged.ready.wallMs.toFixed(1)} ms** grid / **${sqlChart.ready.wallMs.toFixed(1)} ms** chart (${sqlPaged.ready.totalRows} rows) |`);
+    console.log(`| **REST \`POST /api/query\` (10M Join: JSON / Arrow IPC)** | **${restJsonMs.toFixed(1)} ms** JSON (HTTP ${restJson.status}) / **${restArrowMs.toFixed(1)} ms** Arrow IPC (HTTP ${restArrow.status}) |`);
     console.log(`| **Host RSS (\`data-explorer\`)** | **${hostRss}** (Flight server RSS: ${flightRss}) |`);
     console.log('');
   } finally {

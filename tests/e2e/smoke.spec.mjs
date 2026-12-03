@@ -325,12 +325,26 @@ async function run() {
     { timeout: 5000 },
   );
 
-  // Verify SQL Workbench Copy cURL button and KPI Export Arrow link render cleanly
+  // Verify SQL Workbench Copy cURL button, 3-island React chart, and KPI Export Arrow link render cleanly
   assert.ok(await page.locator('#copy-sql-curl-btn').isVisible(), 'expected Copy cURL button in SQL Workbench');
   assert.ok(
     await page.locator('#live-kpi a.export-link', { hasText: 'Export Arrow' }).isVisible(),
     'expected Export Arrow link in KPI strip',
   );
+  await page.locator('#toolbar button', { hasText: 'Venue VWAP Join' }).click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#live-chart .chart-bar-row').length >= 2,
+    undefined,
+    { timeout: 10000 },
+  );
+
+  // Dynamic Cedar-scoped catalog discovery (`GET /api/datasets`)
+  const dsEmea = await page.request.get(`${BASE_URL}/api/datasets?role=emea_desk`);
+  assert.equal(dsEmea.status(), 200);
+  const dsJson = await dsEmea.json();
+  const dsAcct = dsJson.datasets.find((d) => d.alias === 'accounts');
+  assert.ok(dsAcct && dsAcct.denied_columns.includes('external_account_number'), 'EMEA /api/datasets must report CLS hidden column');
+  assert.equal(dsAcct.can_live_tape, false, 'EMEA /api/datasets must report LiveTape denied');
 
   // 8. Pure-Roc Row Detail Inspector + Theme toggle (System -> Dark via CSS color-scheme + :has())
   await page.locator('#live-grid .ag-row').first().click();

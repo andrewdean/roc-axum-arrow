@@ -39,6 +39,66 @@ SqlWorkbench :: {}.{
         price_label: "",
     }
 
+    chart_spec : State -> { title : Str, group_by : Str, value_col : Str, value_label : Str, filter_key : Str, active_value : Str }
+    chart_spec = |st| match st.preset {
+        VenueVwap => {
+            title: "SQL Result · Trades by Venue",
+            group_by: "venue_name",
+            value_col: "trades",
+            value_label: "Trades",
+            filter_key: "",
+            active_value: "",
+        }
+        TopSymbols => {
+            title: "SQL Result · Top Symbols",
+            group_by: "symbol",
+            value_col: "trades",
+            value_label: "Trades",
+            filter_key: "",
+            active_value: "",
+        }
+        AccountCurrencies => {
+            title: "SQL Result · Accounts by Currency",
+            group_by: "currency_code",
+            value_col: "accounts",
+            value_label: "Accounts",
+            filter_key: "",
+            active_value: "",
+        }
+        PreferredEquities => {
+            title: "SQL Result · Preferred Equities",
+            group_by: "instrument_id",
+            value_col: "shares_outstanding",
+            value_label: "Shares",
+            filter_key: "",
+            active_value: "",
+        }
+        SchemaCatalog => {
+            title: "SQL Result · Columns by Table",
+            group_by: "table_name",
+            value_col: "",
+            value_label: "Columns",
+            filter_key: "",
+            active_value: "",
+        }
+        AuditSummary => {
+            title: "SQL Result · Cedar Decisions by Action",
+            group_by: "action",
+            value_col: "decisions",
+            value_label: "Decisions",
+            filter_key: "",
+            active_value: "",
+        }
+        Custom => {
+            title: "SQL Result Distribution (Auto)",
+            group_by: "__auto__",
+            value_col: "__auto__",
+            value_label: "Value",
+            filter_key: "",
+            active_value: "",
+        }
+    }
+
     preset_sql : Preset -> Str
     preset_sql = |p| match p {
         VenueVwap => "SELECT v.venue_name, v.region, v.mic_code, COUNT(*) AS trades, SUM(t.quantity) AS volume, ROUND(SUM(t.price * t.quantity) / SUM(t.quantity), 2) AS vwap FROM trades t JOIN venues v ON t.venue = v.venue GROUP BY v.venue_name, v.region, v.mic_code ORDER BY trades DESC"
@@ -196,3 +256,5 @@ expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "SELECT 1
 expect SqlWorkbench.effective_sql({ ..SqlWorkbench.default_state, sql: "EXPLAIN SELECT 1", explain: True }) == "EXPLAIN SELECT 1"
 expect SqlWorkbench.push_history(["SELECT 1", "SELECT 2"], "SELECT 2") == ["SELECT 2", "SELECT 1"]
 expect SqlWorkbench.push_history(["q1", "q2", "q3", "q4", "q5"], "q6").len() == 5
+expect SqlWorkbench.chart_spec(SqlWorkbench.default_state).group_by == "venue_name"
+expect SqlWorkbench.chart_spec({ ..SqlWorkbench.default_state, preset: Custom }).group_by == "__auto__"

@@ -594,6 +594,24 @@ fn apply_envelope_to_df(
     Ok(df)
 }
 
+fn is_numeric_dtype(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+    )
+}
+
 async fn execute_group_aggregate(
     df: datafusion::prelude::DataFrame,
     schema: &Schema,
@@ -601,14 +619,32 @@ async fn execute_group_aggregate(
     value_col: Option<&str>,
 ) -> Result<(Arc<Schema>, Option<RecordBatch>, usize)> {
     let agg_schema = aggregate_schema();
-    if schema.index_of(group_by).is_err() {
+    let resolved_group = if group_by == "__auto__" {
+        schema
+            .fields()
+            .iter()
+            .find(|f| !is_numeric_dtype(f.data_type()))
+            .or_else(|| schema.fields().first())
+            .map(|f| f.name().as_str())
+    } else if schema.index_of(group_by).is_ok() {
+        Some(group_by)
+    } else {
+        None
+    };
+    let Some(resolved_group) = resolved_group else {
         return Ok((agg_schema, None, 0));
-    }
+    };
 
-    let g_expr = cast(typed_col(group_by), DataType::Utf8).alias("group");
-    let valid_val = value_col
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && schema.index_of(s).is_ok());
+    let g_expr = cast(typed_col(resolved_group), DataType::Utf8).alias("group");
+    let valid_val = match value_col.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("__auto__") => schema
+            .fields()
+            .iter()
+            .find(|f| f.name() != resolved_group && is_numeric_dtype(f.data_type()))
+            .map(|f| f.name().as_str()),
+        Some(v) if schema.index_of(v).is_ok() => Some(v),
+        _ => None,
+    };
 
     let mut aggs = vec![count(lit(1i64)).alias("count")];
     if let Some(v) = valid_val {
@@ -643,7 +679,11 @@ async fn execute_group_aggregate(
         return Ok((agg_schema, None, 0));
     }
 
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     if entries.len() > 20 {
         let tail = entries.split_off(19);
         let tail_c: i64 = tail.iter().map(|e| e.1).sum();

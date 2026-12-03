@@ -262,7 +262,7 @@ chart_subscription = |model| {
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
         VenueJoinView(va) => VenueAnalytics.chart_spec(va)
-        SqlWorkbenchView(_) => Equity.chart_spec(Equity.default_state)
+        SqlWorkbenchView(sw) => SqlWorkbench.chart_spec(sw)
     }
     live_flag = if is_live_view(model.active_view) { "true" } else { "false" }
     Sub.island({
@@ -279,14 +279,20 @@ chart_subscription = |model| {
 # The host diffs identities automatically on every transition.
 subscriptions : Model -> List(Sub)
 subscriptions = |model| match model.active_view {
-    SqlWorkbenchView(_) =>
-        if model.can_sql_query {
+    SqlWorkbenchView(sw) =>
+        if !model.can_sql_query {
+            []
+        } else if sw.explain {
             [
                 grid_subscription(model),
                 kpi_subscription(model),
             ]
         } else {
-            []
+            [
+                grid_subscription(model),
+                kpi_subscription(model),
+                chart_subscription(model),
+            ]
         }
     _ => [
         grid_subscription(model),
@@ -313,14 +319,16 @@ patch_chrome = |model| {
         Cmd.PatchElements({ selector: "#inspector-panel", html: view_inspector(model) }),
     ]
     match model.active_view {
-        SqlWorkbenchView(_) =>
-            if model.can_sql_query {
-                base.append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
-            } else {
+        SqlWorkbenchView(sw) =>
+            if !model.can_sql_query {
                 base
                     .append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
                     .append(Cmd.PatchElements({ selector: "#live-kpi", html: view_kpi_with_ticket(model, "") }))
                     .append(Cmd.PatchElements({ selector: "#live-grid", html: view_grid_with_ticket(model, "") }))
+            } else if sw.explain {
+                base.append(Cmd.PatchElements({ selector: "#live-chart", html: view_hidden_chart }))
+            } else {
+                base
             }
         _ => base
     }
@@ -1619,7 +1627,7 @@ view_chart_node_with_ticket = |model, ticket_str| {
         AccountsView(acc) => Account.chart_spec(acc)
         TradesView(tr) => Trade.chart_spec(tr)
         VenueJoinView(va) => VenueAnalytics.chart_spec(va)
-        SqlWorkbenchView(_) => Equity.chart_spec(Equity.default_state)
+        SqlWorkbenchView(sw) => SqlWorkbench.chart_spec(sw)
     }
 
     ticket_attr =
@@ -2013,7 +2021,8 @@ expect {
     (m2, _) = update(m1h, Event.HttpAction({ path: "/set-role", signals_json: "{\"role\":\"emea_desk\",\"canSqlQuery\":\"false\"}" }))
     exp_spec = grid_query_spec(m1e.role, m1e.active_view, m1e.grid_query_raw)
     hist_spec = grid_query_spec(m1h.role, m1h.active_view, m1h.grid_query_raw)
-    subscriptions(m1).len() == 2
+    subscriptions(m1).len() == 3
+        and subscriptions(m1e).len() == 2
         and subscriptions(m2).is_empty()
         and view_toolbar(m1).contains("Run SQL")
         and view_toolbar(m1).contains("Explain Plan")

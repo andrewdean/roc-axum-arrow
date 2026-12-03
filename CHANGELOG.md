@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to **roc-axum-arrow** are documented in this file.
+
+## [v2.0.0] — Full 3-Island SQL Workbench, Dynamic Catalog Discovery & Production Maturity
+- **Full 3-Island Synchronization across ALL 5 Views**: SQL Workbench now renders `<arrow-kpi>`, `<arrow-chart>` (React 19 with preset specs + `__auto__` column auto-detection for custom SQL), and `<arrow-grid>` over shared HMAC tickets in both Embedded DataFusion and Arrow Flight Pushdown modes (hiding the chart cleanly on `EXPLAIN` or Cedar denial).
+- **Dynamic `DATA_DIR` Catalog Discovery (`GET /api/datasets`)**: Scans `DATA_DIR` for safe `.parquet` / `.csv` files (deduplicating companion Parquet files), maps canonical SQL aliases, and filters strictly by Cedar `Action::"Query"`, exposing RLS predicates, CLS hidden columns, format, and byte size.
+- **Expanded Benchmark Harness (`mise run bench`)**: Measures Control Plane RPS, 10M-row Arrow Flight paging/summary/aggregate, 3-island SQL Workbench join (grid + chart), stateless `POST /api/query` (JSON & zero-copy Arrow IPC), and host/Flight RSS.
+- **OpenAPI `2.0.0`**, updated Kubernetes image tags (`v2.0.0`), and full `CHANGELOG.md`.
+
+## [v1.9.0] — HTTP Gzip Compression, Cedar Ops APIs, Native Popover & K8s NetworkPolicy/PDB
+- Added `tower-http` transparent `gzip` compression (skipping SSE) and explicit `512 KiB` `DefaultBodyLimit`.
+- Added Admin-only `GET /api/cedar/policies` (live `.cedar` source inspection) and `POST /api/cedar/reload` (immediate reload + SSE `/sync-caps` fanout).
+- Added pure-Roc zero-JS `API & Ops` top-layer `[popover]` quick-reference using native Invoker Commands (`commandfor`/`command`).
+- Hardened `deploy/k8s/` with zero-trust `NetworkPolicy` and `PodDisruptionBudget`.
+
+## [v1.8.0] — Zero-Copy Arrow IPC REST/Export, Cedar Linter & Prometheus Latency Histograms
+- Added `format=arrow` (`application/vnd.apache.arrow.stream`) on `POST /api/query` and `GET /export`, plus `Export Arrow` link in `<arrow-kpi>`.
+- Added Admin-only `POST /api/cedar/validate` syntax validator with 12-cell `role × dataset` RBAC/RLS/CLS preview matrix.
+- Added lock-free Prometheus `roc_arrow_query_duration_ms` latency histogram, opt-in `ACCESS_LOG_JSON=1` structured access logs, and pure-Roc SQL Workbench `Copy cURL`.
+
+## [v1.7.0] — Stateless REST SQL API, Cedar Dry-Run Simulator & Strict Clippy CI
+- Added stateless Cedar-scoped `POST /api/query` (`json`, `ndjson`, `csv`, `parquet`) across Embedded DataFusion and Arrow Flight Pushdown.
+- Added Admin-only `POST /api/cedar/check` policy dry-run simulator.
+- Enabled `roc check` and `cargo clippy -- -D warnings` in GitHub Actions CI.
+
+## [v1.6.0] — Row Detail Inspector, OpenAPI 3.1 & Hardened Kubernetes Manifests
+- Added pure-Roc XSS-safe Row Detail Inspector (`.row-detail-grid`) and 1-click `Copy Link` in `#inspector-panel`.
+- Added OpenAPI 3.1 (`GET /openapi.json`) and hardened non-root Kustomize manifests in `deploy/k8s/`.
+
+## [v1.5.0] — Resilient Auto-Reconnecting Arrow Flight, `/readyz` & `information_schema`
+- Upgraded `FLIGHT_ADDR` channel to self-healing lazy auto-reconnect (`connect_lazy()`) with Kubernetes `GET /readyz`.
+- Enabled Cedar CLS-scoped DataFusion `information_schema`, `GET /api/schema`, and `Schema Catalog` preset.
+
+## [v1.4.0] — Air-Gapped CSP, Rate Limiting, Query Timeouts & Pure-Roc Dark Theme
+- Added defense-in-depth HTTP security headers, strict air-gapped CSP, `X-Request-Id`, `RATE_LIMIT_RPS`/`EXPORT_RATE_LIMIT_RPM`, and `QUERY_TIMEOUT_SECS`.
+- Added zero-JS pure-Roc `System / Dark / Light` theme cycling via CSS `light-dark()` + `:has()`.
+
+## [v1.3.0] — Pure-Rust `rustls` mTLS Arrow Flight & Live `audit_events` SQL Table
+- Added pure-Rust `rustls` TLS & mutual TLS (mTLS) between `data-explorer` and `flight-server`.
+- Added 1,000-entry live Cedar audit ring buffer, `GET /audit/recent`, and Admin-only `audit_events` virtual DataFusion SQL table.
+
+## [v1.2.0] — OIDC `jwks_uri` Auto-Discovery, SQL `EXPLAIN` Plan & Session Query History
+- Added automatic OIDC `jwks_uri` discovery from `OIDC_ISSUER_URL`.
+- Added DataFusion `Explain Plan` streaming into `<arrow-grid>`, deduplicated 5-item pure-Roc query history, and `⌘/Ctrl+Enter`.
+
+## [v1.1.0] — Stateless OIDC Authorization Code + PKCE (`S256`) & `mise run bench`
+- Added stateless OIDC PKCE `/login`, `/auth/callback`, `/logout`, pure-Roc `Sign Out` link, and repeatable `scripts/bench.mjs`.
+
+## [v1.0.0] — Per-User Cedar RLS+CLS Scoped SQL Views & Graceful Shutdown
+- Enforced per-table DataFusion `ViewTable` Cedar RLS+CLS isolation inside SQL Workbench across Embedded and Arrow Flight modes.
+- Added graceful `SIGTERM`/`SIGINT` shutdown draining all Roc `OwnedRocModel` sessions via `roc_drop_model`.
+
+## [v0.1.0 – v0.9.0] — Core Foundation
+- Pure Roc 0.1.0 native TEA control plane + opaque `Box(Model)` + type-tagged binary `Wire` FFI (`0` leaked bytes).
+- Three air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>`, `<arrow-kpi>`) with declarative `subscriptions` diffing.
+- Out-of-core 10M-row Zstd Parquet, Apache DataFusion 46 joins & VWAP/Notional summaries, standalone Arrow Flight gRPC pushdown (`flight-server/`), live CDC streaming, AWS Cedar 4.15 RBAC/RLS/CLS + live hot-reload, Prometheus `/metrics/prometheus`, Docker Compose, and CI.

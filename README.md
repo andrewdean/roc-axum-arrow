@@ -1,8 +1,8 @@
-# roc-axum-arrow (`v1.9.0`)
+# roc-axum-arrow (`v2.0.0`)
 
 A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC)**, **AWS Cedar 4.15 (RBAC + RLS + CLS)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19**.
 
-See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile.
+See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, and [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.0.0`).
 
 ---
 
@@ -21,7 +21,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 2. **Accounts (`account-000.csv`, 14 rows)** — [app/Domain/Account.roc](app/Domain/Account.roc)
 3. **Trades (`trades-10m.csv` / `trades-10m.parquet`, 10M rows + Live CDC Tape)** — [app/Domain/Trade.roc](app/Domain/Trade.roc)
 4. **Venue Analytics (`trades-10m ⋈ venues-000` DataFusion SQL Join)** — [app/Domain/VenueAnalytics.roc](app/Domain/VenueAnalytics.roc)
-5. **SQL Workbench (DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Schema Catalog` / `information_schema` + `GET /api/schema` + stateless `POST /api/query` JSON/NDJSON/CSV/Parquet/Arrow IPC + Admin-only `audit_events` / `POST /api/cedar/check` / `POST /api/cedar/validate` + `Explain Plan` + `Copy cURL` + `Recent` history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
+5. **SQL Workbench (Full 3-Island Grid + KPI + React Chart · DataFusion Read-Only `SELECT`/`WITH`/`EXPLAIN`, Cedar `Action::"SqlQuery"` + per-table RLS & CLS views + `Schema Catalog` / `information_schema` + `GET /api/datasets` & `GET /api/schema` + stateless `POST /api/query` JSON/NDJSON/CSV/Parquet/Arrow IPC + Admin-only `audit_events` / `GET /api/cedar/policies` / `POST /api/cedar/{check,validate,reload}` + `Explain Plan` + `Copy cURL` + `Recent` history + `⌘/Ctrl+Enter`)** — [app/Domain/SqlWorkbench.roc](app/Domain/SqlWorkbench.roc)
 
 ---
 
@@ -89,7 +89,7 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 121 unit & integration tests (82 Roc + 38 Rust host + 1 Arrow Flight gRPC)
+# Run all 124 unit & integration tests (84 Roc + 39 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
@@ -135,7 +135,7 @@ BASE_URL=http://127.0.0.1:3000 CEDAR_POLICY_FILE=policies/authz.cedar node tests
 | Task | Description |
 | :--- | :--- |
 | `mise run check` | Type-check Roc (`platform/`, `app/`) and Rust (`host/`) |
-| `mise run test` | Run all 121 tests (`host-test`, `flight-test`, `roc-test`) |
+| `mise run test` | Run all 124 tests (`host-test`, `flight-test`, `roc-test`) |
 | `mise run bench` | Run repeatable Control Plane + 10M-row Arrow WS + SQL Workbench + RSS benchmark |
 | `mise run host-build` | Build generic `libhost.a` (cached via `sources`/`outputs`) |
 | `mise run roc-build` | Link `./data-explorer` against prebuilt `libhost.a` (zero Cargo) |

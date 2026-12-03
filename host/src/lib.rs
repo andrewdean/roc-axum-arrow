@@ -403,6 +403,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/audit/recent", get(audit_recent))
+        .route("/api/datasets", get(api_datasets))
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
         .route("/api/cedar/policies", get(api_cedar_policies))
@@ -673,7 +674,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "1.9.0",
+            "version": "2.0.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -681,6 +682,7 @@ fn build_openapi_spec() -> serde_json::Value {
             "/readyz": { "get": { "summary": "Kubernetes readiness probe (Cedar + Arrow Flight gRPC connectivity)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Upstream Arrow Flight unreachable" } } } },
             "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache/latency metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
+            "/api/datasets": { "get": { "summary": "Cedar-authorized dynamic DATA_DIR dataset catalog discovery (Parquet/CSV format, byte size, SQL alias, RLS/CLS metadata)", "responses": { "200": { "description": "Authorized dataset list" }, "401": { "description": "Unauthenticated" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
             "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } } },
@@ -930,6 +932,63 @@ async fn audit_recent(
     Ok(Json(serde_json::json!({
         "stats": app.authz.audit_stats(),
         "events": app.authz.recent_audit_events(limit),
+    })))
+}
+
+/// Cedar-authorized dynamic dataset catalog discovery (`GET /api/datasets`).
+/// Lists only `DATA_DIR` datasets the authenticated principal is permitted to `Query`,
+/// along with storage format (Parquet/CSV), byte size, SQL alias, RLS predicates, and CLS hidden columns.
+async fn api_datasets(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query_str = raw_query.unwrap_or_default();
+    let principal = app.authn.authenticate(&headers, &query_str).await?;
+    let discovered = app
+        .catalog
+        .list_datasets()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut visible = Vec::with_capacity(discovered.len());
+    for d in discovered {
+        let decision = app.authz.authorize_principal(
+            &principal.subject,
+            &principal.role,
+            AuthzAction::Query,
+            &d.dataset,
+            false,
+        );
+        let rls_predicates = match decision {
+            crate::authz::AuthzDecision::Deny => continue,
+            crate::authz::AuthzDecision::AllowUnrestricted => Vec::new(),
+            crate::authz::AuthzDecision::AllowWithRls(preds) => preds,
+        };
+        let caps = app.authz.capabilities_for_principal(
+            &principal.subject,
+            &principal.role,
+            &d.dataset,
+        );
+        let denied_columns = app
+            .authz
+            .denied_columns_partial(&principal.subject, &principal.role, &d.dataset)
+            .unwrap_or_default();
+        visible.push(serde_json::json!({
+            "dataset": d.dataset,
+            "alias": d.alias,
+            "format": d.format,
+            "size_bytes": d.size_bytes,
+            "can_export": caps.can_export,
+            "can_live_tape": caps.can_live_tape,
+            "rls_predicates": rls_predicates,
+            "denied_columns": denied_columns,
+        }));
+    }
+
+    Ok(Json(serde_json::json!({
+        "principal": principal.subject,
+        "role": principal.role,
+        "datasets": visible,
     })))
 }
 
@@ -2264,8 +2323,9 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "1.9.0");
+        assert_eq!(spec["info"]["version"], "2.0.0");
         assert!(spec["paths"]["/readyz"].is_object());
+        assert!(spec["paths"]["/api/datasets"].is_object());
         assert!(spec["paths"]["/api/schema"].is_object());
         assert!(spec["paths"]["/api/query"].is_object());
         assert!(spec["paths"]["/api/cedar/policies"].is_object());

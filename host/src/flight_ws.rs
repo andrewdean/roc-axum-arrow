@@ -176,8 +176,10 @@ pub async fn ws_flight_handler(
                     serve_catalog_aggregate(
                         socket,
                         claims,
+                        authz,
                         catalog,
                         df_engine,
+                        query_timeout,
                         live_feed,
                         group_by.unwrap_or_default(),
                         value_col,
@@ -604,7 +606,14 @@ pub async fn bridge_flight_to_ws(
                     "value_col": value_col,
                 }),
             );
-            let mut stream = client.do_get(Ticket::new(agg_ticket)).await?;
+            let mut stream = match client.do_get(Ticket::new(agg_ticket)).await {
+                Ok(s) => s,
+                Err(_) if claims.dataset == SQL_WORKBENCH_DATASET => {
+                    let agg_schema = crate::datafusion_engine::aggregate_schema();
+                    return send_aggregate_batch(&mut ws, &agg_schema, None, 0, 0.0).await;
+                }
+                Err(status) => return Err(status.into()),
+            };
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut batches: Vec<RecordBatch> = Vec::new();
             while let Some(batch) = stream.try_next().await? {
@@ -1251,8 +1260,10 @@ async fn send_aggregate_batch(
 pub async fn serve_catalog_aggregate(
     mut ws: WebSocket,
     claims: FlightTicketClaims,
+    authz: CedarAuthorizer,
     catalog: DataCatalog,
     df_engine: DataFusionEngine,
+    query_timeout: std::time::Duration,
     live_feed: LiveFeed,
     group_by: String,
     value_col: Option<String>,
@@ -1261,6 +1272,41 @@ pub async fn serve_catalog_aggregate(
     let t0 = Instant::now();
     let ds = claims.dataset.clone();
     let flt = claims.filter.clone();
+
+    if ds == SQL_WORKBENCH_DATASET {
+        let sql = extract_sql_from_filter(&flt).unwrap_or_default();
+        let scopes = authz.sql_table_scopes(&claims.principal, &claims.role);
+        let audit_tbl = if authz.can_view_audit(&claims.principal, &claims.role) {
+            authz.audit_record_batch().ok()
+        } else {
+            None
+        };
+        let agg_schema = crate::datafusion_engine::aggregate_schema();
+        match tokio::time::timeout(
+            query_timeout,
+            df_engine.execute_readonly_sql(&catalog, &sql, &scopes, audit_tbl),
+        )
+        .await
+        {
+            Ok(Ok((schema, batches))) => {
+                let (a_schema, batch_opt, total_rows) = df_engine
+                    .aggregate_batches(schema, batches, &group_by, value_col.as_deref())
+                    .await?;
+                let query_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                return send_aggregate_batch(
+                    &mut ws,
+                    &a_schema,
+                    batch_opt.as_ref(),
+                    total_rows,
+                    query_ms,
+                )
+                .await;
+            }
+            Ok(Err(_)) | Err(_) => {
+                return send_aggregate_batch(&mut ws, &agg_schema, None, 0, 0.0).await;
+            }
+        }
+    }
 
     if filter_has_join(&flt) {
         let (schema, batch_opt, total_rows) = df_engine
