@@ -1123,6 +1123,7 @@ view_header_node = |model| {
             Html.div([Html.class("ops-popover-section")], [
                 Html.div([Html.class("ops-popover-label")], [Html.text("Observability & OpenAPI 3.1")]),
                 Html.div([Html.class("ops-link-row")], [
+                    Html.a([Html.href("/docs"), Html.attr("target", "_blank")], [Html.text("API Docs")]),
                     Html.a([Html.href("/openapi.json"), Html.attr("target", "_blank")], [Html.text("OpenAPI 3.1")]),
                     Html.a([Html.href("/metrics/prometheus"), Html.attr("target", "_blank")], [Html.text("Prometheus")]),
                     Html.a([Html.href("/readyz"), Html.attr("target", "_blank")], [Html.text("Readiness")]),

@@ -16,18 +16,13 @@ jobs:
           install: true
 
       - name: Lint Roc & Rust (roc check + cargo clippy -D warnings)
-        run: |
-          mise run roc-check
-          cargo clippy --manifest-path host/Cargo.toml -- -D warnings
-          cargo clippy --manifest-path flight-server/Cargo.toml -- -D warnings
+        run: mise run lint
 
       - name: Run Roc, Rust Host, and Arrow Flight unit tests
         run: mise run test
 
       - name: Build native data-explorer and standalone flight-server
-        run: |
-          mise run build
-          cargo build --release --manifest-path flight-server/Cargo.toml
+        run: mise run build-all
 
       - name: Verify embedded DataFusion server + Playwright E2E (incl. Cedar hot-reload)
         run: |

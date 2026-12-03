@@ -2,6 +2,11 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.4.0] — Air-Gapped Interactive `/docs` OpenAPI Explorer & Runnable Node/PyArrow Client Examples
+- **Air-Gapped Interactive API Reference (`GET /docs`, `static/docs.html`)**: Dynamically renders the live OpenAPI 3.1 spec with zero external CDN dependencies, dark/light `light-dark()` CSS, and an interactive Cedar-authorized SQL/datasets/version console showing `X-Query-Elapsed-Ms`, `X-Row-Count`, and `X-Authz-Role` headers. Linked directly from the pure-Roc `API & Ops` popover.
+- **Runnable Client Examples (`examples/`)**: Added zero-dependency `examples/query_client.mjs` (Node 22+) and `examples/query_client.py` (Python stdlib + optional `pyarrow.ipc.open_stream` zero-copy decoding) demonstrating `POST /api/query` (JSON & Arrow IPC), `GET /api/datasets`, `GET /api/version`, and `POST /api/cedar/validate`.
+- **CI Consolidation**: Simplified `.github/workflows/ci.yml` to invoke `mise run lint` and `mise run build-all`.
+
 ## [v2.3.0] — Immutable Vendor Caching, API `no-store`, OpenAPI `ETag`/`304`, `Alt+1..5` Tab Shortcuts & `mise run lint`
 - **Smart HTTP `Cache-Control` & `ETag` (`host/src/security.rs`, `host/src/lib.rs`)**:
   - Serves vendored air-gapped client libraries (`/vendor/*`) with `Cache-Control: public, max-age=31536000, immutable` for zero-byte repeat loads.

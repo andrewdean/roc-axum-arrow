@@ -374,7 +374,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.3.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.4.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -403,7 +403,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.3.0');
+  assert.equal(verJson.version, '2.4.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();
@@ -422,6 +422,20 @@ async function run() {
   assert.ok(promText.includes('roc_arrow_rate_limited_total'), 'expected Prometheus rate-limit counter');
   assert.ok(promText.includes('# TYPE roc_arrow_query_duration_ms histogram'), 'expected Prometheus query latency histogram');
   assert.ok(/roc_arrow_query_duration_ms_count [1-9]/.test(promText), 'expected recorded query latency histogram samples');
+
+  // 8c. Air-gapped interactive OpenAPI 3.1 explorer (`GET /docs`)
+  await page.goto(`${BASE_URL}/docs`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(
+    () => document.querySelectorAll('#endpoints .ep').length >= 15,
+    undefined,
+    { timeout: 10000 },
+  );
+  await page.locator('#btn-run-sql').click();
+  await page.waitForFunction(
+    () => (document.querySelector('#try-out')?.textContent || '').includes('HTTP 200') && (document.querySelector('#try-out')?.textContent || '').includes('Cboe BZX Equities'),
+    undefined,
+    { timeout: 10000 },
+  );
 
   // 9. Verify zero console errors & zero external CDN requests
   assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(', ')}`);

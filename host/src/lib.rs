@@ -396,6 +396,8 @@ async fn serve() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/docs", get(serve_docs))
+        .route("/docs.html", get(serve_docs))
         .route("/login", get(oidc_login))
         .route("/auth/callback", get(oidc_callback))
         .route("/logout", get(oidc_logout))
@@ -568,6 +570,13 @@ struct LoginQuery {
     next: Option<String>,
 }
 
+async fn serve_docs() -> Result<AxumHtml<String>, StatusCode> {
+    let html = tokio::fs::read_to_string("static/docs.html")
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(AxumHtml(html))
+}
+
 async fn oidc_login(
     State(app): State<AppState>,
     Query(q): Query<LoginQuery>,
@@ -677,10 +686,11 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.3.0",
+            "version": "2.4.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
+            "/docs": { "get": { "summary": "Air-gapped interactive OpenAPI 3.1 reference and live SQL console", "responses": { "200": { "description": "Interactive HTML documentation" } } } },
             "/healthz": { "get": { "summary": "Kubernetes liveness probe", "responses": { "200": { "description": "Process alive" } } } },
             "/readyz": { "get": { "summary": "Kubernetes readiness probe (Cedar + Arrow Flight gRPC connectivity)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Upstream Arrow Flight unreachable" } } } },
             "/api/version": { "get": { "summary": "Runtime build version, uptime, and engine metadata", "responses": { "200": { "description": "Version metadata JSON" } } } },
@@ -705,7 +715,7 @@ fn build_openapi_spec() -> serde_json::Value {
     })
 }
 
-const OPENAPI_ETAG: &str = "\"openapi-2.3.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.4.0\"";
 
 async fn openapi_spec(headers: HeaderMap) -> impl IntoResponse {
     if headers
@@ -737,7 +747,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.3.0",
+        "version": "2.4.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_channel.is_some(),
         "authn_mode": app.authn.mode_label(),
@@ -2410,7 +2420,8 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.3.0");
+        assert_eq!(spec["info"]["version"], "2.4.0");
+        assert!(spec["paths"]["/docs"].is_object());
         assert!(spec["paths"]["/readyz"].is_object());
         assert!(spec["paths"]["/api/version"].is_object());
         assert!(spec["paths"]["/api/datasets"].is_object());
