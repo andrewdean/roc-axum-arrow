@@ -2,5 +2,69 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "schedule": [
+    "before 6am on Monday"
+  ],
+  "prConcurrentLimit": 4,
+  "prHourlyLimit": 2,
+  "ignorePaths": [
+    "static/vendor/**"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep Apache Arrow, Parquet, and DataFusion in lockstep; require Dependency Dashboard approval for major upgrades",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "/^arrow-/",
+        "parquet",
+        "datafusion"
+      ],
+      "groupName": "arrow-datafusion-ecosystem",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Keep OpenTelemetry crates and Tonic in lockstep to avoid duplicate tonic builds",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "/^opentelemetry/",
+        "tracing-opentelemetry",
+        "tonic"
+      ],
+      "groupName": "opentelemetry-tonic-stack",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Require manual approval for Roc compiler updates so RocOps FFI ABI is verified against roc glue",
+      "matchManagers": [
+        "mise"
+      ],
+      "matchPackageNames": [
+        "github:roc-lang/roc"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Batch non-major Rust crate updates into a single weekly PR",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "rust-non-major"
+    },
+    {
+      "description": "Group GitHub Actions updates together",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions"
+    }
   ]
 }
