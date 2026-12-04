@@ -2,6 +2,12 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
+## [v2.10.1] — Linux glibc Roc 0.1.0 Linking, CI Caching & Multi-Arch GHCR Release Pipeline
+- **Linux `x64glibc` & `arm64glibc` Roc 0.1.0 Linking (`platform/main.roc`, `mise.toml`, `Dockerfile`)**: Explicitly declared Linux PIE CRT startup objects (`Scrt1.o`, `crti.o`, `crtbeginS.o`, `crtendS.o`, `crtn.o`) and glibc/GCC shared libraries (`libc.so`, `libm.so`, `libgcc_s.so.1`) for Roc 0.1.0's `-nostdlib` `ld.lld` invocation, verified across native `linux-x86_64`, `linux-arm64`, and non-root Debian Bookworm multi-arch containers.
+- **Rust 1.100 & POSIX CI Portability (`host/src/flight_ws.rs`, `mise.toml`)**: Returned `anyhow::Result` from `collect_flight_batches` to satisfy `clippy::result_large_err` on Rust 1.100+, and switched `mise.toml` scripts to POSIX `set -eu` for `dash` compatibility on Ubuntu ARM64.
+- **Faster CI & Multi-Arch GHCR Release Workflow (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Upgraded actions to Node 24 native versions (`checkout@v7`, `mise-action@v5`, `setup-buildx-action@v4`, `build-push-action@v7`), added per-arch `Swatinem/rust-cache@v2` and BuildKit GHA layer caching, and added tag-triggered (`v*`) native `linux/amd64` + `linux/arm64` GHCR publishing.
+- **Version & OTLP Manifest Sync**: Synced runtime `/api/version`, OpenAPI ETag, `flight-server --version`, and Kubernetes/Compose manifests (`RUST_LOG`, `LOG_FORMAT`, `OTEL_EXPORTER_OTLP_ENDPOINT`).
+
 ## [v2.10.0] — Cross-Arch CI, Strict Cedar Schema Validation, SQL Saved Queries, `<arrow-chart>` Modes & OpenTelemetry Tracing
 - **Cross-Architecture CI (`x86_64` + `ARM64`, `.github/workflows/ci.yml`)**: Runs native `ubuntu-latest` (`linux-x86_64`) and `ubuntu-24.04-arm` (`linux-arm64`) matrices covering `mise run lint`, `mise run test`, `mise run build-all`, Playwright E2E (Embedded + Arrow Flight), `scripts/load-bench.mjs`, and multi-arch `linux/amd64` + `linux/arm64` Docker container `/healthz` + `/api/version` smoke tests.
 - **Strict AWS Cedar Schema Validation (`policies/schema.cedarschema`, `host/src/authz.rs`)**: Validates `.cedar` policies with `ValidationMode::Strict` on startup, `POST /api/cedar/validate`, and live 500 ms hot-reload — catching action typos, attribute typos, and type mismatches before a policy ever goes live.
