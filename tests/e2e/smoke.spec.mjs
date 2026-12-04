@@ -507,6 +507,42 @@ async function run() {
   assert.equal(badAttrJson.valid, false);
   assert.ok(String(badAttrJson.error || '').includes('schema validation'), 'expected schema validation error message');
 
+  // 7h. Live Admin Governance Studio (CodeMirror 6 Cedar Policy Editor + Validate Matrix) & Dataset Upload API
+  await page.locator('#cedar-editor-btn').click();
+  await page.waitForFunction(
+    () => document.querySelector('#cedar-admin-popover')?.matches(':popover-open') === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.waitForFunction(
+    () => (document.querySelector('#cedar-admin-popover .cm-content')?.textContent || '').includes('Action::"Query"'),
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.locator('#cedar-validate-btn').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#cedar-admin-popover .policy-matrix-table tbody tr').length === 12,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () => document.querySelector('#cedar-admin-popover')?.matches(':popover-open') === false,
+    undefined,
+    { timeout: 5000 },
+  );
+
+  const upDenied = await page.request.post(`${BASE_URL}/api/datasets/upload?name=denied.csv&role=emea_desk`, {
+    headers: { 'Content-Type': 'application/octet-stream' },
+    data: Buffer.from('k,v\n1,a\n'),
+  });
+  assert.equal(upDenied.status(), 403, 'Non-admin must receive 403 on /api/datasets/upload');
+  const upBad = await page.request.post(`${BASE_URL}/api/datasets/upload?name=../escape.csv&role=admin`, {
+    headers: { 'Content-Type': 'application/octet-stream' },
+    data: Buffer.from('k,v\n1,a\n'),
+  });
+  assert.equal(upBad.status(), 400, 'Path traversal upload name must return 400');
+
   // Dynamic Cedar-scoped catalog discovery (`GET /api/datasets`)
   const dsEmea = await page.request.get(`${BASE_URL}/api/datasets?role=emea_desk`);
   assert.equal(dsEmea.status(), 200);

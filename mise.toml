@@ -118,3 +118,7 @@ run = "node scripts/bench.mjs"
 [tasks.load-bench]
 description = "Run DESIGN.md Section 8 concurrent load & data-plane benchmark suite (cross-arch)"
 run = "node scripts/load-bench.mjs"
+
+[tasks.mtls-smoke]
+description = "Run end-to-end Arrow Flight mutual TLS (mTLS) verification with ephemeral certs"
+run = "bash scripts/mtls-smoke.sh"

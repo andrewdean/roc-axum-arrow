@@ -88,6 +88,9 @@ jobs:
           done
           BASE_URL=http://127.0.0.1:3031 node tests/e2e/smoke.spec.mjs
 
+      - name: Verify Arrow Flight mutual TLS (mTLS) end-to-end
+        run: bash scripts/mtls-smoke.sh
+
       - name: Run Section 8 cross-arch concurrent load & security verification
         env:
           BENCH_LABEL: ci-${{ matrix.arch }}
