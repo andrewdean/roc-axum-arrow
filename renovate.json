@@ -49,6 +49,16 @@
       "dependencyDashboardApproval": true
     },
     {
+      "description": "Hold reqwest on 0.12 (pure-Rust rustls-tls-webpki-roots) because 0.13 requires rustls-platform-verifier -> macOS Security.framework unavailable to Roc 0.1.0 ld64.lld",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "reqwest"
+      ],
+      "allowedVersions": "<0.13.0"
+    },
+    {
       "description": "Batch non-major Rust crate updates into a single weekly PR",
       "matchManagers": [
         "cargo"
