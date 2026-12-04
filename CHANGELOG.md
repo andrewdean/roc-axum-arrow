@@ -2,7 +2,7 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
-## [Unreleased] — Distributed Flight Uploads, Full Admin Studio, Supply-Chain Attestations, K8s mTLS & Arrow 60 / DataFusion 56
+## [v2.12.0] — Distributed Flight Uploads, Full Admin Studio, Supply-Chain Attestations, K8s mTLS & Arrow 60 / DataFusion 56
 - **Distributed Arrow Flight Upload Parity (`crates/query-core`, `flight-server/`, `host/`, `scripts/mtls-smoke.sh`)**: Added length-prefixed binary `DoAction("upload_dataset")` codec (`ACTION_UPLOAD_DATASET`, 32 MiB limit, `ListActions` discovery, CSV cache invalidation) so `POST /api/datasets/upload` automatically replicates validated `.csv`/`.parquet` uploads over TLS/mTLS gRPC into remote `flight-server` pods with isolated `DATA_DIR`s (returning `"flight_synced": true`).
 - **Full Admin Governance Studio (`static/arrow-policy-editor.js`, `static/index.html`, `tests/e2e/smoke.spec.mjs`)**: Added accessible **Compliance Matrix** (`GET /api/cedar/matrix`, role filter + live RLS expressions + CLS hidden columns) and **Live Audit Trail** (`GET /audit/recent`, decision counters/filter + SIEM JSONL export download) tabs inside `<arrow-policy-editor>` with zero new vendor bytes.
 - **Supply-Chain Hardening & Zero-Touch Releases (`deny.toml`, `.github/workflows/{ci,release}.yml`)**: Added `cargo-deny` (RustSec advisories, permissive licenses, bans, sources — 0 ignored vulnerabilities) and Kubernetes Kustomize render validation to CI; added BuildKit SPDX SBOM + SLSA build provenance attestations (`actions/attest-build-provenance@v3`) and automatic GitHub Release creation to `release.yml`.

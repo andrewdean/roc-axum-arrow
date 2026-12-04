@@ -1420,7 +1420,7 @@ impl CliCommand {
 async fn main() -> Result<()> {
     match CliCommand::parse_from_env()? {
         CliCommand::Version => {
-            println!("roc-arrow-flight-server 2.11.0");
+            println!("roc-arrow-flight-server 2.12.0");
             Ok(())
         }
         CliCommand::HealthCheck { target } => {

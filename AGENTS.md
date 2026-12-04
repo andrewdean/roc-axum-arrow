@@ -8,7 +8,7 @@ Read `DESIGN.md` before making structural changes.
 3. Always verify HMAC tickets in `host/src/flight_ws.rs` *before* calling `ws.on_upgrade(...)`.
 4. When updating `host/src/ffi.rs`, verify `RocOps` field order against the locally installed `roc` 0.1.0 compiler (`roc glue` / `roc-platform-template-rust`).
 
-## Completed Foundations (`v0.1.0` → `v2.11.0`)
+## Completed Foundations (`v0.1.0` → `v2.12.0`)
 - [x] `host/` Axum 0.8 + Arrow 60 + DataFusion 56 + Parquet 60 + AWS Cedar 4.15 (strict schema validation) + Tonic 0.14 `rustls` mTLS + OpenTelemetry 0.33 `tracing`/OTLP builds cleanly with `cargo clippy -- -D warnings` and `cargo deny check`.
 - [x] `platform/main.roc` binary `Wire` FFI synced with `host/src/{ffi,wire}.rs` (`OwnedRocModel` + `roc_drop_model`, verified `0` leaked bytes under macOS `leaks`).
 - [x] Five air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>` Bars/Columns/Scatter, `<arrow-kpi>`, `<arrow-sql-editor>` CodeMirror 6 SQL + Saved Queries + Cedar CLS Schema Explorer + DataFusion `EXPLAIN` viewer, and Admin-only `<arrow-policy-editor>` CodeMirror 6 Cedar policy studio + Compliance Matrix + Live Audit Trail + CSV/Parquet dataset upload).

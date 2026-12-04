@@ -68,7 +68,7 @@ const TICKET_PLACEHOLDER: &str = "__FLIGHT_TICKET__";
 const CAN_EXPORT_PLACEHOLDER: &str = "__CAN_EXPORT__";
 const CLS_HIDDEN_PLACEHOLDER: &str = "__CLS_HIDDEN__";
 const LIVE_TAPE_DATASET: &str = "trades-10m.csv";
-const OPENAPI_ETAG: &str = "\"openapi-2.11.0\"";
+const OPENAPI_ETAG: &str = "\"openapi-2.12.0\"";
 const CEDAR_PREVIEW_ROLES: [&str; 3] = ["admin", "emea_desk", "iex_trader"];
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1134,7 +1134,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "openapi": "3.1.0",
         "info": {
             "title": "roc-axum-arrow API",
-            "version": "2.11.0",
+            "version": "2.12.0",
             "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow 60 IPC/Flight, DataFusion 56, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
@@ -1190,7 +1190,7 @@ async fn healthz() -> impl IntoResponse {
 async fn api_version(State(app): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "name": "roc-axum-arrow",
-        "version": "2.11.0",
+        "version": "2.12.0",
         "uptime_secs": app.started_at.elapsed().as_secs(),
         "flight_enabled": app.flight_transport.is_remote(),
         "authn_mode": app.authn.mode_label(),
@@ -3005,7 +3005,7 @@ mod tests {
 
         let spec = build_openapi_spec();
         assert_eq!(spec["openapi"], "3.1.0");
-        assert_eq!(spec["info"]["version"], "2.11.0");
+        assert_eq!(spec["info"]["version"], "2.12.0");
         assert!(spec["paths"]["/api/datasets/upload"]["post"].is_object());
         assert!(spec["paths"]["/api/cedar/policies"]["put"].is_object());
         assert!(spec["paths"]["/docs"].is_object());
