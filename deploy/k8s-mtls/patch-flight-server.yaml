@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flight-server
+spec:
+  template:
+    spec:
+      containers:
+        - name: flight-server
+          env:
+            - name: FLIGHT_TLS_CERT
+              value: "/etc/flight-tls/tls.crt"
+            - name: FLIGHT_TLS_KEY
+              value: "/etc/flight-tls/tls.key"
+            - name: FLIGHT_TLS_CLIENT_CA
+              value: "/etc/flight-tls/ca.crt"
+          volumeMounts:
+            - name: flight-tls
+              mountPath: /etc/flight-tls
+              readOnly: true
+      volumes:
+        - name: flight-tls
+          secret:
+            secretName: flight-server-tls
+            defaultMode: 0400

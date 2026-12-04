@@ -1,0 +1,29 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: data-explorer
+spec:
+  template:
+    spec:
+      containers:
+        - name: data-explorer
+          env:
+            - name: FLIGHT_ADDR
+              value: "https://flight-server:8815"
+            - name: FLIGHT_TLS_CA_CERT
+              value: "/etc/flight-tls/ca.crt"
+            - name: FLIGHT_TLS_CLIENT_CERT
+              value: "/etc/flight-tls/tls.crt"
+            - name: FLIGHT_TLS_CLIENT_KEY
+              value: "/etc/flight-tls/tls.key"
+            - name: FLIGHT_TLS_DOMAIN
+              value: "flight-server"
+          volumeMounts:
+            - name: flight-tls
+              mountPath: /etc/flight-tls
+              readOnly: true
+      volumes:
+        - name: flight-tls
+          secret:
+            secretName: data-explorer-flight-client-tls
+            defaultMode: 0400

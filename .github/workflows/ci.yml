@@ -23,6 +23,14 @@ jobs:
         with:
           command: check
 
+      - name: Validate Kubernetes base & cert-manager mTLS Kustomize manifests
+        run: |
+          kubectl kustomize deploy/k8s >/dev/null
+          MTLS_YAML="$(kubectl kustomize deploy/k8s-mtls)"
+          echo "$MTLS_YAML" | grep -q 'value: https://flight-server:8815'
+          echo "$MTLS_YAML" | grep -q 'name: FLIGHT_TLS_CLIENT_CA'
+          echo "$MTLS_YAML" | grep -q 'kind: Certificate'
+
   test-e2e-and-load:
     name: Test, E2E & Load (${{ matrix.arch }})
     strategy:

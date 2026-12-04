@@ -1,0 +1,78 @@
+# Zero-trust internal mTLS PKI managed by cert-manager for Arrow Flight gRPC.
+# Issues an internal CA, a serverAuth leaf for flight-server, and a clientAuth leaf
+# for data-explorer — all automatically rotated with zero manual cert handling.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: roc-arrow-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: roc-arrow-flight-ca
+spec:
+  isCA: true
+  commonName: roc-arrow-flight-ca
+  secretName: roc-arrow-flight-ca-secret
+  duration: 43800h # 5y
+  renewBefore: 720h # 30d
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: roc-arrow-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: roc-arrow-flight-ca-issuer
+spec:
+  ca:
+    secretName: roc-arrow-flight-ca-secret
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: flight-server-tls
+spec:
+  secretName: flight-server-tls
+  duration: 2160h # 90d
+  renewBefore: 360h # 15d
+  commonName: flight-server
+  dnsNames:
+    - flight-server
+    - flight-server.default.svc
+    - flight-server.default.svc.cluster.local
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: roc-arrow-flight-ca-issuer
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: data-explorer-flight-client-tls
+spec:
+  secretName: data-explorer-flight-client-tls
+  duration: 2160h # 90d
+  renewBefore: 360h # 15d
+  commonName: data-explorer
+  usages:
+    - digital signature
+    - key encipherment
+    - client auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: roc-arrow-flight-ca-issuer
+    kind: Issuer
