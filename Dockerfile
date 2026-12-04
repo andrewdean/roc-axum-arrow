@@ -20,6 +20,29 @@ RUN set -eux; \
     roc --version
 
 WORKDIR /src
+
+# 0. Pre-compile Cargo workspace dependencies in a dedicated layer so source-only edits
+#    reuse the compiled Arrow/DataFusion/Parquet/Cedar/Tonic/OTel cache (~10x faster rebuilds).
+COPY Cargo.toml Cargo.lock ./
+COPY crates/query-core/Cargo.toml crates/query-core/Cargo.toml
+COPY host/Cargo.toml host/Cargo.toml
+COPY flight-server/Cargo.toml flight-server/Cargo.toml
+RUN set -eux; \
+    mkdir -p crates/query-core/src host/src flight-server/src; \
+    printf '' > crates/query-core/src/lib.rs; \
+    printf '' > host/src/lib.rs; \
+    printf 'fn main() {}\n' > flight-server/src/main.rs; \
+    cargo build --release -p roc-axum-host -p roc-arrow-flight-server; \
+    rm -rf crates/query-core/src host/src flight-server/src \
+      target/release/.fingerprint/query-core-* \
+      target/release/.fingerprint/roc-axum-host-* \
+      target/release/.fingerprint/roc-arrow-flight-server-* \
+      target/release/deps/libquery_core* \
+      target/release/deps/libhost* \
+      target/release/deps/flight_server* \
+      target/release/libhost.a \
+      target/release/flight-server
+
 COPY . .
 
 # 1. Build generic Rust host staticlib + Linux glibc CRT/shared-lib inputs into platform/targets/<target>/
