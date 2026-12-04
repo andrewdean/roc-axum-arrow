@@ -438,7 +438,7 @@ impl DataFusionFlightService {
                         continue;
                     }
                     let view =
-                        ViewTable::try_new(cls_stage.into_dataframe().into_unoptimized_plan(), None)?;
+                        ViewTable::new(cls_stage.into_dataframe().into_unoptimized_plan(), None);
                     let _ = ctx.deregister_table(&raw_name);
                     ctx.register_table(alias.as_str(), Arc::new(view))?;
                 }
@@ -979,7 +979,7 @@ impl FlightService for DataFusionFlightService {
             role = %claims.role,
             op = %op_label,
         );
-        span.set_parent(parent_cx);
+        let _ = span.set_parent(parent_cx);
 
         async move {
             if matches!(claims.rpc, Some(FlightRpc::LiveCdc)) {
@@ -1118,7 +1118,7 @@ impl FlightService for DataFusionFlightService {
             format = %format_label,
             size_bytes = size_bytes,
         );
-        span.set_parent(parent_cx);
+        let _ = span.set_parent(parent_cx);
 
         async move {
             let source_for_task = source.clone();
@@ -1301,7 +1301,7 @@ fn convert_csv_to_parquet(input_csv: &Path, output_parquet: &Path) -> Result<()>
     let out_file = File::create(output_parquet)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
-        .set_max_row_group_size(500_000)
+        .set_max_row_group_row_count(Some(500_000))
         .build();
     let mut writer = ArrowWriter::try_new(out_file, schema, Some(props))?;
 

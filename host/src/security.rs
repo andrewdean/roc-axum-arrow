@@ -489,7 +489,7 @@ pub async fn security_headers_middleware(
         http.status_code = tracing::field::Empty,
         latency_ms = tracing::field::Empty,
     );
-    span.set_parent(parent_cx);
+    let _ = span.set_parent(parent_cx);
 
     let skip_rate_limit = matches!(
         path.as_str(),

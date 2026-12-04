@@ -10,30 +10,31 @@ crate-type = ["staticlib"]
 
 [dependencies]
 anyhow = "1"
-arrow-array = "54"
-arrow-csv = "54"
-arrow-flight = "54"
-arrow-ipc = "54"
-arrow-schema = "54"
-arrow-select = "54"
+arrow-array = "60"
+arrow-csv = "60"
+arrow-flight = "60"
+arrow-ipc = "60"
+arrow-schema = "60"
+arrow-select = "60"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
+base64 = "0.23"
 cedar-policy = { version = "4.15", features = ["partial-eval"] }
-datafusion = { version = "46", default-features = false, features = ["parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
 datastar = { version = "0.4.2", features = ["axum"] }
 futures-util = "0.3"
-hmac = "0.12"
-jsonwebtoken = "9"
-parquet = { version = "54", default-features = false, features = ["arrow", "zstd", "snap"] }
+hmac = "0.13"
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap"] }
 query-core = { path = "../crates/query-core", features = ["datafusion", "telemetry"] }
 rayon = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }
-tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
+tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
 tracing = "0.1"

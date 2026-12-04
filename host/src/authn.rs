@@ -295,7 +295,10 @@ impl JwtAuthenticator {
         Self {
             mode: Arc::new(AuthMode::Jwt {
                 cfg: JwtConfig::new(issuer, audience, cookie_name),
-                verifier: JwtVerifier::Hs256(DecodingKey::from_secret(secret.as_bytes())),
+                verifier: JwtVerifier::Hs256(
+                    DecodingKey::from_secret(secret.as_bytes())
+                        .expect("HS256 JWT secret must be valid"),
+                ),
             }),
         }
     }
@@ -306,6 +309,7 @@ impl JwtAuthenticator {
         let cookie_name = env_non_empty("AUTH_COOKIE_NAME");
 
         if let Some(jwks_url) = env_non_empty("AUTH_JWKS_URL") {
+            let _ = rustls::crypto::ring::default_provider().install_default();
             let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -354,6 +358,7 @@ impl JwtAuthenticator {
         audience: Option<String>,
         cookie_name: Option<String>,
     ) -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
@@ -666,6 +671,7 @@ pub struct OidcClient {
 
 impl OidcClient {
     pub fn new(cfg: OidcConfig, signing_secret: HmacSecret) -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1072,7 +1078,7 @@ mod tests {
                 aud: "roc-axum-arrow".into(),
                 exp: future_exp(),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -1116,7 +1122,7 @@ mod tests {
                 aud: "roc-axum-arrow".into(),
                 exp: future_exp(),
             },
-            &EncodingKey::from_secret(b"wrong-key"),
+            &EncodingKey::from_secret(b"wrong-key").unwrap(),
         )
         .unwrap();
         let mut h_bad = HeaderMap::new();
@@ -1140,7 +1146,7 @@ mod tests {
                 aud: "roc-axum-arrow".into(),
                 exp: future_exp(),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         let mut h_norole = HeaderMap::new();
@@ -1217,7 +1223,7 @@ mod tests {
                                 aud: "roc-client".into(),
                                 exp: future_exp(),
                             },
-                            &EncodingKey::from_secret(jwt_secret.as_bytes()),
+                            &EncodingKey::from_secret(jwt_secret.as_bytes()).unwrap(),
                         )
                         .unwrap();
                         Json(serde_json::json!({

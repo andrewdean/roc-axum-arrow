@@ -10,17 +10,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-arrow-array = "54"
-arrow-csv = "54"
-arrow-flight = "54"
-arrow-schema = "54"
-datafusion = { version = "46", default-features = false, features = ["parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
+arrow-array = "60"
+arrow-csv = "60"
+arrow-flight = "60"
+arrow-schema = "60"
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions"] }
 futures = "0.3"
-parquet = { version = "54", default-features = false, features = ["arrow", "zstd", "snap"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap"] }
 query-core = { path = "../crates/query-core", features = ["datafusion", "telemetry"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tonic = { version = "0.12", features = ["tls"] }
+tonic = { version = "0.14", features = ["tls-ring"] }
 tracing = "0.1"

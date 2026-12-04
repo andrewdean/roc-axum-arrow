@@ -357,7 +357,7 @@ impl DataFusionEngine {
                 let _ = ctx.deregister_table(&raw_name);
                 continue;
             }
-            let view = ViewTable::try_new(cls_stage.into_dataframe().into_unoptimized_plan(), None)?;
+            let view = ViewTable::new(cls_stage.into_dataframe().into_unoptimized_plan(), None);
             let _ = ctx.deregister_table(&raw_name);
             ctx.register_table(alias.as_str(), Arc::new(view))?;
         }

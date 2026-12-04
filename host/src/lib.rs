@@ -696,6 +696,7 @@ pub extern "C" fn main() -> i32 {
 }
 
 async fn serve() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let _telemetry = query_core::telemetry::init_telemetry("roc-axum-host");
 
     let deploy_env = if std::env::var("APP_ENV").is_ok_and(|v| v.eq_ignore_ascii_case("production"))
