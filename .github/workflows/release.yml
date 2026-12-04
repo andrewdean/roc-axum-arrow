@@ -136,11 +136,13 @@ jobs:
       - name: Create GitHub Release if not present
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           IMAGE: ${{ steps.manifest.outputs.image }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release create "$TAG" \
+              --repo "$GH_REPO" \
               --title "$TAG" \
               --generate-notes \
               --notes "Multi-arch container image (\`linux/amd64\` + \`linux/arm64\`, SPDX SBOM + SLSA build provenance):
