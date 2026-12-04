@@ -2,7 +2,7 @@
 
 All notable changes to **roc-axum-arrow** are documented in this file.
 
-## [Unreleased] — Admin Governance Studio, Dataset Upload, Docker Cargo Caching & CI mTLS Verification
+## [v2.11.0] — Admin Governance Studio, Dataset Upload, Docker Cargo Caching & CI mTLS Verification
 - **Multi-Stage Rust Dependency Caching (`Dockerfile`)**: Pre-compiles Cargo workspace dependencies (`Cargo.toml`, `Cargo.lock`, stub sources) before copying application sources so source-only edits reuse compiled Arrow, DataFusion, Parquet, Cedar, Tonic, and OTel BuildKit layers.
 - **Cedar-Gated Admin Dataset Upload (`POST /api/datasets/upload`, `host/src/catalog.rs`, `host/src/lib.rs`)**: Allows Admin users (`Action::"ViewAudit"` + `SameOrigin`) to upload `.csv` or `.parquet` files up to 32 MiB via a dedicated route-scoped body limit; validates safe filenames (`DatasetSource::parse`) and parses Parquet metadata / Arrow CSV schemas in memory before atomically writing into `DATA_DIR` and invalidating `DataCatalog` caches for instant SQL Workbench discovery.
 - **Admin Governance Studio (`<arrow-policy-editor>`, `PUT /api/cedar/policies`, `app/main.roc`, `static/arrow-policy-editor.js`)**: Pure-Roc Admin-only header button + native `[popover="auto"]` hosting a Light-DOM CodeMirror 6 Cedar policy editor (zero new vendor bytes, custom Cedar `StreamLanguage`) with live strict schema validation + 12-cell preview matrix, atomic save + instant SSE `/sync-caps` hot-reload fanout (`PUT /api/cedar/policies`), and inline `.csv`/`.parquet` dataset upload.
