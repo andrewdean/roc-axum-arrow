@@ -76,7 +76,11 @@ FLIGHT_ADDR=http://127.0.0.1:8815 ./data-explorer
 ### 3. Docker Compose & Kubernetes (`deploy/k8s/`)
 
 ```bash
-docker compose up --build
+TICKET_SECRET=$(openssl rand -hex 32) docker compose up --build
+
+# Or launch with local Jaeger (OTLP distributed tracing) + Prometheus metrics:
+TICKET_SECRET=$(openssl rand -hex 32) docker compose -f docker-compose.yml -f docker-compose.otel.yml up --build
+# App: http://127.0.0.1:3000 · Jaeger UI: http://127.0.0.1:16686 · Prometheus: http://127.0.0.1:9090
 ```
 Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar`, JSONL audit trail (`AUDIT_LOG_FILE`), `/readyz` health checks, OpenAPI 3.1 (`/openapi.json`), and Prometheus `/metrics/prometheus`.
 
