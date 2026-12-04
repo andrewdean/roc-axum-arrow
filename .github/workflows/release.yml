@@ -100,13 +100,20 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
-            type=raw,value=latest
 
       - name: Create and push multi-arch manifest list
         working-directory: /tmp/digests
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           IMAGE_LOWER="$(printf '%s' "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
-          TAGS_ARGS=$(printf -- '-t %s ' ${{ steps.meta.outputs.tags }})
-          DIGEST_REFS=$(for f in *; do printf '%s@sha256:%s ' "$IMAGE_LOWER" "$f"; done)
-          docker buildx imagetools create $TAGS_ARGS $DIGEST_REFS
-          docker buildx imagetools inspect "$IMAGE_LOWER:${{ github.ref_name }}"
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$META_TAGS"
+          DIGEST_REFS=()
+          for f in *; do
+            [ -f "$f" ] && DIGEST_REFS+=("${IMAGE_LOWER}@sha256:${f}")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "${IMAGE_LOWER}:${{ github.ref_name }}"
