@@ -15,7 +15,7 @@ description = "Build the generic Rust Axum host staticlib (cached via sources/ou
 sources = ["Cargo.toml", "Cargo.lock", "crates/query-core/Cargo.toml", "crates/query-core/src/**/*.rs", "host/Cargo.toml", "host/src/**/*.rs", "policies/**/*.cedar", "policies/**/*.cedarschema"]
 outputs = ["platform/targets/.host-built"]
 run = """
-set -euo pipefail
+set -eu
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "${OS}-${ARCH}" in
@@ -28,6 +28,19 @@ esac
 cargo build --release -p roc-axum-host
 mkdir -p "platform/targets/${ROC_TARGET}"
 cp target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+if [ "${OS}" = "Linux" ]; then
+  for f in Scrt1.o crti.o crtbeginS.o crtendS.o crtn.o libc.so libm.so libgcc_s.so.1; do
+    src="$(cc -print-file-name="$f")"
+    if [ ! -f "$src" ]; then
+      src="$(find /lib /usr/lib -name "$f" -print -quit 2>/dev/null || true)"
+    fi
+    if [ ! -f "$src" ]; then
+      echo "Required Linux glibc linker input not found: $f" >&2
+      exit 1
+    fi
+    cp -L "$src" "platform/targets/${ROC_TARGET}/$f"
+  done
+fi
 printf '%s\n' "${ROC_TARGET}" > platform/targets/.host-built
 """
 
@@ -58,7 +71,7 @@ depends = ["host-check", "roc-check"]
 [tasks.lint]
 description = "Run CI-parity Roc checks and strict Rust Clippy (-D warnings) across the workspace"
 run = """
-set -euo pipefail
+set -eu
 roc check platform/main.roc
 roc check app/main.roc
 cargo clippy --workspace --all-targets -- -D warnings

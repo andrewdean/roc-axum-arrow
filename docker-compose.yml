@@ -18,6 +18,9 @@ services:
     environment:
       FLIGHT_BIND_ADDR: "0.0.0.0:8815"
       DATA_DIR: "/app"
+      RUST_LOG: "${RUST_LOG:-info}"
+      LOG_FORMAT: "${LOG_FORMAT:-compact}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     volumes:
       # Mount local Parquet/CSV data directory read-only if serving external datasets:
       - ./policies:/app/policies:ro
@@ -52,6 +55,9 @@ services:
       OIDC_REDIRECT_URI: "${OIDC_REDIRECT_URI:-}"
       ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-}"
       ACCESS_LOG_JSON: "${ACCESS_LOG_JSON:-0}"
+      RUST_LOG: "${RUST_LOG:-info}"
+      LOG_FORMAT: "${LOG_FORMAT:-compact}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
       RATE_LIMIT_RPS: "${RATE_LIMIT_RPS:-0}"
       EXPORT_RATE_LIMIT_RPM: "${EXPORT_RATE_LIMIT_RPM:-60}"
       QUERY_TIMEOUT_SECS: "${QUERY_TIMEOUT_SECS:-30}"

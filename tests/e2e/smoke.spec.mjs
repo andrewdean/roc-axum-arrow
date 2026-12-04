@@ -545,7 +545,7 @@ async function run() {
   assert.equal(openapiRes.status(), 200);
   assert.equal(openapiRes.headers()['content-encoding'], 'gzip', 'expected gzip compression on /openapi.json');
   const openapiEtag = openapiRes.headers()['etag'];
-  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.8.0'), 'expected ETag on /openapi.json');
+  assert.ok(openapiEtag && openapiEtag.includes('openapi-2.10.0'), 'expected ETag on /openapi.json');
   const openapi304 = await page.request.get(`${BASE_URL}/openapi.json`, {
     headers: { 'If-None-Match': openapiEtag },
   });
@@ -574,7 +574,7 @@ async function run() {
   assert.equal(ver.status(), 200);
   const verJson = await ver.json();
   assert.equal(verJson.name, 'roc-axum-arrow');
-  assert.equal(verJson.version, '2.8.0');
+  assert.equal(verJson.version, '2.10.0');
   const ready = await page.request.get(`${BASE_URL}/readyz`);
   assert.equal(ready.status(), 200);
   const readyJson = await ready.json();

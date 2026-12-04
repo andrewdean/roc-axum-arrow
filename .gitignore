@@ -3,6 +3,8 @@
 /host/target/
 /flight-server/target/
 /platform/targets/*/*.a
+/platform/targets/*/*.o
+/platform/targets/*/*.so*
 /platform/targets/*.a
 /platform/targets/.host-built
 /equity-explorer

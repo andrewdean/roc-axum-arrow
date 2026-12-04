@@ -24,8 +24,8 @@ platform "axum-tea"
     }
     targets: {
         inputs_dir: "targets/",
-        x64glibc: { inputs: ["libhost.a", app] },
-        arm64glibc: { inputs: ["libhost.a", app] },
+        x64glibc: { inputs: ["Scrt1.o", "crti.o", "crtbeginS.o", "libhost.a", app, "libc.so", "libm.so", "libgcc_s.so.1", "crtendS.o", "crtn.o"] },
+        arm64glibc: { inputs: ["Scrt1.o", "crti.o", "crtbeginS.o", "libhost.a", app, "libc.so", "libm.so", "libgcc_s.so.1", "crtendS.o", "crtn.o"] },
         x64mac: { inputs: ["libhost.a", app] },
         arm64mac: { inputs: ["libhost.a", app] },
     }

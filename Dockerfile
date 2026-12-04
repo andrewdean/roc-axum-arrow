@@ -22,7 +22,7 @@ RUN set -eux; \
 WORKDIR /src
 COPY . .
 
-# 1. Build generic Rust host staticlib into platform/targets/<target>/libhost.a
+# 1. Build generic Rust host staticlib + Linux glibc CRT/shared-lib inputs into platform/targets/<target>/
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64) ROC_TARGET="x64glibc" ;; \
@@ -30,7 +30,15 @@ RUN set -eux; \
     esac; \
     cargo build --release -p roc-axum-host; \
     mkdir -p "platform/targets/${ROC_TARGET}"; \
-    cp target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"
+    cp target/release/libhost.a "platform/targets/${ROC_TARGET}/libhost.a"; \
+    for f in Scrt1.o crti.o crtbeginS.o crtendS.o crtn.o libc.so libm.so libgcc_s.so.1; do \
+      src="$(cc -print-file-name="$f")"; \
+      if [ ! -f "$src" ]; then \
+        src="$(find /lib /usr/lib -name "$f" -print -quit 2>/dev/null || true)"; \
+      fi; \
+      test -f "$src"; \
+      cp -L "$src" "platform/targets/${ROC_TARGET}/$f"; \
+    done
 
 # 2. Link native Roc control plane executable against libhost.a
 RUN roc build app/main.roc --output=/src/data-explorer

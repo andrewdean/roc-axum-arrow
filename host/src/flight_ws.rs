@@ -694,7 +694,7 @@ pub(crate) fn traced_flight_client(channel: Channel, request_id: Option<&str>) -
 pub(crate) async fn collect_flight_batches(
     client: &mut FlightClient,
     ticket_bytes: Vec<u8>,
-) -> Result<(Option<Arc<Schema>>, Vec<RecordBatch>), arrow_flight::error::FlightError> {
+) -> anyhow::Result<(Option<Arc<Schema>>, Vec<RecordBatch>)> {
     let mut stream = client.do_get(Ticket::new(ticket_bytes)).await?;
     let mut schema_opt: Option<Arc<Schema>> = None;
     let mut batches: Vec<RecordBatch> = Vec::new();
@@ -830,7 +830,7 @@ async fn bridge_flight_paged(
                 })
                 .await;
         }
-        Err(status) => return Err(status.into()),
+        Err(status) => return Err(status),
     };
 
     let query_ms = elapsed_ms(t0);
@@ -1064,7 +1064,7 @@ async fn bridge_flight_aggregate(
             let agg_schema = crate::datafusion_engine::aggregate_schema();
             return send_aggregate_batch(ws, agg_schema, None, 0, 0.0).await;
         }
-        Err(status) => return Err(status.into()),
+        Err(status) => return Err(status),
     };
 
     let query_ms = elapsed_ms(t0);
@@ -1196,7 +1196,7 @@ async fn bridge_flight_summary(
                 })
                 .await;
         }
-        Err(status) => return Err(status.into()),
+        Err(status) => return Err(status),
     };
 
     let query_ms = elapsed_ms(t0);
