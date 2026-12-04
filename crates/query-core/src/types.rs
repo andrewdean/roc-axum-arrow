@@ -888,6 +888,58 @@ pub fn cap_top_groups(mut entries: Vec<GroupRow>, max_groups: usize) -> Vec<Grou
     entries
 }
 
+/// Arrow Flight `DoAction` type for validated remote `.csv` / `.parquet` dataset uploads.
+pub const ACTION_UPLOAD_DATASET: &str = "upload_dataset";
+
+/// Maximum accepted dataset upload payload size (32 MiB).
+pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Encodes `(DatasetSource, raw_bytes)` into a zero-overhead length-prefixed binary
+/// Arrow Flight `Action.body` (`u32 LE name_len || utf8 name || payload`).
+pub fn encode_upload_action_body(source: &DatasetSource, payload: &[u8]) -> Vec<u8> {
+    let name_bytes = source.as_str().as_bytes();
+    let mut out = Vec::with_capacity(4 + name_bytes.len() + payload.len());
+    out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes and validates a binary `ACTION_UPLOAD_DATASET` body into `(DatasetSource, payload)`.
+pub fn decode_upload_action_body(body: &[u8]) -> Result<(DatasetSource, &[u8]), QueryError> {
+    let Some((len_hdr, rest)) = body.split_at_checked(4) else {
+        return Err(QueryError::InvalidDatasetName(
+            "upload action body truncated before filename length".into(),
+        ));
+    };
+    let name_len = u32::from_le_bytes([len_hdr[0], len_hdr[1], len_hdr[2], len_hdr[3]]) as usize;
+    if name_len == 0 || name_len > 255 {
+        return Err(QueryError::InvalidDatasetName(
+            "upload action filename length out of bounds".into(),
+        ));
+    }
+    let Some((name_bytes, payload)) = rest.split_at_checked(name_len) else {
+        return Err(QueryError::InvalidDatasetName(
+            "upload action body truncated inside filename".into(),
+        ));
+    };
+    let raw_name = std::str::from_utf8(name_bytes)
+        .map_err(|e| QueryError::InvalidDatasetName(format!("non-UTF-8 upload filename: {e}")))?;
+    let source = DatasetSource::parse(raw_name)?;
+    if payload.is_empty() {
+        return Err(QueryError::InvalidDatasetName(
+            "upload payload cannot be empty".into(),
+        ));
+    }
+    if payload.len() > MAX_UPLOAD_BYTES {
+        return Err(QueryError::InvalidDatasetName(format!(
+            "upload payload exceeds {} MiB limit",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok((source, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1029,25 @@ mod tests {
         assert_eq!(capped[0].group, "g25");
         assert_eq!(capped[19].group, "Other");
         assert_eq!(capped[19].count, 1 + 2 + 3 + 4 + 5 + 6);
+    }
+
+    #[test]
+    fn upload_action_body_roundtrips_and_rejects_malformed() {
+        let src = DatasetSource::parse("fx_ticks.csv").unwrap();
+        let raw = b"pair,rate\nEURUSD,1.08\n";
+        let encoded = encode_upload_action_body(&src, raw);
+        let (decoded_src, decoded_bytes) = decode_upload_action_body(&encoded).unwrap();
+        assert_eq!(decoded_src, src);
+        assert_eq!(decoded_bytes, raw);
+
+        // Truncated header / empty payload / path traversal all rejected
+        assert!(decode_upload_action_body(&[1, 2]).is_err());
+        let empty = encode_upload_action_body(&src, &[]);
+        assert!(decode_upload_action_body(&empty).is_err());
+        let mut traversal = Vec::new();
+        traversal.extend_from_slice(&(11u32).to_le_bytes());
+        traversal.extend_from_slice(b"../evil.csv");
+        traversal.extend_from_slice(b"a\n1\n");
+        assert!(decode_upload_action_body(&traversal).is_err());
     }
 }

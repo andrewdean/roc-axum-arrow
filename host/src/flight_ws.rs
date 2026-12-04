@@ -690,6 +690,30 @@ pub(crate) fn traced_flight_client(channel: Channel, request_id: Option<&str>) -
     client
 }
 
+/// Forwards a validated `.csv`/`.parquet` dataset payload to a remote `flight-server`
+/// over the existing TLS/mTLS gRPC channel via Arrow Flight `DoAction("upload_dataset")`.
+pub(crate) async fn upload_dataset_via_flight(
+    channel: Channel,
+    dataset_name: &str,
+    payload: &[u8],
+    request_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let source = query_core::DatasetSource::parse(dataset_name)?;
+    let body = query_core::encode_upload_action_body(&source, payload);
+    let inner = arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+        .max_encoding_message_size(query_core::MAX_UPLOAD_BYTES + 1024 * 1024);
+    let mut client = FlightClient::new_from_inner(inner);
+    query_core::telemetry::inject_grpc_trace_context(client.metadata_mut(), request_id);
+    let mut stream = client
+        .do_action(arrow_flight::Action {
+            r#type: query_core::ACTION_UPLOAD_DATASET.to_owned(),
+            body: body.into(),
+        })
+        .await?;
+    while stream.try_next().await?.is_some() {}
+    Ok(())
+}
+
 /// Drains an Arrow Flight `do_get` stream into `(schema, non_empty_batches)`.
 pub(crate) async fn collect_flight_batches(
     client: &mut FlightClient,

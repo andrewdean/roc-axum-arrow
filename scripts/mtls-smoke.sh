@@ -50,9 +50,13 @@ openssl req -newkey rsa:2048 -nodes \
 openssl x509 -req -in "$TMP_DIR/client.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" \
   -CAcreateserial -out "$TMP_DIR/client.crt" -days 1 -extfile "$TMP_DIR/client.ext" >/dev/null 2>&1
 
-echo "[mtls] starting flight-server with strict mTLS on 127.0.0.1:${FLIGHT_PORT}..."
+mkdir -p "$TMP_DIR/flight_data" "$TMP_DIR/host_data"
+cp equity-000.csv account-000.csv venues-000.csv "$TMP_DIR/flight_data/"
+cp equity-000.csv account-000.csv venues-000.csv "$TMP_DIR/host_data/"
+
+echo "[mtls] starting flight-server with strict mTLS on 127.0.0.1:${FLIGHT_PORT} (isolated DATA_DIR)..."
 FLIGHT_BIND_ADDR="127.0.0.1:${FLIGHT_PORT}" \
-DATA_DIR="." \
+DATA_DIR="$TMP_DIR/flight_data" \
 FLIGHT_TLS_CERT="$TMP_DIR/server.crt" \
 FLIGHT_TLS_KEY="$TMP_DIR/server.key" \
 FLIGHT_TLS_CLIENT_CA="$TMP_DIR/ca.crt" \
@@ -69,7 +73,7 @@ fi
 
 echo "[mtls] starting data-explorer with client cert + CA against https://127.0.0.1:${FLIGHT_PORT}..."
 BIND_ADDR="127.0.0.1:${HTTP_PORT}" \
-DATA_DIR="." \
+DATA_DIR="$TMP_DIR/host_data" \
 FLIGHT_ADDR="https://127.0.0.1:${FLIGHT_PORT}" \
 FLIGHT_TLS_CA_CERT="$TMP_DIR/ca.crt" \
 FLIGHT_TLS_CLIENT_CERT="$TMP_DIR/client.crt" \
@@ -102,4 +106,21 @@ if [[ "$SQL_BODY" != *"Cboe BZX Equities"* ]]; then
   exit 1
 fi
 
-echo "[mtls] Arrow Flight mutual TLS smoke test PASSED (plaintext rejected, /readyz connected, SQL over mTLS OK)."
+echo "[mtls] verifying Admin dataset upload replicates over mTLS Arrow Flight DoAction into isolated flight-server DATA_DIR..."
+UP_BODY="$(curl -fsS -X POST "http://127.0.0.1:${HTTP_PORT}/api/datasets/upload?name=mtls_orders.csv&role=admin" \
+  -H "Origin: http://127.0.0.1:${HTTP_PORT}" \
+  -H "Content-Type: text/csv" \
+  --data-binary $'order_id,desk,notional\n1,EMEA,42000\n2,US,58000\n')"
+if [[ "$UP_BODY" != *'"flight_synced":true'* ]] || [ ! -f "$TMP_DIR/flight_data/mtls_orders.csv" ]; then
+  echo "[mtls] ERROR: distributed Flight upload replication failed: $UP_BODY" >&2
+  exit 1
+fi
+UP_SQL="$(curl -fsS -X POST "http://127.0.0.1:${HTTP_PORT}/api/query?format=json&role=admin" \
+  -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT COUNT(*) AS cnt, SUM(notional) AS total_notional FROM mtls_orders"}')"
+if [[ "$UP_SQL" != *'100000'* ]]; then
+  echo "[mtls] ERROR: failed to query remotely replicated dataset over mTLS: $UP_SQL" >&2
+  exit 1
+fi
+
+echo "[mtls] Arrow Flight mutual TLS smoke test PASSED (plaintext rejected, /readyz connected, SQL + DoAction upload over mTLS OK)."

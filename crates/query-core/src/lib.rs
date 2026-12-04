@@ -18,10 +18,10 @@ pub use sql::{
     register_csv_safe, typed_col,
 };
 pub use types::{
-    AgGridCondition, AgGridFilter, BatchSize, CdcOp, ColumnName, ColumnSelector,
-    DEFAULT_STREAM_CHUNK_SIZE, DatasetFormat, DatasetSource, FlightRpc, FlightTicketClaims,
-    GroupRow, GridQueryPayload, JoinKind, JoinSpec, LogicalOp, MAX_PAGE_ROWS,
-    MAX_STREAM_CHUNK_SIZE, PageRange, Predicate, PredicateOp, QuerySpec, ResolvedSource, RowLimit,
-    SQL_WORKBENCH_DATASET, SortDir, SortSpec, SqlTableScope, TableAccess, TableAlias,
-    cap_top_groups,
+    ACTION_UPLOAD_DATASET, AgGridCondition, AgGridFilter, BatchSize, CdcOp, ColumnName,
+    ColumnSelector, DEFAULT_STREAM_CHUNK_SIZE, DatasetFormat, DatasetSource, FlightRpc,
+    FlightTicketClaims, GroupRow, GridQueryPayload, JoinKind, JoinSpec, LogicalOp, MAX_PAGE_ROWS,
+    MAX_STREAM_CHUNK_SIZE, MAX_UPLOAD_BYTES, PageRange, Predicate, PredicateOp, QuerySpec,
+    ResolvedSource, RowLimit, SQL_WORKBENCH_DATASET, SortDir, SortSpec, SqlTableScope, TableAccess,
+    TableAlias, cap_top_groups, decode_upload_action_body, encode_upload_action_body,
 };

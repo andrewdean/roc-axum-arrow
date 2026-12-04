@@ -1955,15 +1955,19 @@ struct UploadDatasetQuery {
 }
 
 /// Admin-only validated `.csv`/`.parquet` upload straight into `DATA_DIR` (`POST /api/datasets/upload`).
+/// When `FLIGHT_ADDR` is configured, also forwards the validated bytes to `flight-server` over
+/// Arrow Flight `DoAction("upload_dataset")` for zero-shared-volume distributed parity.
 async fn api_datasets_upload(
     State(app): State<AppState>,
     _origin: SameOrigin,
     _admin: AuthorizedAdmin,
+    headers: HeaderMap,
     Query(q): Query<UploadDatasetQuery>,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let catalog = app.catalog.clone();
     let name = q.name;
+    let body_for_flight = body.clone();
     let uploaded = tokio::task::spawn_blocking(move || catalog.save_uploaded_dataset(&name, body))
         .await
         .map_err(|_| ApiError::Internal)?
@@ -1977,15 +1981,54 @@ async fn api_datasets_upload(
                 ApiError::Internal
             }
         })?;
+
+    let req_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let flight_synced = if let Some(ch) = app.flight_transport.channel() {
+        flight_ws::upload_dataset_via_flight(
+            ch,
+            &uploaded.dataset,
+            body_for_flight.as_ref(),
+            req_id.as_deref(),
+        )
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                dataset = %uploaded.dataset,
+                error = %err,
+                "failed to replicate uploaded dataset to Arrow Flight server"
+            );
+            ApiError::Internal
+        })?;
+        true
+    } else {
+        false
+    };
+
     tracing::info!(
         dataset = %uploaded.dataset,
         alias = %uploaded.alias,
         format = %uploaded.format,
         row_count = uploaded.row_count,
         size_bytes = uploaded.size_bytes,
+        flight_synced = flight_synced,
         "admin uploaded dataset into DATA_DIR"
     );
-    Ok((StatusCode::CREATED, Json(uploaded)))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "uploaded": uploaded.uploaded,
+            "dataset": uploaded.dataset,
+            "alias": uploaded.alias,
+            "format": uploaded.format,
+            "size_bytes": uploaded.size_bytes,
+            "row_count": uploaded.row_count,
+            "columns": uploaded.columns,
+            "flight_synced": flight_synced,
+        })),
+    ))
 }
 
 /// Admin-only read-only inspection of the active AWS Cedar policy set (`GET /api/cedar/policies`).

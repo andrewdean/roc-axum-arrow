@@ -29,16 +29,17 @@ use datafusion::{
 };
 use futures::{SinkExt, Stream, TryStreamExt};
 use parquet::{
-    arrow::ArrowWriter,
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::Compression,
     file::properties::WriterProperties,
 };
 use query_core::{
-    CdcOp, ClsApplied, DataFrameStage, DatasetSource, FlightRpc, FlightTicketClaims, JoinKind,
-    PageRange, QueryError, QuerySpec, ReadOnlySql, ResolvedSource, SQL_WORKBENCH_DATASET,
-    ScopedSession, SqlTableScope, TableAccess, VerifiedPlan, compile_ag_grid_filter,
-    compile_predicate_expr, execute_group_aggregate, execute_kpi_aggregate, extract_i64,
-    infer_csv_schema_no_nulls, typed_col,
+    ACTION_UPLOAD_DATASET, CdcOp, ClsApplied, DataFrameStage, DatasetFormat, DatasetSource,
+    FlightRpc, FlightTicketClaims, JoinKind, MAX_UPLOAD_BYTES, PageRange, QueryError, QuerySpec,
+    ReadOnlySql, ResolvedSource, SQL_WORKBENCH_DATASET, ScopedSession, SqlTableScope, TableAccess,
+    VerifiedPlan, compile_ag_grid_filter, compile_predicate_expr, decode_upload_action_body,
+    execute_group_aggregate, execute_kpi_aggregate, extract_i64, infer_csv_schema_no_nulls,
+    typed_col,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -1084,16 +1085,99 @@ impl FlightService for DataFusionFlightService {
 
     async fn do_action(
         &self,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
-        Err(Status::unimplemented("do_action not implemented"))
+        use query_core::telemetry::{OpenTelemetrySpanExt as _, extract_grpc_parent_context};
+        use tracing::Instrument as _;
+
+        let (parent_cx, req_id) = extract_grpc_parent_context(request.metadata());
+        let action = request.into_inner();
+        if action.r#type != ACTION_UPLOAD_DATASET {
+            return Err(Status::unimplemented(format!(
+                "unsupported Flight action '{}'",
+                action.r#type
+            )));
+        }
+
+        let (source, payload_slice) =
+            decode_upload_action_body(action.body.as_ref()).map_err(query_error_to_status)?;
+        let payload = action.body.slice_ref(payload_slice);
+        let data_dir = self.data_dir.clone();
+        let csv_cache = self.csv_cache.clone();
+        let dataset_name = source.as_str().to_owned();
+        let format_label = match source.format() {
+            DatasetFormat::Parquet => "parquet",
+            DatasetFormat::Csv => "csv",
+        };
+        let size_bytes = payload.len();
+
+        let span = tracing::info_span!(
+            "flight_do_action_upload",
+            request_id = req_id.as_deref().unwrap_or(""),
+            dataset = %dataset_name,
+            format = %format_label,
+            size_bytes = size_bytes,
+        );
+        span.set_parent(parent_cx);
+
+        async move {
+            let source_for_task = source.clone();
+            let row_count = tokio::task::spawn_blocking(move || {
+                validate_and_persist_upload(&data_dir, &source_for_task, payload)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("upload task panicked: {e}")))?
+            .map_err(query_error_to_status)?;
+
+            // Evict any cached CSV for this dataset (and its stem companion) so queries see new rows immediately.
+            let target_path = self.data_dir.join(source.as_str());
+            let csv_companion = self.data_dir.join(format!("{}.csv", source.stem()));
+            if let Ok(mut guard) = csv_cache.write() {
+                guard.remove(&target_path);
+                guard.remove(&csv_companion);
+            }
+
+            tracing::info!(
+                dataset = %dataset_name,
+                format = %format_label,
+                row_count = row_count,
+                size_bytes = size_bytes,
+                "persisted uploaded dataset via Arrow Flight DoAction"
+            );
+
+            let resp_json = serde_json::to_vec(&serde_json::json!({
+                "uploaded": true,
+                "dataset": dataset_name,
+                "format": format_label,
+                "row_count": row_count,
+                "size_bytes": size_bytes,
+            }))
+            .map_err(|e| Status::internal(format!("failed to encode upload result: {e}")))?;
+
+            let stream = futures::stream::once(async move {
+                Ok(arrow_flight::Result {
+                    body: resp_json.into(),
+                })
+            });
+            Ok(Response::new(Box::pin(stream) as Self::DoActionStream))
+        }
+        .instrument(span)
+        .await
     }
 
     async fn list_actions(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<Self::ListActionsStream>, Status> {
-        Ok(Response::new(Box::pin(futures::stream::empty())))
+        let actions = vec![Ok(ActionType {
+            r#type: ACTION_UPLOAD_DATASET.to_owned(),
+            description:
+                "Validate and atomically persist a .csv or .parquet dataset into DATA_DIR"
+                    .to_owned(),
+        })];
+        Ok(Response::new(
+            Box::pin(futures::stream::iter(actions)) as Self::ListActionsStream
+        ))
     }
 
     async fn do_exchange(
@@ -1102,6 +1186,86 @@ impl FlightService for DataFusionFlightService {
     ) -> Result<Response<Self::DoExchangeStream>, Status> {
         Err(Status::unimplemented("do_exchange not implemented"))
     }
+}
+
+fn validate_and_persist_upload(
+    data_dir: &Path,
+    source: &DatasetSource,
+    payload: tonic::codegen::Bytes,
+) -> Result<usize, QueryError> {
+    let row_count = match source.format() {
+        DatasetFormat::Parquet => {
+            if payload.len() < 8
+                || &payload[..4] != b"PAR1"
+                || &payload[payload.len() - 4..] != b"PAR1"
+            {
+                return Err(QueryError::InvalidDatasetName(
+                    "corrupt Parquet upload: missing PAR1 magic header/footer".into(),
+                ));
+            }
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(payload.clone()).map_err(|e| {
+                    QueryError::InvalidDatasetName(format!(
+                        "corrupt Parquet upload: failed to read metadata: {e}"
+                    ))
+                })?;
+            builder.metadata().file_metadata().num_rows().max(0) as usize
+        }
+        DatasetFormat::Csv => {
+            std::str::from_utf8(payload.as_ref())
+                .map_err(|e| QueryError::InvalidDatasetName(format!("non-UTF-8 CSV upload: {e}")))?;
+            let mut cursor = std::io::Cursor::new(payload.as_ref());
+            let (raw_schema, _) = arrow_csv::reader::Format::default()
+                .with_header(true)
+                .infer_schema(&mut cursor, Some(1024))
+                .map_err(|e| QueryError::InvalidDatasetName(format!("invalid CSV schema: {e}")))?;
+            if raw_schema.fields().is_empty() {
+                return Err(QueryError::InvalidDatasetName(
+                    "CSV upload has no header columns".into(),
+                ));
+            }
+            let fields: Vec<Field> = raw_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    if matches!(f.data_type(), DataType::Null) {
+                        Field::new(f.name(), DataType::Utf8, true)
+                    } else {
+                        (**f).clone()
+                    }
+                })
+                .collect();
+            let schema = Arc::new(Schema::new(fields));
+            let reader = arrow_csv::ReaderBuilder::new(schema)
+                .with_header(true)
+                .build(std::io::Cursor::new(payload.as_ref()))
+                .map_err(|e| QueryError::InvalidDatasetName(format!("invalid CSV payload: {e}")))?;
+            let mut rows = 0usize;
+            for batch in reader {
+                let b = batch
+                    .map_err(|e| QueryError::InvalidDatasetName(format!("invalid CSV row: {e}")))?;
+                rows += b.num_rows();
+            }
+            rows
+        }
+    };
+
+    let target_path = data_dir.join(source.as_str());
+    let tmp_name = format!(
+        ".flight-upload-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = data_dir.join(tmp_name);
+    std::fs::write(&tmp_path, payload.as_ref())?;
+    if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(QueryError::Io(err));
+    }
+    Ok(row_count)
 }
 
 fn read_csv_batches(path: &Path) -> Result<(Arc<Schema>, Vec<RecordBatch>), QueryError> {
@@ -1325,7 +1489,10 @@ async fn main() -> Result<()> {
             };
 
             builder
-                .add_service(FlightServiceServer::new(svc))
+                .add_service(
+                    FlightServiceServer::new(svc)
+                        .max_decoding_message_size(MAX_UPLOAD_BYTES + 1024 * 1024),
+                )
                 .serve_with_shutdown(cfg.bind_addr, shutdown_signal())
                 .await?;
             tracing::info!("flight-server shut down cleanly");
@@ -1579,6 +1746,80 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(traversal.code(), tonic::Code::InvalidArgument);
+
+        // 7. Distributed Arrow Flight dataset upload (ListActions + DoAction("upload_dataset"))
+        let actions: Vec<ActionType> = svc
+            .list_actions(Request::new(Empty {}))
+            .await
+            .expect("list_actions")
+            .into_inner()
+            .try_collect()
+            .await
+            .expect("collect actions");
+        assert!(actions.iter().any(|a| a.r#type == ACTION_UPLOAD_DATASET));
+
+        let upload_src = DatasetSource::parse("remote_orders.csv").unwrap();
+        let body_v1 = query_core::encode_upload_action_body(
+            &upload_src,
+            b"order_id,symbol,qty\n1,AAPL,100\n2,MSFT,250\n",
+        );
+        let res_v1: Vec<arrow_flight::Result> = svc
+            .do_action(Request::new(Action {
+                r#type: ACTION_UPLOAD_DATASET.into(),
+                body: body_v1.into(),
+            }))
+            .await
+            .expect("upload v1")
+            .into_inner()
+            .try_collect()
+            .await
+            .expect("collect v1");
+        let meta_v1: serde_json::Value = serde_json::from_slice(&res_v1[0].body).unwrap();
+        assert_eq!(meta_v1["row_count"], 2);
+
+        // Query newly uploaded CSV directly via Flight
+        let up_claims = test_claims(
+            "remote_orders.csv",
+            "{}",
+            Some(FlightRpc::Page {
+                offset: 0,
+                limit: 10,
+            }),
+        );
+        let (_, b1) = svc.execute_ticket(&up_claims).await.expect("query v1");
+        assert_eq!(b1.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+        // Overwrite with 3 rows and prove CSV cache is invalidated immediately
+        let body_v2 = query_core::encode_upload_action_body(
+            &upload_src,
+            b"order_id,symbol,qty\n1,AAPL,100\n2,MSFT,250\n3,NVDA,500\n",
+        );
+        let _ = svc
+            .do_action(Request::new(Action {
+                r#type: ACTION_UPLOAD_DATASET.into(),
+                body: body_v2.into(),
+            }))
+            .await
+            .expect("upload v2")
+            .into_inner()
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("collect v2");
+        let (_, b2) = svc.execute_ticket(&up_claims).await.expect("query v2");
+        assert_eq!(b2.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+
+        // Reject corrupt Parquet upload with InvalidArgument
+        let bad_pq_src = DatasetSource::parse("corrupt.parquet").unwrap();
+        let bad_pq_body = query_core::encode_upload_action_body(&bad_pq_src, b"not a parquet");
+        let err = svc
+            .do_action(Request::new(Action {
+                r#type: ACTION_UPLOAD_DATASET.into(),
+                body: bad_pq_body.into(),
+            }))
+            .await
+            .err()
+            .expect("expected corrupt parquet upload to fail");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
