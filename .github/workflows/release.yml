@@ -6,8 +6,10 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-by-digest:
@@ -52,6 +54,8 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
@@ -102,6 +106,7 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}}
 
       - name: Create and push multi-arch manifest list
+        id: manifest
         working-directory: /tmp/digests
         env:
           META_TAGS: ${{ steps.meta.outputs.tags }}
@@ -117,3 +122,30 @@ jobs:
           done
           docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
           docker buildx imagetools inspect "${IMAGE_LOWER}:${{ github.ref_name }}"
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE_LOWER}:${{ github.ref_name }}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "image=${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest SLSA Build Provenance
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: ${{ steps.manifest.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create GitHub Release if not present
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ steps.manifest.outputs.image }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --generate-notes \
+              --notes "Multi-arch container image (\`linux/amd64\` + \`linux/arm64\`, SPDX SBOM + SLSA build provenance):
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${TAG}
+          \`\`\`"
+          fi

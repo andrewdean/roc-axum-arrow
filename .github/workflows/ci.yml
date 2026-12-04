@@ -10,6 +10,19 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  supply-chain-audit:
+    name: Supply-Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+
+      - name: Check RustSec advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   test-e2e-and-load:
     name: Test, E2E & Load (${{ matrix.arch }})
     strategy:
