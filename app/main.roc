@@ -1321,6 +1321,47 @@ view_header_node = |model| {
         ],
     )
 
+    admin_studio_btn =
+        if model.role == Admin {
+            [
+                Html.button(
+                    [
+                        Html.type_button,
+                        Html.id("cedar-editor-btn"),
+                        Html.class("role-btn"),
+                        Html.attr("commandfor", "cedar-admin-popover"),
+                        Html.attr("command", "toggle-popover"),
+                        Html.attr("title", "Open Live AWS Cedar Policy Editor & Admin Dataset Upload"),
+                    ],
+                    [Html.text("Cedar & Datasets")],
+                ),
+            ]
+        } else {
+            []
+        }
+
+    admin_studio_popover =
+        if model.role == Admin {
+            [
+                Html.div(
+                    [Html.id("cedar-admin-popover"), Html.class("ops-popover cedar-editor-popover"), Html.attr("popover", "auto")],
+                    [
+                        Html.div([Html.class("ops-popover-head")], [
+                            Html.strong([], [Html.text("Admin Governance Studio · AWS Cedar & DATA_DIR")]),
+                            Html.span([Html.class("ops-role-chip")], [Html.text("Admin Only")]),
+                        ]),
+                        Html.element(
+                            "arrow-policy-editor",
+                            [Html.id("policy-editor")],
+                            [Html.div([Html.class("policy-cm-mount")].concat(Html.ds_ignore_island), [])],
+                        ),
+                    ],
+                ),
+            ]
+        } else {
+            []
+        }
+
     Html.div(
         [Html.id("app-header"), Html.attr("data-theme", theme_to_str(model.theme))],
         [
@@ -1352,10 +1393,10 @@ view_header_node = |model| {
                         role_btn(sid, "iex_trader", "IEX Trader", model.role == IexTrader),
                         Html.span([Html.class(rls_cls)], [Html.text(rls_text)]),
                     ]
-                }).append(theme_btn).append(api_guide_btn),
+                }).append(theme_btn).append(api_guide_btn).concat(admin_studio_btn),
             ),
             api_guide_popover,
-        ],
+        ].concat(admin_studio_popover),
     )
 }
 
@@ -2366,4 +2407,17 @@ expect {
         and spec3.filter.contains("SELECT venue FROM venues")
         and tb4.contains("Saved (1)")
         and !tb4.contains("Top Venues")
+}
+
+expect {
+    # Admin Governance Studio (Live Cedar Policy Editor & Dataset Upload) renders ONLY for Admin role
+    (m_admin, _) = init("{\"session_id\":\"s_adm\",\"role\":\"admin\"}")
+    (m_emea, _) = init("{\"session_id\":\"s_em\",\"role\":\"emea_desk\"}")
+    hdr_admin = view_header(m_admin)
+    hdr_emea = view_header(m_emea)
+    hdr_admin.contains("id=\"cedar-editor-btn\"")
+        and hdr_admin.contains("id=\"cedar-admin-popover\"")
+        and hdr_admin.contains("arrow-policy-editor")
+        and !hdr_emea.contains("id=\"cedar-editor-btn\"")
+        and !hdr_emea.contains("arrow-policy-editor")
 }

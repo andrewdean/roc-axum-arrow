@@ -12,6 +12,7 @@
   <script type="module" src="/arrow-chart.js"></script>
   <script type="module" src="/arrow-kpi.js"></script>
   <script type="module" src="/arrow-sql-editor.js"></script>
+  <script type="module" src="/arrow-policy-editor.js"></script>
   <style>
     :root {
       color-scheme: light dark;
@@ -1216,6 +1217,103 @@
     .saved-chip-del:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: -2px;
+    }
+
+    .cedar-editor-popover {
+      max-width: 780px;
+      width: calc(100vw - 2rem);
+      max-height: calc(100vh - 2.5rem);
+      overflow-y: auto;
+    }
+
+    arrow-policy-editor {
+      display: block;
+    }
+
+    .policy-island-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .policy-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .policy-status-banner {
+      padding: 0.45rem 0.65rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .policy-status-banner.ok {
+      border-color: light-dark(#1a7f37, #3fb950);
+      background: light-dark(#dafbe1, #132a1d);
+      color: light-dark(#116329, #7ee787);
+    }
+
+    .policy-status-banner.error {
+      border-color: var(--danger);
+      background: light-dark(#ffebe9, #3d181a);
+      color: light-dark(#82071e, #ffa198);
+    }
+
+    .policy-matrix-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .policy-matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .policy-matrix-table th,
+    .policy-matrix-table td {
+      padding: 0.3rem 0.5rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    .policy-matrix-table th {
+      background: var(--bg);
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .dataset-upload-section {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      padding-top: 0.6rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .dataset-upload-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .dataset-file-input {
+      font-size: 0.78rem;
+      color: var(--text);
+      flex: 1 1 220px;
     }
   </style>
 </head>
