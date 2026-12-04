@@ -11,8 +11,8 @@ Read `DESIGN.md` before making structural changes.
 ## Completed Foundations (`v0.1.0` → `v2.10.0`)
 - [x] `host/` Axum 0.8 + Arrow 54 + DataFusion 46 + Parquet 54 + AWS Cedar 4.15 (strict schema validation) + Tonic `rustls` mTLS + OpenTelemetry `tracing`/OTLP builds cleanly with `cargo clippy -- -D warnings`.
 - [x] `platform/main.roc` binary `Wire` FFI synced with `host/src/{ffi,wire}.rs` (`OwnedRocModel` + `roc_drop_model`, verified `0` leaked bytes under macOS `leaks`).
-- [x] Four air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>` Bars/Columns/Scatter, `<arrow-kpi>`, `<arrow-sql-editor>` CodeMirror 6 SQL + Saved Queries + Cedar CLS Schema Explorer + DataFusion `EXPLAIN` viewer).
-- [x] Full unit & integration test suite (`mise run test`: 93 Roc + 12 `query-core` + 44 Rust host + 1 Arrow Flight gRPC = 150 tests).
+- [x] Five air-gapped Light-DOM client islands (`<arrow-grid>`, `<arrow-chart>` Bars/Columns/Scatter, `<arrow-kpi>`, `<arrow-sql-editor>` CodeMirror 6 SQL + Saved Queries + Cedar CLS Schema Explorer + DataFusion `EXPLAIN` viewer, and Admin-only `<arrow-policy-editor>` CodeMirror 6 Cedar policy studio + CSV/Parquet dataset upload).
+- [x] Full unit & integration test suite (`mise run test`: 94 Roc + 12 `query-core` + 46 Rust host + 1 Arrow Flight gRPC = 153 tests) + ephemeral-cert Arrow Flight mTLS smoke test (`mise run mtls-smoke`).
 - [x] Standalone `flight-server/` verified end-to-end across all 4 pushdown modes, live CDC, mTLS, W3C `traceparent` propagation, dynamic `DATA_DIR` SQL discovery, native `--health-check`, and standard `ListFlights`/`GetSchema`/`GetFlightInfo`.
 
 ## Standard Verification Workflow

@@ -12,7 +12,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 - **Shared Query Core Crate (`crates/query-core/`)** — Workspace-shared boundary newtypes (`DatasetSource`, `RowLimit`, `BatchSize`, `PageRange`), `QuerySpec`, `FlightRpc` tagged enum, AST-verified `ReadOnlySql`, `ScopedSession → VerifiedPlan`, `DataFrameStage<Filtered → ClsApplied>` typestate, and unified `QueryError` shared between `host/` and `flight-server/`.
 - **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC `SessionId`, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, compile-time `FlightUpgrade` + `ArrowWsSession` typestates enforcing pre-upgrade `Origin` + HMAC + Cedar checks, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 46 / Parquet 54 / Rayon-parallel `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)**, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
 - **Standalone Arrow Flight gRPC Server (`flight-server/`)** — Out-of-process Apache Arrow Flight + DataFusion 46 + Parquet 54 engine executing `page_meta`, `page`, `aggregate`, `summary`, `live_cdc`, and Cedar-scoped `__sql__` SQL Workbench views remotely over gRPC (~13.9 MB host RSS at 10M-row scale).
-- **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Four synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet/Arrow export, and `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped schema autocomplete + syntax-highlighted DataFusion `EXPLAIN` plan viewer) isolated with `data-ignore` + `data-ignore-morph`.
+- **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Five synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet/Arrow export, `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped schema autocomplete + syntax-highlighted DataFusion `EXPLAIN` plan viewer, and Admin-only `<arrow-policy-editor>` CodeMirror 6 live Cedar policy studio + CSV/Parquet dataset uploader) isolated with `data-ignore` + `data-ignore-morph`.
 
 ---
 
@@ -32,7 +32,7 @@ Policies live in [policies/authz.cedar](policies/authz.cedar) (override via `CED
 
 | Role | Datasets & Row-Level Security (RLS) | Column-Level Security (CLS) | Actions |
 | :--- | :--- | :--- | :--- |
-| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/{policies,matrix,check,validate,reload}`) |
+| **`admin`** | Unrestricted across all tables + live `audit_events` | Unrestricted | `Query`, `Export`, `LiveTape`, `SqlQuery`, `ViewAudit` (`/audit/recent`, `/api/cedar/{policies,matrix,check,validate,reload}`, `PUT /api/cedar/policies`, `POST /api/datasets/upload`) |
 | **`emea_desk`** | Equities (`voting_rights == true`), Accounts (`EUR`/`GBP`), Trades (`NYSE`/`BATS`), Venues | Hides `external_account_number` on `accounts` (grid, export, and SQL Workbench views) | `Query`, `Export`, `SqlQuery` (scoped RLS+CLS views); **`LiveTape` denied (`403`)** |
 | **`iex_trader`** | Equities (all), Accounts (`USD`), Trades (`IEX`), Venues | Hides `fee_bps`, `lit_market` on `trades` & `venues` | `Query`, `LiveTape`; **`Export` on trades & `SqlQuery` denied (`403`)** |
 
@@ -94,8 +94,11 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 150 unit & integration tests (93 Roc + 12 query-core + 44 Rust host + 1 Arrow Flight gRPC)
+# Run all 153 unit & integration tests (94 Roc + 12 query-core + 46 Rust host + 1 Arrow Flight gRPC)
 mise run test
+
+# Verify Arrow Flight mutual TLS (mTLS) end-to-end with ephemeral CA + server + client certs
+mise run mtls-smoke
 
 # Run repeatable benchmark suite (Control Plane RPS, 10M-row Arrow WS, SQL Workbench join, RSS)
 mise run bench
