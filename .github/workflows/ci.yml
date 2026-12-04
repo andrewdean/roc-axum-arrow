@@ -5,6 +5,10 @@ on:
     branches: [main, master]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test-e2e-and-load:
     name: Test, E2E & Load (${{ matrix.arch }})
@@ -18,13 +22,18 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           lfs: false
 
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
         with:
           install: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Lint Roc & Rust (roc check + cargo clippy --workspace -D warnings)
         run: mise run lint
@@ -99,18 +108,24 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           lfs: false
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - name: Build and smoke-test non-root container image (${{ matrix.platform }})
+      - name: Build non-root container image (${{ matrix.platform }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: roc-axum-arrow:ci
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+
+      - name: Smoke-test non-root container image (${{ matrix.platform }})
         run: |
-          docker buildx build \
-            --platform "${{ matrix.platform }}" \
-            --load \
-            --tag roc-axum-arrow:ci .
           CID=$(docker run -d -p 127.0.0.1:3099:3000 -e TICKET_SECRET=ci-test-secret roc-axum-arrow:ci)
           trap "docker rm -f $CID >/dev/null 2>&1 || true" EXIT
           for i in $(seq 1 30); do
