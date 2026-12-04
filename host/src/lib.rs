@@ -1135,7 +1135,7 @@ fn build_openapi_spec() -> serde_json::Value {
         "info": {
             "title": "roc-axum-arrow API",
             "version": "2.11.0",
-            "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow IPC/Flight, DataFusion 46, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
+            "description": "Schema-agnostic financial data explorer combining Roc 0.1.0 TEA, Axum 0.8, Apache Arrow 60 IPC/Flight, DataFusion 56, and AWS Cedar 4.15 (RBAC + RLS + CLS)."
         },
         "paths": {
             "/docs": { "get": { "summary": "Air-gapped interactive OpenAPI 3.1 reference and live SQL console", "responses": { "200": { "description": "Interactive HTML documentation" } } } },

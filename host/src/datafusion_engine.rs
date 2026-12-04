@@ -1,4 +1,4 @@
-//! Apache DataFusion 46 query engine for out-of-core Parquet scans, multi-table
+//! Apache DataFusion 56 query engine for out-of-core Parquet scans, multi-table
 //! joins, SQL-grade filter/sort/limit execution, group-by aggregation, and KPI /
 //! VWAP / Notional summaries (`mode=summary`, `mode=aggregate`, `mode=paged`).
 //!

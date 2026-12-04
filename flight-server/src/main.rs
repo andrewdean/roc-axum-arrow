@@ -1,4 +1,4 @@
-//! Standalone Apache Arrow Flight gRPC server backed by Apache DataFusion 46 + Parquet 54.
+//! Standalone Apache Arrow Flight gRPC server backed by Apache DataFusion 56 + Parquet 60.
 //!
 //! Speaks the exact `FlightTicketClaims` JSON contract forwarded by `roc-axum-arrow` when
 //! `FLIGHT_ADDR=http://127.0.0.1:8815` is configured:

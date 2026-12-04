@@ -1,6 +1,6 @@
 # roc-axum-arrow (`v2.11.0`)
 
-A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 54 + Apache DataFusion 46 + Parquet 54 + Arrow Flight gRPC + Rayon + OpenTelemetry)**, **AWS Cedar 4.15 (RBAC + RLS + CLS + Strict Schema Validation)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
+A schema-agnostic, zero-WASM, air-gapped financial data explorer combining **Roc 0.1.0**, **Rust (Axum 0.8 + Apache Arrow 60 + Apache DataFusion 56 + Parquet 60 + Arrow Flight gRPC + Rayon + OpenTelemetry)**, **AWS Cedar 4.15 (RBAC + RLS + CLS + Strict Schema Validation)**, and **Datastar 1.0.4 + Apache Arrow JS 18 + AG Grid 33 + React 19 + CodeMirror 6**.
 
 See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire binary codecs, sequence diagrams, and benchmark profile, [CHANGELOG.md](CHANGELOG.md) for release history (`v0.1.0` → `v2.11.0`), [examples/query_client.mjs](examples/query_client.mjs) / [examples/query_client.py](examples/query_client.py) for zero-copy Arrow IPC & REST SQL clients, or visit `GET /docs` for the air-gapped interactive OpenAPI 3.1 explorer.
 
@@ -10,9 +10,9 @@ See [DESIGN.md](DESIGN.md) for the full architectural specification, FFI/Wire bi
 
 - **Pure-Roc Control Plane (`app/`, `platform/`)** — Compiles to native machine code linked statically with `libhost.a`. All domain ADTs (`Auth`, `Equity`, `Account`, `Trade`, `VenueAnalytics`, `SqlWorkbench`), TEA `init`/`update`/`subscriptions`, declarative `Query` IR (`Eq`/`Contains`/`InList`/`JoinSpec`), URL navigation codec, and XSS-safe HTML views live purely in Roc. Zero Arrow bytes ever cross into Roc.
 - **Shared Query Core Crate (`crates/query-core/`)** — Workspace-shared boundary newtypes (`DatasetSource`, `RowLimit`, `BatchSize`, `PageRange`), `QuerySpec`, `FlightRpc` tagged enum, AST-verified `ReadOnlySql`, `ScopedSession → VerifiedPlan`, `DataFrameStage<Filtered → ClsApplied>` typestate, and unified `QueryError` shared between `host/` and `flight-server/`.
-- **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC `SessionId`, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, compile-time `FlightUpgrade` + `ArrowWsSession` typestates enforcing pre-upgrade `Origin` + HMAC + Cedar checks, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 46 / Parquet 54 / Rayon-parallel `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)**, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
-- **Standalone Arrow Flight gRPC Server (`flight-server/`)** — Out-of-process Apache Arrow Flight + DataFusion 46 + Parquet 54 engine executing `page_meta`, `page`, `aggregate`, `summary`, `live_cdc`, and Cedar-scoped `__sql__` SQL Workbench views remotely over gRPC (~13.9 MB host RSS at 10M-row scale).
-- **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Five synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet/Arrow export, `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped schema autocomplete + syntax-highlighted DataFusion `EXPLAIN` plan viewer, and Admin-only `<arrow-policy-editor>` CodeMirror 6 live Cedar policy studio + CSV/Parquet dataset uploader) isolated with `data-ignore` + `data-ignore-morph`.
+- **Compile-Once Generic Rust Host (`host/`)** — Axum 0.8 HTTP/SSE server, per-tab HMAC `SessionId`, opaque `Box(Model)` session lifecycle with `roc_drop_model` cleanup and graceful `SIGTERM`/`SIGINT` draining, type-tagged binary `Wire` FFI, compile-time `FlightUpgrade` + `ArrowWsSession` typestates enforcing pre-upgrade `Origin` + HMAC + Cedar checks, optional HS256/JWKS JWT/OIDC AuthN, authoritative **AWS Cedar 4.15** partial-eval PDP (RBAC + RLS + CLS + live `.cedar` hot-reload + JSONL audit trail), embedded DataFusion 56 / Parquet 60 / Rayon-parallel `DataCatalog` / `LiveFeed` CDC, full 4-mode **Arrow Flight gRPC pushdown proxy (`FLIGHT_ADDR`)** + remote `DoAction("upload_dataset")` replication, CSV/Parquet `/export`, and Prometheus `/metrics/prometheus`.
+- **Standalone Arrow Flight gRPC Server (`flight-server/`)** — Out-of-process Apache Arrow Flight + DataFusion 56 + Parquet 60 engine executing `page_meta`, `page`, `aggregate`, `summary`, `live_cdc`, `DoAction("upload_dataset")`, and Cedar-scoped `__sql__` SQL Workbench views remotely over gRPC (~13.9 MB host RSS at 10M-row scale).
+- **Air-Gapped Light-DOM Client Islands (`static/`)** — Zero CDN, zero bundler, zero WASM. Five synchronized custom elements (`<arrow-grid>` AG Grid 33 infinite + live CDC, `<arrow-chart>` React 19 + live CDC, `<arrow-kpi>` DataFusion VWAP/Notional + CSV/Parquet/Arrow export, `<arrow-sql-editor>` CodeMirror 6 SQL editor with Cedar CLS-scoped schema autocomplete + syntax-highlighted DataFusion `EXPLAIN` plan viewer, and Admin-only `<arrow-policy-editor>` CodeMirror 6 Governance Studio with Cedar Policy Editor, Compliance Matrix, Live Audit Trail + SIEM JSONL export, and CSV/Parquet dataset upload) isolated with `data-ignore` + `data-ignore-morph`.
 
 ---
 
@@ -87,6 +87,9 @@ Starts `flight-server` + `data-explorer` with live-mounted `policies/authz.cedar
 For Kubernetes (non-root, read-only rootfs, zero-trust `NetworkPolicy`, `PodDisruptionBudget`, `/healthz` + `/readyz` probes, live-reloading Cedar `ConfigMap`, Prometheus annotations):
 ```bash
 kubectl apply -k deploy/k8s/
+
+# Or deploy with automatic cert-manager Arrow Flight mutual TLS (mTLS):
+kubectl apply -k deploy/k8s-mtls/
 ```
 
 ---
@@ -94,7 +97,7 @@ kubectl apply -k deploy/k8s/
 ## Testing & Benchmarking
 
 ```bash
-# Run all 153 unit & integration tests (94 Roc + 12 query-core + 46 Rust host + 1 Arrow Flight gRPC)
+# Run all 154 unit & integration tests (94 Roc + 13 query-core + 46 Rust host + 1 Arrow Flight gRPC)
 mise run test
 
 # Verify Arrow Flight mutual TLS (mTLS) end-to-end with ephemeral CA + server + client certs
