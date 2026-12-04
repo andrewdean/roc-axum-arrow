@@ -130,6 +130,31 @@ pub struct DiscoveredDataset {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UploadedDataset {
+    pub uploaded: bool,
+    pub dataset: String,
+    pub alias: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    #[error("upload payload is empty")]
+    EmptyPayload,
+    #[error("invalid dataset filename: {0}")]
+    InvalidName(String),
+    #[error("invalid CSV payload: {0}")]
+    CorruptCsv(String),
+    #[error("invalid Parquet payload: {0}")]
+    CorruptParquet(String),
+    #[error("I/O error writing dataset: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[derive(Clone)]
 pub struct DataCatalog {
     data_dir: PathBuf,
@@ -761,6 +786,128 @@ impl DataCatalog {
 
     pub fn cached_dataset_count(&self) -> usize {
         self.cache.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Evicts any cached table & paged query results for `dataset_name` (and its stem companion).
+    pub fn invalidate(&self, dataset_name: &str) {
+        let stem = dataset_name
+            .strip_suffix(".parquet")
+            .or_else(|| dataset_name.strip_suffix(".csv"))
+            .unwrap_or(dataset_name);
+        let csv_name = format!("{stem}.csv");
+        let pq_name = format!("{stem}.parquet");
+        if let Ok(mut guard) = self.cache.write() {
+            guard.remove(dataset_name);
+            guard.remove(&csv_name);
+            guard.remove(&pq_name);
+        }
+        if let Ok(mut guard) = self.query_cache.write() {
+            guard.retain(|(ds, _), _| ds != dataset_name && ds != &csv_name && ds != &pq_name);
+        }
+    }
+
+    /// Validates a `.csv` or `.parquet` upload payload in memory, atomically persists it into
+    /// `data_dir`, and invalidates any stale catalog cache entries so it is immediately queryable.
+    pub fn save_uploaded_dataset(
+        &self,
+        raw_name: &str,
+        bytes: axum::body::Bytes,
+    ) -> std::result::Result<UploadedDataset, UploadError> {
+        if bytes.is_empty() {
+            return Err(UploadError::EmptyPayload);
+        }
+        let source = DatasetSource::parse(raw_name)
+            .map_err(|e| UploadError::InvalidName(e.to_string()))?;
+
+        let (schema, row_count) = match source.format() {
+            query_core::DatasetFormat::Parquet => {
+                if bytes.len() < 8
+                    || &bytes[..4] != b"PAR1"
+                    || &bytes[bytes.len() - 4..] != b"PAR1"
+                {
+                    return Err(UploadError::CorruptParquet(
+                        "missing PAR1 magic header/footer".into(),
+                    ));
+                }
+                let builder =
+                    ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).map_err(|e| {
+                        UploadError::CorruptParquet(format!("failed to read Parquet metadata: {e}"))
+                    })?;
+                let schema = builder.schema().clone();
+                let rows = builder.metadata().file_metadata().num_rows().max(0) as usize;
+                (schema, rows)
+            }
+            query_core::DatasetFormat::Csv => {
+                std::str::from_utf8(&bytes)
+                    .map_err(|e| UploadError::CorruptCsv(format!("non-UTF-8 CSV: {e}")))?;
+                let mut cursor = std::io::Cursor::new(bytes.as_ref());
+                let (raw_schema, _) = arrow_csv::reader::Format::default()
+                    .with_header(true)
+                    .infer_schema(&mut cursor, Some(1024))
+                    .map_err(|e| UploadError::CorruptCsv(e.to_string()))?;
+                if raw_schema.fields().is_empty() {
+                    return Err(UploadError::CorruptCsv("CSV has no header columns".into()));
+                }
+                let fields: Vec<arrow_schema::Field> = raw_schema
+                    .fields()
+                    .iter()
+                    .map(|f| {
+                        if matches!(f.data_type(), DataType::Null) {
+                            arrow_schema::Field::new(f.name(), DataType::Utf8, true)
+                        } else {
+                            (**f).clone()
+                        }
+                    })
+                    .collect();
+                let schema = Arc::new(Schema::new(fields));
+                let reader = arrow_csv::ReaderBuilder::new(schema.clone())
+                    .with_header(true)
+                    .build(std::io::Cursor::new(bytes.as_ref()))
+                    .map_err(|e| UploadError::CorruptCsv(e.to_string()))?;
+                let mut rows = 0usize;
+                for batch in reader {
+                    let b = batch.map_err(|e| UploadError::CorruptCsv(e.to_string()))?;
+                    rows += b.num_rows();
+                }
+                (schema, rows)
+            }
+        };
+
+        let file_name = source.as_str().to_owned();
+        let target_path = self.data_dir.join(&file_name);
+        let tmp_name = format!(
+            ".upload-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = self.data_dir.join(tmp_name);
+        std::fs::write(&tmp_path, bytes.as_ref())?;
+        if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(UploadError::Io(err));
+        }
+
+        self.invalidate(&file_name);
+
+        let stem = source.stem();
+        let alias = canonical_alias(&file_name, stem);
+        let format = match source.format() {
+            query_core::DatasetFormat::Parquet => "parquet",
+            query_core::DatasetFormat::Csv => "csv",
+        };
+        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+        Ok(UploadedDataset {
+            uploaded: true,
+            dataset: file_name,
+            alias,
+            format: format.to_owned(),
+            size_bytes: bytes.len() as u64,
+            row_count,
+            columns,
+        })
     }
 
     pub fn query_cache_stats(&self) -> (usize, u64, u64) {
@@ -2830,5 +2977,68 @@ mod tests {
             1,
             "trades-10m.parquet and trades-10m.csv should deduplicate"
         );
+    }
+
+    #[test]
+    fn save_uploaded_dataset_validates_csv_parquet_invalidates_cache_and_rejects_bad_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "roc_upload_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = DataCatalog::new(&dir);
+
+        // 1. Valid CSV upload
+        let csv1 = axum::body::Bytes::from_static(b"id,symbol,price\n1,AAPL,195.5\n2,MSFT,420.0\n");
+        let up1 = catalog.save_uploaded_dataset("custom_quotes.csv", csv1).unwrap();
+        assert!(up1.uploaded);
+        assert_eq!(up1.alias, "custom_quotes");
+        assert_eq!(up1.format, "csv");
+        assert_eq!(up1.row_count, 2);
+        assert_eq!(up1.columns, vec!["id", "symbol", "price"]);
+
+        // Prime cache then overwrite with 3 rows and verify cache invalidates immediately.
+        let (_, b1) = catalog.cached_schema_and_batches("custom_quotes.csv").unwrap();
+        assert_eq!(b1.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        let csv2 = axum::body::Bytes::from_static(
+            b"id,symbol,price\n1,AAPL,195.5\n2,MSFT,420.0\n3,NVDA,130.0\n",
+        );
+        let up2 = catalog.save_uploaded_dataset("custom_quotes.csv", csv2).unwrap();
+        assert_eq!(up2.row_count, 3);
+        let (schema2, b2) = catalog.cached_schema_and_batches("custom_quotes.csv").unwrap();
+        assert_eq!(b2.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+
+        // 2. Valid Parquet upload roundtrip
+        let pq_bytes = DataCatalog::export_batches_to_parquet(schema2, &b2).unwrap();
+        let up_pq = catalog
+            .save_uploaded_dataset("quotes_snap.parquet", axum::body::Bytes::from(pq_bytes))
+            .unwrap();
+        assert_eq!(up_pq.format, "parquet");
+        assert_eq!(up_pq.row_count, 3);
+        assert_eq!(up_pq.alias, "quotes_snap");
+
+        // 3. Rejections: empty, path traversal, bad extension, corrupt parquet
+        assert!(matches!(
+            catalog.save_uploaded_dataset("empty.csv", axum::body::Bytes::new()),
+            Err(UploadError::EmptyPayload)
+        ));
+        assert!(matches!(
+            catalog.save_uploaded_dataset("../escape.csv", axum::body::Bytes::from_static(b"a\n1\n")),
+            Err(UploadError::InvalidName(_))
+        ));
+        assert!(matches!(
+            catalog.save_uploaded_dataset("bad.sh", axum::body::Bytes::from_static(b"echo hi")),
+            Err(UploadError::InvalidName(_))
+        ));
+        assert!(matches!(
+            catalog.save_uploaded_dataset("bad.parquet", axum::body::Bytes::from_static(b"not parquet")),
+            Err(UploadError::CorruptParquet(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

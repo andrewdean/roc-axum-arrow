@@ -19,8 +19,8 @@ use crate::{
         AuthError, AuthenticatedPrincipal, CookieSecurity, JwtAuthenticator, OidcClient,
         clear_auth_cookie_header,
     },
-    authz::{AuditMode, AuthzAction, AuthzDecision, CedarAuthorizer},
-    catalog::DataCatalog,
+    authz::{AuditMode, AuthzAction, AuthzDecision, CedarAuthorizer, PolicyApplyError},
+    catalog::{DataCatalog, UploadError},
     datafusion_engine::DataFusionEngine,
     ffi::{HostCmd, HostEvent, HostSub, OwnedRocModel},
     live_feed::LiveFeed,
@@ -92,6 +92,8 @@ enum ApiError {
     BadRequestJson(serde_json::Value),
     #[error("query timed out")]
     RequestTimeout,
+    #[error("{0}")]
+    Conflict(String),
     #[error("rate limit exceeded")]
     TooManyRequests(Duration),
     #[error("upstream Arrow Flight or IdP error")]
@@ -124,6 +126,11 @@ impl IntoResponse for ApiError {
                 .into_response(),
             Self::BadRequestJson(body) => (StatusCode::BAD_REQUEST, Json(body)).into_response(),
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT.into_response(),
+            Self::Conflict(msg) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
             Self::TooManyRequests(retry_after) => too_many_requests_response(retry_after),
             Self::BadGateway => StatusCode::BAD_GATEWAY.into_response(),
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -818,6 +825,10 @@ async fn serve() -> anyhow::Result<()> {
     });
 
     let shutdown_state = state.clone();
+    let upload_router = Router::new()
+        .route("/api/datasets/upload", post(api_datasets_upload))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
@@ -836,7 +847,10 @@ async fn serve() -> anyhow::Result<()> {
         .route("/api/datasets", get(api_datasets))
         .route("/api/schema", get(api_schema))
         .route("/api/query", post(api_query))
-        .route("/api/cedar/policies", get(api_cedar_policies))
+        .route(
+            "/api/cedar/policies",
+            get(api_cedar_policies).put(api_cedar_apply_policies),
+        )
         .route("/api/cedar/matrix", get(api_cedar_matrix))
         .route("/api/cedar/check", post(api_cedar_check))
         .route("/api/cedar/validate", post(api_cedar_validate))
@@ -847,6 +861,7 @@ async fn serve() -> anyhow::Result<()> {
         .route("/ws/flight", get(flight_ws::ws_flight_handler))
         .fallback_service(ServeDir::new("static"))
         .layer(DefaultBodyLimit::max(512 * 1024))
+        .merge(upload_router)
         .layer(CompressionLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             security,
@@ -1129,9 +1144,10 @@ fn build_openapi_spec() -> serde_json::Value {
             "/metrics": { "get": { "summary": "JSON runtime/Cedar/cache/latency metrics (or Prometheus text when Accept: text/plain)", "responses": { "200": { "description": "Metrics snapshot" } } } },
             "/metrics/prometheus": { "get": { "summary": "Prometheus 0.0.4 exposition metrics (including query latency histogram)", "responses": { "200": { "description": "Prometheus metrics text" } } } },
             "/api/datasets": { "get": { "summary": "Cedar-authorized dynamic DATA_DIR dataset catalog discovery (Parquet/CSV format, byte size, SQL alias, RLS/CLS metadata)", "responses": { "200": { "description": "Authorized dataset list" }, "401": { "description": "Unauthenticated" } } } },
+            "/api/datasets/upload": { "post": { "summary": "Admin-only validated .csv/.parquet dataset upload into DATA_DIR (Action::ViewAudit, atomic write, zero restart)", "parameters": [{ "name": "name", "in": "query", "required": true, "schema": { "type": "string" } }], "responses": { "201": { "description": "Dataset uploaded and indexed" }, "400": { "description": "Invalid filename or corrupt CSV/Parquet payload" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/schema": { "get": { "summary": "Cedar-scoped SQL table & column schema introspection (Action::SqlQuery)", "responses": { "200": { "description": "Authorized tables & columns" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/query": { "post": { "summary": "Stateless authenticated Read-Only DataFusion/Flight SQL API (JSON, NDJSON, CSV, Parquet, or zero-copy Arrow IPC stream) with per-table Cedar RLS + CLS views", "parameters": [{ "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "ndjson", "csv", "parquet", "arrow"], "default": "json" } }, { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 1000, "maximum": 50000 } }, { "name": "explain", "in": "query", "schema": { "type": "boolean", "default": false } }], "responses": { "200": { "description": "Query result rows or Arrow IPC stream" }, "400": { "description": "Invalid/write SQL" }, "401": { "description": "Unauthenticated" }, "403": { "description": "Denied by Cedar" }, "408": { "description": "Query timeout" }, "429": { "description": "Rate limit exceeded" } } } },
-            "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } } },
+            "/api/cedar/policies": { "get": { "summary": "Admin-only inspection of the active AWS Cedar policy set source (Action::ViewAudit)", "responses": { "200": { "description": "Active policy metadata and source text" }, "403": { "description": "Denied by Cedar" } } }, "put": { "summary": "Admin-only strict-schema validate, atomic save, and live SSE hot-reload of CEDAR_POLICY_FILE (Action::ViewAudit)", "responses": { "200": { "description": "Policy applied and hot-reloaded across active sessions" }, "400": { "description": "Cedar syntax or strict schema validation error" }, "403": { "description": "Denied by Cedar" }, "409": { "description": "Active policy source is embedded/read-only" } } } },
             "/api/cedar/matrix": { "get": { "summary": "Admin-only live RBAC x RLS x CLS compliance matrix across all discovered DATA_DIR datasets (Action::ViewAudit)", "responses": { "200": { "description": "Full role x dataset governance matrix" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/check": { "post": { "summary": "Admin-only AWS Cedar policy dry-run simulator (Action::ViewAudit)", "responses": { "200": { "description": "Decision, RLS predicates, CLS denied columns, and capabilities" }, "403": { "description": "Denied by Cedar" } } } },
             "/api/cedar/validate": { "post": { "summary": "Admin-only AWS Cedar policy syntax validator & role permissions preview matrix (Action::ViewAudit)", "responses": { "200": { "description": "Candidate policy valid + preview matrix" }, "400": { "description": "Syntax error in candidate Cedar policy" }, "403": { "description": "Denied by Cedar" } } } },
@@ -1933,6 +1949,45 @@ async fn api_cedar_matrix(
     }))
 }
 
+#[derive(serde::Deserialize)]
+struct UploadDatasetQuery {
+    name: String,
+}
+
+/// Admin-only validated `.csv`/`.parquet` upload straight into `DATA_DIR` (`POST /api/datasets/upload`).
+async fn api_datasets_upload(
+    State(app): State<AppState>,
+    _origin: SameOrigin,
+    _admin: AuthorizedAdmin,
+    Query(q): Query<UploadDatasetQuery>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let catalog = app.catalog.clone();
+    let name = q.name;
+    let uploaded = tokio::task::spawn_blocking(move || catalog.save_uploaded_dataset(&name, body))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|err| match err {
+            UploadError::EmptyPayload
+            | UploadError::InvalidName(_)
+            | UploadError::CorruptCsv(_)
+            | UploadError::CorruptParquet(_) => ApiError::BadRequest(err.to_string()),
+            UploadError::Io(e) => {
+                tracing::error!(error = %e, "failed to persist uploaded dataset");
+                ApiError::Internal
+            }
+        })?;
+    tracing::info!(
+        dataset = %uploaded.dataset,
+        alias = %uploaded.alias,
+        format = %uploaded.format,
+        row_count = uploaded.row_count,
+        size_bytes = uploaded.size_bytes,
+        "admin uploaded dataset into DATA_DIR"
+    );
+    Ok((StatusCode::CREATED, Json(uploaded)))
+}
+
 /// Admin-only read-only inspection of the active AWS Cedar policy set (`GET /api/cedar/policies`).
 async fn api_cedar_policies(
     State(app): State<AppState>,
@@ -1940,10 +1995,48 @@ async fn api_cedar_policies(
 ) -> impl IntoResponse {
     Json(serde_json::json!({
         "source": app.authz.source_label(),
+        "writable": app.authz.is_file_backed(),
         "policy_count": app.authz.policy_count(),
         "reload_count": app.authz.reload_count(),
         "policy_text": app.authz.policy_source_text(),
     }))
+}
+
+/// Admin-only strict-schema validate, atomic save, and live SSE hot-reload (`PUT /api/cedar/policies`).
+async fn api_cedar_apply_policies(
+    State(app): State<AppState>,
+    _origin: SameOrigin,
+    _admin: AuthorizedAdmin,
+    Json(body): Json<CedarValidateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if body.policy.len() > 256 * 1024 {
+        return Err(ApiError::BadRequest(
+            "policy payload exceeds 256 KiB limit".into(),
+        ));
+    }
+    let (policy_count, reload_count) = app.authz.apply_policy_str(&body.policy).map_err(|err| {
+        match err {
+            PolicyApplyError::InvalidPolicy(msg) => ApiError::BadRequestJson(serde_json::json!({
+                "applied": false,
+                "valid": false,
+                "error": msg,
+            })),
+            PolicyApplyError::ReadOnlySource => ApiError::Conflict(err.to_string()),
+            PolicyApplyError::Io(e) => {
+                tracing::error!(error = %e, "failed to write CEDAR_POLICY_FILE");
+                ApiError::Internal
+            }
+        }
+    })?;
+    let notified_sessions = broadcast_sync_caps(&app).await;
+    Ok(Json(serde_json::json!({
+        "applied": true,
+        "valid": true,
+        "source": app.authz.source_label(),
+        "policy_count": policy_count,
+        "reload_count": reload_count,
+        "notified_sessions": notified_sessions,
+    })))
 }
 
 /// Admin-only immediate AWS Cedar policy hot-reload trigger (`POST /api/cedar/reload`).

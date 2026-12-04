@@ -220,6 +220,16 @@ pub enum AuditMode {
     Skip,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyApplyError {
+    #[error("{0}")]
+    InvalidPolicy(String),
+    #[error("active policy source is read-only (set CEDAR_POLICY_FILE to enable live saves)")]
+    ReadOnlySource,
+    #[error("failed to write policy file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzDecision {
     AllowUnrestricted,
@@ -433,6 +443,74 @@ impl CedarAuthorizer {
             .read()
             .map(|g| g.last_src.clone())
             .unwrap_or_default()
+    }
+
+    pub fn is_file_backed(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| matches!(g.source, PolicySource::File { .. }))
+            .unwrap_or(false)
+    }
+
+    /// Strictly validates `src` against the Cedar schema, atomically persists it to the backing
+    /// `CEDAR_POLICY_FILE`, and hot-swaps the active policy set in memory.
+    /// Returns an error without touching disk or active policies if validation fails or if the
+    /// authorizer is running on embedded read-only policies.
+    pub fn apply_policy_str(&self, src: &str) -> Result<(usize, u64), PolicyApplyError> {
+        let next_set = parse_and_validate_policies(src, "policy-editor")
+            .map_err(|e| PolicyApplyError::InvalidPolicy(format!("{e:#}")))?;
+        let count = next_set.policies().count();
+
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| PolicyApplyError::Io(std::io::Error::other("policy lock poisoned")))?;
+
+        let (path, label) = match &g.source {
+            PolicySource::File { path, label, .. } => (path.clone(), label.clone()),
+            PolicySource::Embedded | PolicySource::Inline => {
+                return Err(PolicyApplyError::ReadOnlySource);
+            }
+        };
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_path = parent.join(format!(
+            ".cedar-apply-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&tmp_path, src)?;
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PolicyApplyError::Io(err));
+        }
+
+        let next_stat = file_stat_sig(&path);
+        g.policy_set = Arc::new(next_set);
+        g.policy_count = count;
+        g.last_src = src.to_owned();
+        let next_reload = if let PolicySource::File {
+            last_stat,
+            reload_count,
+            ..
+        } = &mut g.source
+        {
+            *last_stat = next_stat;
+            *reload_count += 1;
+            *reload_count
+        } else {
+            0
+        };
+        tracing::info!(
+            policy_count = count,
+            source = %label,
+            reload_count = next_reload,
+            "applied & hot-reloaded AWS Cedar policies via admin API"
+        );
+        Ok((count, next_reload))
     }
 
     /// Checks whether the backing `.cedar` policy file changed on disk and atomically
@@ -1459,5 +1537,47 @@ permit(principal in Role::"iex_trader", action in [Action::"Query", Action::"Exp
             CedarAuthorizer::from_policy_str(bad_type).is_err(),
             "Bool vs String mismatch on resource.voting_rights must fail Cedar schema validation"
         );
+    }
+
+    #[test]
+    fn apply_policy_str_validates_atomically_writes_and_rejects_readonly() {
+        let embedded = CedarAuthorizer::load(None).unwrap();
+        assert!(!embedded.is_file_backed());
+        assert!(matches!(
+            embedded.apply_policy_str(EMBEDDED_POLICIES),
+            Err(PolicyApplyError::ReadOnlySource)
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "roc_cedar_apply_{}_{}.cedar",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, EMBEDDED_POLICIES).unwrap();
+        let authz = CedarAuthorizer::load(Some(tmp.to_str().unwrap())).unwrap();
+        assert!(authz.is_file_backed());
+        let orig_count = authz.policy_count();
+
+        // Schema-invalid update must fail without modifying disk or active policy set.
+        let bad = r#"permit (principal in Role::"admin", action == Action::"Query", resource is Row) when { resource.venu == "IEX" };"#;
+        assert!(matches!(
+            authz.apply_policy_str(bad),
+            Err(PolicyApplyError::InvalidPolicy(_))
+        ));
+        assert_eq!(authz.policy_count(), orig_count);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), EMBEDDED_POLICIES);
+
+        // Valid update must atomically persist and hot-swap immediately.
+        let minimal = r#"permit (principal in Role::"admin", action == Action::"Query", resource is Row);"#;
+        let (count, reload) = authz.apply_policy_str(minimal).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reload, 1);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), minimal);
+        assert_eq!(authz.policy_count(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
