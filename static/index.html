@@ -1315,6 +1315,74 @@
       color: var(--text);
       flex: 1 1 220px;
     }
+
+    .studio-tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      padding-bottom: 0.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .studio-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .studio-panel[hidden] {
+      display: none;
+    }
+
+    .studio-scroll-table {
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    .studio-select {
+      min-block-size: 30px;
+      padding: 0.25rem 0.5rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.78rem;
+    }
+
+    .studio-audit-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      align-items: center;
+    }
+
+    .audit-pill {
+      display: inline-block;
+      padding: 0.14rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid var(--border);
+    }
+
+    .audit-pill.ok {
+      border-color: light-dark(#1a7f37, #3fb950);
+      background: light-dark(#dafbe1, #132a1d);
+      color: light-dark(#116329, #7ee787);
+    }
+
+    .audit-pill.rls {
+      border-color: light-dark(#0969da, #58a6ff);
+      background: light-dark(#ddf4ff, #13233a);
+      color: light-dark(#0550ae, #79c0ff);
+    }
+
+    .audit-pill.deny {
+      border-color: var(--danger);
+      background: light-dark(#ffebe9, #3d181a);
+      color: light-dark(#82071e, #ffa198);
+    }
   </style>
 </head>
 <body data-signals="{view: 'equities', role: 'admin', filterKey: '', filterVal: '', selectedRow: '', selectedRowFields: '', sqlText: '', sqlName: '', sqlHistoryRaw: '', sqlSavedRaw: '', explainMode: 'false', gridQuery: {}}" data-init="@get('/session/__SESSION_ID__/stream' + window.location.search)">

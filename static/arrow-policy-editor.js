@@ -92,9 +92,12 @@ const cedarEditorTheme = EditorView.theme({
 /**
  * Air-Gapped Light-DOM Admin Island: `<arrow-policy-editor>`
  * - Reuses vendored CodeMirror 6 (`/vendor/codemirror-sql.mjs`, zero CDN, zero extra bundle).
- * - Live AWS Cedar policy inspection (`GET /api/cedar/policies`), strict schema validation &
- *   12-cell RBAC/RLS/CLS preview (`POST /api/cedar/validate`), atomic save & SSE hot-reload
- *   (`PUT /api/cedar/policies`), and Admin `.csv`/`.parquet` dataset upload (`POST /api/datasets/upload`).
+ * - Three Governance Studio tabs:
+ *   1. Cedar Policy & Datasets: `GET /api/cedar/policies`, strict schema validation + preview
+ *      (`POST /api/cedar/validate`), atomic save & SSE hot-reload (`PUT /api/cedar/policies`),
+ *      and `.csv`/`.parquet` upload (`POST /api/datasets/upload`, with Flight DoAction parity).
+ *   2. Compliance Matrix: live RBAC × RLS × CLS matrix (`GET /api/cedar/matrix`).
+ *   3. Live Audit Trail: live Cedar decisions (`GET /audit/recent`) + SIEM JSONL export.
  */
 class ArrowPolicyEditor extends HTMLElement {
   #mountEl = null;
@@ -110,6 +113,17 @@ class ArrowPolicyEditor extends HTMLElement {
   #writable = false;
   #popoverEl = null;
   #onPopoverToggle = null;
+  #activeTab = 'policy';
+  #tabButtons = new Map();
+  #tabPanels = new Map();
+  #liveMatrixData = null;
+  #liveMatrixRoleFilter = 'all';
+  #liveMatrixMetaEl = null;
+  #liveMatrixTableWrap = null;
+  #auditData = null;
+  #auditDecisionFilter = 'all';
+  #auditStatsEl = null;
+  #auditTableWrap = null;
 
   connectedCallback() {
     if (this.#view) return;
@@ -122,8 +136,10 @@ class ArrowPolicyEditor extends HTMLElement {
     this.#popoverEl = this.closest('[popover]');
     if (this.#popoverEl) {
       this.#onPopoverToggle = (ev) => {
-        if (ev.newState === 'open' && !this.#loadedOnce) {
-          this.#loadPolicies();
+        if (ev.newState === 'open') {
+          if (!this.#loadedOnce) this.#loadPolicies();
+          if (this.#activeTab === 'matrix') this.#loadLiveMatrix();
+          if (this.#activeTab === 'audit') this.#loadAuditTrail();
         }
       };
       this.#popoverEl.addEventListener('toggle', this.#onPopoverToggle);
@@ -132,11 +148,43 @@ class ArrowPolicyEditor extends HTMLElement {
 
   #buildDom() {
     this.#mountEl.replaceChildren();
+    this.#tabButtons.clear();
+    this.#tabPanels.clear();
 
     const wrap = document.createElement('div');
     wrap.className = 'policy-island-shell';
 
-    // Top bar: source info + actions
+    // Studio Tab Bar
+    const tabBar = document.createElement('div');
+    tabBar.className = 'studio-tab-bar';
+    tabBar.setAttribute('role', 'tablist');
+    tabBar.setAttribute('aria-label', 'Admin Governance Studio sections');
+
+    const tabs = [
+      { id: 'policy', btnId: 'studio-tab-policy', label: 'Policy & Datasets' },
+      { id: 'matrix', btnId: 'studio-tab-matrix', label: 'Compliance Matrix' },
+      { id: 'audit', btnId: 'studio-tab-audit', label: 'Live Audit Trail' },
+    ];
+    for (const t of tabs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = t.btnId;
+      btn.className = t.id === 'policy' ? 'filter-btn active' : 'filter-btn';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', t.id === 'policy' ? 'true' : 'false');
+      btn.setAttribute('aria-controls', `studio-panel-${t.id}`);
+      btn.textContent = t.label;
+      btn.addEventListener('click', () => this.#selectTab(t.id));
+      this.#tabButtons.set(t.id, btn);
+      tabBar.append(btn);
+    }
+
+    // --- Tab 1: Policy & Datasets ---
+    const policyPanel = document.createElement('div');
+    policyPanel.id = 'studio-panel-policy';
+    policyPanel.className = 'studio-panel';
+    policyPanel.setAttribute('role', 'tabpanel');
+
     const bar = document.createElement('div');
     bar.className = 'policy-toolbar';
 
@@ -184,7 +232,6 @@ class ArrowPolicyEditor extends HTMLElement {
     this.#matrixWrapEl.className = 'policy-matrix-wrap';
     this.#matrixWrapEl.hidden = true;
 
-    // Admin Dataset Upload section
     const uploadSec = document.createElement('div');
     uploadSec.className = 'dataset-upload-section';
 
@@ -217,9 +264,135 @@ class ArrowPolicyEditor extends HTMLElement {
     this.#uploadStatusEl.setAttribute('aria-live', 'polite');
 
     uploadSec.append(uploadLabel, uploadBar, this.#uploadStatusEl);
+    policyPanel.append(bar, this.#editorHost, this.#statusEl, this.#matrixWrapEl, uploadSec);
+    this.#tabPanels.set('policy', policyPanel);
 
-    wrap.append(bar, this.#editorHost, this.#statusEl, this.#matrixWrapEl, uploadSec);
+    // --- Tab 2: Live Compliance Matrix ---
+    const matrixPanel = document.createElement('div');
+    matrixPanel.id = 'studio-panel-matrix';
+    matrixPanel.className = 'studio-panel';
+    matrixPanel.setAttribute('role', 'tabpanel');
+    matrixPanel.hidden = true;
+
+    const matrixBar = document.createElement('div');
+    matrixBar.className = 'policy-toolbar';
+
+    this.#liveMatrixMetaEl = document.createElement('span');
+    this.#liveMatrixMetaEl.className = 'sql-schema-badge';
+    this.#liveMatrixMetaEl.textContent = 'Live RBAC × RLS × CLS Compliance Matrix';
+
+    const matrixControls = document.createElement('div');
+    matrixControls.className = 'sql-island-tools';
+
+    const roleSelect = document.createElement('select');
+    roleSelect.id = 'studio-matrix-role-filter';
+    roleSelect.className = 'studio-select';
+    roleSelect.setAttribute('aria-label', 'Filter compliance matrix by role');
+    for (const [val, label] of [
+      ['all', 'All roles'],
+      ['admin', 'admin'],
+      ['emea_desk', 'emea_desk'],
+      ['iex_trader', 'iex_trader'],
+    ]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      roleSelect.append(opt);
+    }
+    roleSelect.addEventListener('change', () => {
+      this.#liveMatrixRoleFilter = roleSelect.value;
+      this.#renderLiveMatrix();
+    });
+
+    const matrixRefreshBtn = document.createElement('button');
+    matrixRefreshBtn.type = 'button';
+    matrixRefreshBtn.id = 'studio-matrix-refresh-btn';
+    matrixRefreshBtn.className = 'filter-btn';
+    matrixRefreshBtn.textContent = 'Refresh';
+    matrixRefreshBtn.addEventListener('click', () => this.#loadLiveMatrix());
+
+    matrixControls.append(roleSelect, matrixRefreshBtn);
+    matrixBar.append(this.#liveMatrixMetaEl, matrixControls);
+
+    this.#liveMatrixTableWrap = document.createElement('div');
+    this.#liveMatrixTableWrap.className = 'policy-matrix-wrap studio-scroll-table';
+    matrixPanel.append(matrixBar, this.#liveMatrixTableWrap);
+    this.#tabPanels.set('matrix', matrixPanel);
+
+    // --- Tab 3: Live Audit Trail ---
+    const auditPanel = document.createElement('div');
+    auditPanel.id = 'studio-panel-audit';
+    auditPanel.className = 'studio-panel';
+    auditPanel.setAttribute('role', 'tabpanel');
+    auditPanel.hidden = true;
+
+    const auditBar = document.createElement('div');
+    auditBar.className = 'policy-toolbar';
+
+    this.#auditStatsEl = document.createElement('div');
+    this.#auditStatsEl.className = 'studio-audit-stats';
+
+    const auditControls = document.createElement('div');
+    auditControls.className = 'sql-island-tools';
+
+    const decSelect = document.createElement('select');
+    decSelect.id = 'studio-audit-decision-filter';
+    decSelect.className = 'studio-select';
+    decSelect.setAttribute('aria-label', 'Filter audit events by decision');
+    for (const [val, label] of [
+      ['all', 'All decisions'],
+      ['allow', 'allow'],
+      ['allow_rls', 'allow_rls'],
+      ['deny', 'deny'],
+    ]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      decSelect.append(opt);
+    }
+    decSelect.addEventListener('change', () => {
+      this.#auditDecisionFilter = decSelect.value;
+      this.#renderAuditTrail();
+    });
+
+    const auditRefreshBtn = document.createElement('button');
+    auditRefreshBtn.type = 'button';
+    auditRefreshBtn.id = 'studio-audit-refresh-btn';
+    auditRefreshBtn.className = 'filter-btn';
+    auditRefreshBtn.textContent = 'Refresh';
+    auditRefreshBtn.addEventListener('click', () => this.#loadAuditTrail());
+
+    const siemLink = document.createElement('a');
+    siemLink.id = 'studio-audit-jsonl-link';
+    siemLink.className = 'filter-btn';
+    siemLink.href = '/audit/recent?limit=1000&format=jsonl&role=admin';
+    siemLink.download = 'cedar-audit.jsonl';
+    siemLink.textContent = 'SIEM JSONL';
+
+    auditControls.append(decSelect, auditRefreshBtn, siemLink);
+    auditBar.append(this.#auditStatsEl, auditControls);
+
+    this.#auditTableWrap = document.createElement('div');
+    this.#auditTableWrap.className = 'policy-matrix-wrap studio-scroll-table';
+    auditPanel.append(auditBar, this.#auditTableWrap);
+    this.#tabPanels.set('audit', auditPanel);
+
+    wrap.append(tabBar, policyPanel, matrixPanel, auditPanel);
     this.#mountEl.append(wrap);
+  }
+
+  #selectTab(tabId) {
+    this.#activeTab = tabId;
+    for (const [id, btn] of this.#tabButtons) {
+      const active = id === tabId;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const [id, panel] of this.#tabPanels) {
+      panel.hidden = id !== tabId;
+    }
+    if (tabId === 'matrix') this.#loadLiveMatrix();
+    if (tabId === 'audit') this.#loadAuditTrail();
   }
 
   #mountEditor(initialDoc) {
@@ -412,8 +585,9 @@ class ArrowPolicyEditor extends HTMLElement {
         return;
       }
       if (this.#uploadStatusEl) {
+        const flightNote = data.flight_synced ? ' · Flight synced ✓' : '';
         this.#uploadStatusEl.textContent =
-          `Uploaded ${data.dataset} (SQL table: ${data.alias}, ${data.row_count.toLocaleString()} rows, columns: ${(data.columns || []).join(', ')})`;
+          `Uploaded ${data.dataset} (SQL table: ${data.alias}, ${data.row_count.toLocaleString()} rows, columns: ${(data.columns || []).join(', ')})${flightNote}`;
       }
       if (this.#uploadInput) this.#uploadInput.value = '';
     } catch (err) {
@@ -421,6 +595,188 @@ class ArrowPolicyEditor extends HTMLElement {
         this.#uploadStatusEl.textContent = `Upload error: ${err?.message || err}`;
       }
     }
+  }
+
+  async #loadLiveMatrix() {
+    if (!this.#liveMatrixTableWrap) return;
+    try {
+      const res = await fetch('/api/cedar/matrix?role=admin');
+      if (!res.ok) {
+        this.#liveMatrixTableWrap.textContent = `Failed to load matrix (HTTP ${res.status})`;
+        return;
+      }
+      this.#liveMatrixData = await res.json();
+      if (this.#liveMatrixMetaEl) {
+        const dsCount = Array.isArray(this.#liveMatrixData.datasets)
+          ? this.#liveMatrixData.datasets.length
+          : 0;
+        this.#liveMatrixMetaEl.textContent = `${this.#liveMatrixData.source} · ${this.#liveMatrixData.policy_count} policies · ${dsCount} discovered datasets`;
+      }
+      this.#renderLiveMatrix();
+    } catch (err) {
+      this.#liveMatrixTableWrap.textContent = `Matrix error: ${err?.message || err}`;
+    }
+  }
+
+  #renderLiveMatrix() {
+    if (!this.#liveMatrixTableWrap) return;
+    this.#liveMatrixTableWrap.replaceChildren();
+    const rows = Array.isArray(this.#liveMatrixData?.matrix) ? this.#liveMatrixData.matrix : [];
+    const filtered =
+      this.#liveMatrixRoleFilter === 'all'
+        ? rows
+        : rows.filter((r) => r.role === this.#liveMatrixRoleFilter);
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sql-schema-badge';
+      empty.style.padding = '0.6rem';
+      empty.textContent = 'No matrix entries match the active role filter.';
+      this.#liveMatrixTableWrap.append(empty);
+      return;
+    }
+
+    const tbl = document.createElement('table');
+    tbl.className = 'policy-matrix-table';
+    tbl.id = 'studio-live-matrix-table';
+
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    for (const col of ['Role', 'Dataset', 'Query', 'Export', 'Live', 'SQL', 'RLS Predicates', 'CLS Hidden']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      htr.append(th);
+    }
+    thead.append(htr);
+
+    const tbody = document.createElement('tbody');
+    for (const r of filtered) {
+      const tr = document.createElement('tr');
+      const rlsList = Array.isArray(r.rls_predicates) && r.rls_predicates.length > 0
+        ? r.rls_predicates.map((p) => `${p.col} ${p.op} ${p.val}`).join(' AND ')
+        : '—';
+      const clsList = Array.isArray(r.denied_columns) && r.denied_columns.length > 0
+        ? r.denied_columns.join(', ')
+        : '—';
+      const cells = [
+        r.role,
+        r.dataset,
+        r.can_query ? '✓' : '✕',
+        r.can_export ? '✓' : '✕',
+        r.can_live_tape ? '✓' : '✕',
+        r.can_sql_query ? '✓' : '✕',
+        rlsList,
+        clsList,
+      ];
+      for (const val of cells) {
+        const td = document.createElement('td');
+        td.textContent = val;
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    tbl.append(thead, tbody);
+    this.#liveMatrixTableWrap.append(tbl);
+  }
+
+  async #loadAuditTrail() {
+    if (!this.#auditTableWrap) return;
+    try {
+      const res = await fetch('/audit/recent?limit=100&role=admin');
+      if (!res.ok) {
+        this.#auditTableWrap.textContent = `Failed to load audit trail (HTTP ${res.status})`;
+        return;
+      }
+      this.#auditData = await res.json();
+      this.#renderAuditTrail();
+    } catch (err) {
+      this.#auditTableWrap.textContent = `Audit error: ${err?.message || err}`;
+    }
+  }
+
+  #renderAuditTrail() {
+    if (!this.#auditTableWrap) return;
+    if (this.#auditStatsEl) {
+      this.#auditStatsEl.replaceChildren();
+      const s = this.#auditData?.stats || {};
+      const pills = [
+        { cls: 'ok', label: `Allow: ${Number(s.allow_total || 0).toLocaleString()}` },
+        { cls: 'rls', label: `Allow+RLS: ${Number(s.allow_rls_total || 0).toLocaleString()}` },
+        { cls: 'deny', label: `Deny: ${Number(s.deny_total || 0).toLocaleString()}` },
+      ];
+      for (const p of pills) {
+        const span = document.createElement('span');
+        span.className = `audit-pill ${p.cls}`;
+        span.textContent = p.label;
+        this.#auditStatsEl.append(span);
+      }
+    }
+
+    this.#auditTableWrap.replaceChildren();
+    const events = Array.isArray(this.#auditData?.events) ? [...this.#auditData.events].reverse() : [];
+    const filtered =
+      this.#auditDecisionFilter === 'all'
+        ? events
+        : events.filter((e) => e.decision === this.#auditDecisionFilter);
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sql-schema-badge';
+      empty.style.padding = '0.6rem';
+      empty.textContent = 'No Cedar audit events recorded for this filter yet.';
+      this.#auditTableWrap.append(empty);
+      return;
+    }
+
+    const tbl = document.createElement('table');
+    tbl.className = 'policy-matrix-table';
+    tbl.id = 'studio-audit-table';
+
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    for (const col of ['Time (UTC)', 'Role', 'Action', 'Dataset', 'Decision', 'µs', 'RLS']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = col;
+      htr.append(th);
+    }
+    thead.append(htr);
+
+    const tbody = document.createElement('tbody');
+    for (const ev of filtered.slice(0, 100)) {
+      const tr = document.createElement('tr');
+      const ts = ev.ts_unix_ms
+        ? new Date(ev.ts_unix_ms).toISOString().slice(11, 19)
+        : '—';
+      const rlsText = Array.isArray(ev.rls_predicates) && ev.rls_predicates.length > 0
+        ? ev.rls_predicates.map((p) => `${p.col} ${p.op} ${p.val}`).join('; ')
+        : '—';
+      const cells = [
+        ts,
+        String(ev.role || '—'),
+        String(ev.action || '—'),
+        String(ev.dataset || '—'),
+        String(ev.decision || '—'),
+        String(ev.latency_us ?? 0),
+        rlsText,
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx === 4) {
+          const badge = document.createElement('span');
+          badge.className = `audit-pill ${val === 'deny' ? 'deny' : val === 'allow_rls' ? 'rls' : 'ok'}`;
+          badge.textContent = val;
+          td.append(badge);
+        } else {
+          td.textContent = val;
+        }
+        tr.append(td);
+      });
+      tbody.append(tr);
+    }
+    tbl.append(thead, tbody);
+    this.#auditTableWrap.append(tbl);
   }
 
   disconnectedCallback() {

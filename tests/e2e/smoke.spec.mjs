@@ -521,7 +521,23 @@ async function run() {
   );
   await page.locator('#cedar-validate-btn').click();
   await page.waitForFunction(
-    () => document.querySelectorAll('#cedar-admin-popover .policy-matrix-table tbody tr').length === 12,
+    () => document.querySelectorAll('#studio-panel-policy .policy-matrix-table tbody tr').length === 12,
+    undefined,
+    { timeout: 5000 },
+  );
+  // Switch to Live Compliance Matrix tab inside Admin Governance Studio
+  await page.locator('#studio-tab-matrix').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#studio-live-matrix-table tbody tr').length >= 12,
+    undefined,
+    { timeout: 5000 },
+  );
+  // Switch to Live Audit Trail tab and verify events + SIEM JSONL link render
+  await page.locator('#studio-tab-audit').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll('#studio-audit-table tbody tr').length >= 1 &&
+      Boolean(document.querySelector('#studio-audit-jsonl-link')),
     undefined,
     { timeout: 5000 },
   );
